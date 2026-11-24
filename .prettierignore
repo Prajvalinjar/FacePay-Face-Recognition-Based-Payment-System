@@ -1,0 +1,10 @@
+.next
+dist
+node_modules
+drizzle/meta
+package-lock.json
+test-results
+.wrangler
+.vinext
+.sites-runtime
+AGENTS.md

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <rect width="32" height="32" rx="8" fill="#047857"/>
+  <!-- Corner scanning brackets -->
+  <path d="M7 12V9a2 2 0 0 1 2-2h3M20 7h3a2 2 0 0 1 2 2v3M25 20v3a2 2 0 0 1-2 2h-3M12 25H9a2 2 0 0 1-2-2v-3" stroke="#A7F3D0" stroke-width="2" stroke-linecap="round"/>
+  <!-- Face outline -->
+  <ellipse cx="16" cy="15.5" rx="5.5" ry="6.5" stroke="#ECFDF5" stroke-width="1.6"/>
+  <!-- Eyes -->
+  <circle cx="14" cy="14" r="0.9" fill="#ECFDF5"/>
+  <circle cx="18" cy="14" r="0.9" fill="#ECFDF5"/>
+  <!-- Smile -->
+  <path d="M14 18a2.5 2.5 0 0 0 4 0" stroke="#ECFDF5" stroke-width="1.4" stroke-linecap="round"/>
+</svg>

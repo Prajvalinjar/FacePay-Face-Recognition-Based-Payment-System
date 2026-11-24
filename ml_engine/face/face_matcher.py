@@ -1,0 +1,191 @@
+"""
+1:N Open-Set Face Identification and Matching Service.
+Evaluates query face probe against all enrolled templates.
+Applies calibrated acceptance thresholds, candidate separation margins,
+and independent status verification.
+"""
+
+import numpy as np
+from typing import List, Dict, Any, Optional
+
+
+class FaceMatcher:
+    """
+    Open-set face matcher for FacePay.
+    Calibrated for ArcFace/SFace 128-dimensional embeddings.
+    """
+
+    def __init__(
+        self,
+        default_threshold: float = 0.45,
+        candidate_margin: float = 0.04,
+    ):
+        self.default_threshold = default_threshold
+        self.candidate_margin = candidate_margin
+
+    def match(
+        self,
+        query_vector: np.ndarray,
+        enrolled_templates: List[Dict[str, Any]],
+        threshold: Optional[float] = None,
+        candidate_margin: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """
+        Open-set 1:N face identification.
+        
+        Parameters:
+            query_vector: (128,) normalized probe vector
+            enrolled_templates: list of dicts with:
+                - user_id: str
+                - username: str
+                - template_id: str
+                - template_status: str ("Active", "ReviewRequired", etc.)
+                - vector: (128,) or (K, 128) reference array
+            threshold: optional custom acceptance threshold (default: 0.45)
+            candidate_margin: minimum required score gap between 1st and 2nd candidate
+        """
+        thresh = threshold if threshold is not None else self.default_threshold
+        margin = candidate_margin if candidate_margin is not None else self.candidate_margin
+
+        if query_vector is None or len(enrolled_templates) == 0:
+            return {
+                "matched": False,
+                "status": "UNKNOWN_USER",
+                "matched_user_id": None,
+                "matched_username": None,
+                "similarity_score": 0.0,
+                "threshold": thresh,
+                "candidate_separation": 0.0,
+                "candidates": [],
+                "message": "No matching face template found in registered database.",
+            }
+
+        q_norm = float(np.linalg.norm(query_vector))
+        if q_norm == 0.0:
+            return {
+                "matched": False,
+                "status": "EXTRACTION_FAILED",
+                "matched_user_id": None,
+                "matched_username": None,
+                "similarity_score": 0.0,
+                "threshold": thresh,
+                "candidate_separation": 0.0,
+                "candidates": [],
+                "message": "Query vector has zero norm.",
+            }
+
+        q_unit = query_vector / q_norm
+        candidates = []
+
+        for cand in enrolled_templates:
+            ref = cand.get("vector")
+            if ref is None:
+                continue
+
+            ref_arr = np.array(ref, dtype=np.float32)
+            if ref_arr.ndim == 2:
+                # Multi-embedding reference set (centroid + medoids)
+                # Compute cosine similarity with each representative embedding
+                norms = np.linalg.norm(ref_arr, axis=1, keepdims=True) + 1e-8
+                unit_refs = ref_arr / norms
+                sims = np.dot(unit_refs, q_unit)
+                sim = float(np.max(sims))
+            else:
+                ref_norm = float(np.linalg.norm(ref_arr)) + 1e-8
+                unit_ref = ref_arr / ref_norm
+                sim = float(np.dot(unit_ref, q_unit))
+
+            candidates.append({
+                "user_id": cand["user_id"],
+                "username": cand.get("username", "Customer"),
+                "template_id": cand.get("template_id"),
+                "template_status": cand.get("template_status", "Active"),
+                "similarity": round(sim, 4),
+            })
+
+        if not candidates:
+            return {
+                "matched": False,
+                "status": "UNKNOWN_USER",
+                "matched_user_id": None,
+                "matched_username": None,
+                "similarity_score": 0.0,
+                "threshold": thresh,
+                "candidate_separation": 0.0,
+                "candidates": [],
+                "message": "No valid face templates available for comparison.",
+            }
+
+        # Sort descending by similarity
+        candidates.sort(key=lambda x: x["similarity"], reverse=True)
+        top = candidates[0]
+        top_score = top["similarity"]
+
+        # Compute candidate separation margin if 2 or more candidates exist
+        separation = 0.0
+        if len(candidates) > 1:
+            second_score = candidates[1]["similarity"]
+            separation = top_score - second_score
+
+        # Rule 1: Calibrated threshold check
+        if top_score < thresh:
+            return {
+                "matched": False,
+                "status": "UNKNOWN_USER",
+                "matched_user_id": None,
+                "matched_username": None,
+                "similarity_score": top_score,
+                "threshold": thresh,
+                "candidate_separation": round(separation, 4),
+                "candidates": candidates[:5],
+                "message": f"Face not recognized (score {top_score:.3f} below required {thresh:.3f}).",
+            }
+
+        # Rule 2: Unvalidated Biometric Check
+        # If candidate is in ReviewRequired status, block payment matching safely
+        if top.get("template_status") == "ReviewRequired":
+            return {
+                "matched": False,
+                "status": "UNVALIDATED_BIOMETRIC",
+                "matched_user_id": top["user_id"],
+                "matched_username": top["username"],
+                "similarity_score": top_score,
+                "threshold": thresh,
+                "candidate_separation": round(separation, 4),
+                "candidates": candidates[:5],
+                "message": "Account biometric enrollment is pending administrative review. Face payments are disabled.",
+            }
+
+        # Rule 3: Candidate Ambiguity / Separation Check
+        if len(candidates) > 1 and separation < margin:
+            second = candidates[1]
+            if second["user_id"] != top["user_id"]:
+                # Check if second candidate is also above threshold
+                if second["similarity"] >= thresh:
+                    return {
+                        "matched": False,
+                        "status": "AMBIGUOUS_MATCH",
+                        "matched_user_id": None,
+                        "matched_username": None,
+                        "similarity_score": top_score,
+                        "threshold": thresh,
+                        "candidate_separation": round(separation, 4),
+                        "candidates": candidates[:5],
+                        "message": (
+                            f"Ambiguous match: separation ({separation:.3f}) between "
+                            f"top candidates is below required margin ({margin:.3f})."
+                        ),
+                    }
+
+        # Successful identification
+        return {
+            "matched": True,
+            "status": "MATCHED",
+            "matched_user_id": top["user_id"],
+            "matched_username": top["username"],
+            "similarity_score": top_score,
+            "threshold": thresh,
+            "candidate_separation": round(separation, 4),
+            "candidates": candidates[:5],
+            "message": f"Face identified successfully as {top['username']} ({top_score:.3f}).",
+        }

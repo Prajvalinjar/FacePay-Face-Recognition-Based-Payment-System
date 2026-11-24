@@ -1,0 +1,101 @@
+import { parseResponse } from "./protocol";
+import { ApiError } from "./errors";
+import type { Call, Reply } from "@/mocks/service";
+export const cookieName = "facepay_session";
+export function mockMode() {
+  if (process.env.VITEST) {
+    return process.env.PALMPASS_MODE !== "fastapi";
+  }
+  return process.env.PALMPASS_MODE === "mock" || process.env.FACEPAY_MODE === "mock";
+}
+export async function callService(call: Call): Promise<Reply> {
+  const isMock = mockMode();
+  console.log(
+    `[FACEPAY-ROUTER] ${new Date().toISOString()} ${call.method} /${call.path} | Mode: ${
+      isMock ? "MOCK (Simulated)" : "REAL (FastAPI Backend)"
+    }`
+  );
+  if (isMock) {
+    const { mockCall } = await import("@/mocks/service");
+    return mockCall(call);
+  }
+  if (call.path === "auth/demo" || call.path.startsWith("preview/"))
+    throw new ApiError(404, "Demo mode is disabled.");
+  if (
+    call.body &&
+    typeof call.body === "object" &&
+    ("scenario" in call.body ||
+      ("capture" in call.body &&
+        call.body.capture &&
+        typeof call.body.capture === "object" &&
+        "source" in call.body.capture &&
+        call.body.capture.source === "fixture"))
+  )
+    throw new ApiError(
+      422,
+      "Simulated captures and outcomes are disabled in integrated mode.",
+    );
+  if (!process.env.FASTAPI_BASE_URL)
+    throw new ApiError(503, "FastAPI connection has not been configured.");
+  const url = new URL(
+    process.env.FASTAPI_BASE_URL.replace(/\/$/, "") + "/" + call.path,
+  );
+  url.search = call.params.toString();
+  const headers = new Headers({ Accept: "application/json" });
+  if (call.token)
+    headers.set("Cookie", cookieName + "=" + encodeURIComponent(call.token));
+  if (call.body !== undefined) headers.set("Content-Type", "application/json");
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: call.method,
+      headers,
+      body: call.body === undefined ? undefined : JSON.stringify(call.body),
+      cache: "no-store",
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (error) {
+    console.error(
+      `[FACEPAY-ROUTER ERROR] Failed connecting to FastAPI at ${process.env.FASTAPI_BASE_URL || "http://127.0.0.1:8000"}:`,
+      error,
+    );
+    throw new ApiError(
+      error instanceof Error && error.name === "TimeoutError" ? 504 : 502,
+      `FastAPI inference backend is unreachable at ${process.env.FASTAPI_BASE_URL || "http://127.0.0.1:8000"}. Real ML mode active; refusing to fall back silently to mock mode.`,
+    );
+  }
+  const data =
+    res.status === 204
+      ? {}
+      : await res.json().catch(() => {
+          throw new ApiError(
+            502,
+            "The service returned an unreadable response.",
+          );
+        });
+  if (!res.ok)
+    throw new ApiError(
+      res.status,
+      typeof data.message === "string"
+        ? data.message
+        : typeof data.detail === "string"
+          ? data.detail
+          : "The service could not complete this action.",
+    );
+  const cookie = res.headers
+    .getSetCookie()
+    .find((c) => c.startsWith(cookieName + "="));
+  return {
+    data: parseResponse(call.path, call.method, data),
+    status: res.status === 204 ? 200 : res.status,
+    ...(cookie
+      ? {
+          session:
+            decodeURIComponent(
+              cookie.split(";")[0].slice(cookieName.length + 1),
+            ) || null,
+        }
+      : {}),
+  };
+}

@@ -1,0 +1,455 @@
+import math
+from typing import Optional
+from datetime import datetime, timezone
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, func, or_
+from backend.app.db.session import get_db
+from backend.app.core.deps import get_current_user
+from backend.app.db.models.user import User
+from backend.app.db.models.store import Store, Device
+from backend.app.db.models.biometric import BiometricTemplate, Enrollment
+from backend.app.db.models.identification import IdentificationLog
+from backend.app.db.models.audit import AuditLog
+from backend.app.schemas.records import Item, Page, SettingsResponse
+
+router = APIRouter(tags=["Directory Records"])
+
+def iso_ts(dt: Optional[datetime]) -> str:
+    if dt is None:
+        return datetime.now(timezone.utc).isoformat()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+_admin_settings = {
+    "workspace": "FacePay Operations Console",
+    "pageSize": 10
+}
+
+@router.get("/settings", response_model=SettingsResponse)
+async def get_settings(current_user: User = Depends(get_current_user)):
+    return SettingsResponse(**_admin_settings)
+
+@router.patch("/settings", response_model=SettingsResponse)
+async def update_settings(
+    req: dict,
+    current_user: User = Depends(get_current_user)
+):
+    if "workspace" in req:
+        _admin_settings["workspace"] = req["workspace"]
+    if "pageSize" in req:
+        _admin_settings["pageSize"] = int(req["pageSize"])
+    return SettingsResponse(**_admin_settings)
+
+@router.get("/records/{resource}", response_model=Page)
+async def get_records(
+    resource: str,
+    q: Optional[str] = Query(default=""),
+    status_filter: Optional[str] = Query(default=None, alias="status"),
+    sort: Optional[str] = Query(default="newest"),
+    page: int = Query(default=1, ge=1),
+    size: int = Query(default=10, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    items: list[Item] = []
+    total = 0
+
+    # Clean query parameters
+    query_str = (q or "").strip()
+    status_val = (status_filter or "").strip()
+    sort_val = (sort or "newest").strip().lower()
+
+    if resource == "users":
+        stmt = select(User).where(User.role == "user")
+        if query_str:
+            stmt = stmt.where(or_(User.name.ilike(f"%{query_str}%"), User.email.ilike(f"%{query_str}%")))
+        if status_val:
+            stmt = stmt.where(func.lower(User.status) == status_val.lower())
+        
+        count_res = await db.execute(select(func.count()).select_from(stmt.subquery()))
+        total = count_res.scalar_one()
+        
+        if sort_val == "name":
+            stmt = stmt.order_by(User.name.asc())
+        elif sort_val == "oldest":
+            stmt = stmt.order_by(User.created_at.asc())
+        else:
+            stmt = stmt.order_by(User.created_at.desc())
+
+        stmt = stmt.offset((page - 1) * size).limit(size)
+        rows = (await db.execute(stmt)).scalars().all()
+        for u in rows:
+            items.append(Item(
+                id=u.id,
+                name=u.name,
+                detail=u.email,
+                status=u.status.capitalize() if u.status else "Active",
+                created=iso_ts(u.created_at)
+            ))
+
+    elif resource == "stores":
+        stmt = select(Store)
+        if current_user.role == "store":
+            stmt = stmt.where(Store.owner_id == current_user.id)
+        if query_str:
+            stmt = stmt.where(Store.name.ilike(f"%{query_str}%"))
+        if status_val:
+            stmt = stmt.where(func.lower(Store.status) == status_val.lower())
+            
+        count_res = await db.execute(select(func.count()).select_from(stmt.subquery()))
+        total = count_res.scalar_one()
+        
+        if sort_val == "name":
+            stmt = stmt.order_by(Store.name.asc())
+        elif sort_val == "oldest":
+            stmt = stmt.order_by(Store.created_at.asc())
+        else:
+            stmt = stmt.order_by(Store.created_at.desc())
+
+        stmt = stmt.offset((page - 1) * size).limit(size)
+        rows = (await db.execute(stmt)).scalars().all()
+        for s in rows:
+            items.append(Item(
+                id=s.id,
+                name=s.name,
+                detail=s.address or "Registered Store",
+                status=s.status,
+                created=iso_ts(s.created_at),
+                userId=s.owner_id
+            ))
+
+    elif resource == "owners":
+        stmt = select(User).where(User.role == "store")
+        if query_str:
+            stmt = stmt.where(or_(User.name.ilike(f"%{query_str}%"), User.email.ilike(f"%{query_str}%")))
+        if status_val:
+            stmt = stmt.where(func.lower(User.status) == status_val.lower())
+            
+        count_res = await db.execute(select(func.count()).select_from(stmt.subquery()))
+        total = count_res.scalar_one()
+        
+        if sort_val == "name":
+            stmt = stmt.order_by(User.name.asc())
+        elif sort_val == "oldest":
+            stmt = stmt.order_by(User.created_at.asc())
+        else:
+            stmt = stmt.order_by(User.created_at.desc())
+
+        stmt = stmt.offset((page - 1) * size).limit(size)
+        rows = (await db.execute(stmt)).scalars().all()
+        for o in rows:
+            items.append(Item(
+                id=o.id,
+                name=o.name,
+                detail=o.email,
+                status=o.status.capitalize() if o.status else "Active",
+                created=iso_ts(o.created_at)
+            ))
+
+    elif resource == "devices":
+        stmt = select(Device)
+        if query_str:
+            stmt = stmt.where(Device.name.ilike(f"%{query_str}%"))
+        if status_val:
+            stmt = stmt.where(func.lower(Device.status) == status_val.lower())
+            
+        count_res = await db.execute(select(func.count()).select_from(stmt.subquery()))
+        total = count_res.scalar_one()
+        
+        if sort_val == "name":
+            stmt = stmt.order_by(Device.name.asc())
+        elif sort_val == "oldest":
+            stmt = stmt.order_by(Device.created_at.asc())
+        else:
+            stmt = stmt.order_by(Device.created_at.desc())
+
+        stmt = stmt.offset((page - 1) * size).limit(size)
+        rows = (await db.execute(stmt)).scalars().all()
+        seen_device_ids = set()
+        for d in rows:
+            if d.id not in seen_device_ids:
+                seen_device_ids.add(d.id)
+                items.append(Item(
+                    id=d.id,
+                    name=d.name,
+                    detail=d.device_type,
+                    status=d.status,
+                    created=iso_ts(d.created_at),
+                    storeId=d.store_id
+                ))
+
+    elif resource == "identifications":
+        stmt = select(IdentificationLog)
+        if current_user.role == "store":
+            # Filter by stores owned by current store user
+            store_res = await db.execute(select(Store.id).where(Store.owner_id == current_user.id))
+            store_ids = store_res.scalars().all()
+            if store_ids:
+                stmt = stmt.where(IdentificationLog.store_id.in_(store_ids))
+        if status_filter:
+            stmt = stmt.where(IdentificationLog.status == status_filter)
+            
+        count_res = await db.execute(select(func.count()).select_from(stmt.subquery()))
+        total = count_res.scalar_one()
+        
+        stmt = stmt.order_by(IdentificationLog.created_at.desc()).offset((page - 1) * size).limit(size)
+        rows = (await db.execute(stmt)).scalars().all()
+        for id_log in rows:
+            name_val = "Unknown user"
+            if id_log.user_id:
+                u_res = await db.execute(select(User.name).where(User.id == id_log.user_id))
+                u_name = u_res.scalar_one_or_none()
+                if u_name:
+                    name_val = u_name
+            items.append(Item(
+                id=id_log.id,
+                name=name_val,
+                detail=f"Device {id_log.device_id}",
+                status=id_log.status,
+                created=iso_ts(id_log.created_at),
+                storeId=id_log.store_id,
+                deviceId=id_log.device_id,
+                userId=id_log.user_id,
+                score=id_log.match_score
+            ))
+
+    elif resource == "enrollments":
+        stmt = select(Enrollment, User).join(User, Enrollment.user_id == User.id)
+        if current_user.role == "user":
+            stmt = stmt.where(Enrollment.user_id == current_user.id)
+            
+        count_res = await db.execute(select(func.count()).select_from(stmt.subquery()))
+        total = count_res.scalar_one()
+        
+        stmt = stmt.order_by(Enrollment.created_at.desc()).offset((page - 1) * size).limit(size)
+        rows = (await db.execute(stmt)).all()
+        for enr, u in rows:
+            items.append(Item(
+                id=enr.id,
+                name=u.name,
+                detail=f"{enr.accepted_samples}/{enr.required_samples} frames",
+                status=enr.status.capitalize(),
+                created=iso_ts(enr.created_at),
+                userId=enr.user_id
+            ))
+
+    elif resource == "templates":
+        stmt = select(BiometricTemplate, User).join(User, BiometricTemplate.user_id == User.id)
+        if current_user.role == "user":
+            stmt = stmt.where(BiometricTemplate.user_id == current_user.id)
+            
+        count_res = await db.execute(select(func.count()).select_from(stmt.subquery()))
+        total = count_res.scalar_one()
+        
+        stmt = stmt.order_by(BiometricTemplate.created_at.desc()).offset((page - 1) * size).limit(size)
+        rows = (await db.execute(stmt)).all()
+        for tmpl, u in rows:
+            items.append(Item(
+                id=tmpl.id,
+                name=u.name,
+                detail=f"Template v{tmpl.version} (AES-256)",
+                status=tmpl.status,
+                created=iso_ts(tmpl.created_at),
+                userId=tmpl.user_id,
+                version=tmpl.version
+            ))
+
+    elif resource == "audit":
+        stmt = select(AuditLog)
+        if q:
+            stmt = stmt.where(or_(AuditLog.action.ilike(f"%{q}%"), AuditLog.details.ilike(f"%{q}%")))
+            
+        count_res = await db.execute(select(func.count()).select_from(stmt.subquery()))
+        total = count_res.scalar_one()
+        
+        stmt = stmt.order_by(AuditLog.created_at.desc()).offset((page - 1) * size).limit(size)
+        rows = (await db.execute(stmt)).scalars().all()
+        for a in rows:
+            items.append(Item(
+                id=a.id,
+                name=a.action or "Event",
+                detail=a.details or "Audit log entry",
+                status="Logged",
+                created=iso_ts(a.created_at),
+                userId=a.user_id
+            ))
+
+    pages = max(1, math.ceil(total / size)) if total > 0 else 1
+    return Page(
+        items=items,
+        total=total,
+        page=page,
+        pages=pages
+    )
+
+@router.post("/records/{resource}", response_model=Item)
+async def create_record(
+    resource: str,
+    req: dict,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    import uuid
+    from backend.app.core.security import hash_password
+    now = datetime.now(timezone.utc)
+    if resource == "users":
+        u_id = f"USR-{uuid.uuid4().hex[:8].upper()}"
+        new_u = User(
+            id=u_id,
+            name=req.get("name", "New User"),
+            email=req.get("email") or req.get("detail", f"{uuid.uuid4().hex[:6]}@facepay.local"),
+            password_hash=hash_password("UserPass123!"),
+            role="user",
+            status="active"
+        )
+        db.add(new_u)
+        await db.commit()
+        return Item(
+            id=new_u.id,
+            name=new_u.name,
+            detail=new_u.email,
+            status="Active",
+            created=iso_ts(now)
+        )
+    elif resource == "owners":
+        o_id = f"USR-STORE-{uuid.uuid4().hex[:6].upper()}"
+        new_o = User(
+            id=o_id,
+            name=req.get("name", "New Store Owner"),
+            email=req.get("email") or req.get("detail", f"{uuid.uuid4().hex[:6]}@facepay.local"),
+            password_hash=hash_password("StorePass123!"),
+            role="store",
+            status="active"
+        )
+        db.add(new_o)
+        await db.commit()
+        return Item(
+            id=new_o.id,
+            name=new_o.name,
+            detail=new_o.email,
+            status="Active",
+            created=iso_ts(now)
+        )
+    elif resource == "stores":
+        s_id = f"STR-{uuid.uuid4().hex[:6].upper()}"
+        new_s = Store(
+            id=s_id,
+            owner_id=current_user.id,
+            name=req.get("name", "New Store"),
+            address=req.get("detail", "Store Address"),
+            status="Active"
+        )
+        db.add(new_s)
+        await db.commit()
+        return Item(
+            id=new_s.id,
+            name=new_s.name,
+            detail=new_s.address,
+            status=new_s.status,
+            created=iso_ts(now),
+            userId=current_user.id
+        )
+    elif resource == "devices":
+        custom_id = req.get("id")
+        if custom_id:
+            existing_dev = await db.execute(select(Device).where(Device.id == custom_id))
+            if existing_dev.scalar_one_or_none():
+                raise HTTPException(status_code=400, detail=f"Device with ID '{custom_id}' is already registered")
+            d_id = custom_id
+        else:
+            d_id = f"DEV-{uuid.uuid4().hex[:6].upper()}"
+        new_d = Device(
+            id=d_id,
+            store_id=req.get("storeId", "STR-101"),
+            name=req.get("name", "New Scanner"),
+            device_type=req.get("detail", "RGB/NIR Webcam Scanner"),
+            status="Active"
+        )
+        db.add(new_d)
+        await db.commit()
+        return Item(
+            id=new_d.id,
+            name=new_d.name,
+            detail=new_d.device_type,
+            status=new_d.status,
+            created=iso_ts(now),
+            storeId=new_d.store_id
+        )
+    return Item(
+        id=f"ITEM-{uuid.uuid4().hex[:6].upper()}",
+        name=req.get("name", "New Item"),
+        detail=req.get("detail", ""),
+        status="Active",
+        created=iso_ts(now)
+    )
+
+@router.patch("/records/{resource}/{record_id}", response_model=Item)
+async def update_record(
+    resource: str,
+    record_id: str,
+    req: dict,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    now = datetime.now(timezone.utc)
+    if resource in ["users", "owners"]:
+        u_res = await db.execute(select(User).where(User.id == record_id))
+        u = u_res.scalar_one_or_none()
+        if not u:
+            raise HTTPException(status_code=404, detail=f"User '{record_id}' not found")
+        if "name" in req: u.name = req["name"]
+        if "detail" in req: u.email = req["detail"]
+        if "status" in req: u.status = req["status"].lower()
+        await db.commit()
+        return Item(
+            id=u.id,
+            name=u.name,
+            detail=u.email,
+            status=u.status.capitalize() if u.status else "Active",
+            created=iso_ts(u.created_at)
+        )
+    elif resource == "stores":
+        s_res = await db.execute(select(Store).where(Store.id == record_id))
+        s = s_res.scalar_one_or_none()
+        if not s:
+            raise HTTPException(status_code=404, detail=f"Store '{record_id}' not found")
+        if "name" in req: s.name = req["name"]
+        if "detail" in req: s.address = req["detail"]
+        if "status" in req: s.status = req["status"]
+        if "userId" in req: s.owner_id = req["userId"]
+        await db.commit()
+        return Item(
+            id=s.id,
+            name=s.name,
+            detail=s.address or "",
+            status=s.status,
+            created=iso_ts(s.created_at),
+            userId=s.owner_id
+        )
+    elif resource == "devices":
+        d_res = await db.execute(select(Device).where(Device.id == record_id))
+        d = d_res.scalar_one_or_none()
+        if not d:
+            raise HTTPException(status_code=404, detail=f"Device '{record_id}' not found")
+        if "name" in req: d.name = req["name"]
+        if "detail" in req: d.device_type = req["detail"]
+        if "status" in req: d.status = req["status"]
+        if "storeId" in req: d.store_id = req["storeId"]
+        await db.commit()
+        return Item(
+            id=d.id,
+            name=d.name,
+            detail=d.device_type,
+            status=d.status,
+            created=iso_ts(d.created_at),
+            storeId=d.store_id
+        )
+    return Item(
+        id=record_id,
+        name=req.get("name", "Updated"),
+        detail=req.get("detail", ""),
+        status=req.get("status", "Active"),
+        created=iso_ts(now)
+    )

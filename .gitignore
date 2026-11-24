@@ -1,0 +1,39 @@
+node_modules/
+.next/
+.data/
+.env*
+!.env.example
+playwright-report/
+test-results/
+*.tsbuildinfo
+dist/
+.wrangler/
+.sites-runtime/
+.vinext/
+
+# SQLite databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Ephemeral caches & scratch
+.openai/
+scratch/
+
+# Python & Testing
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+.venv/
+venv/
+ENV/
+
+# Large files exceeding GitHub limit (>100MB)
+ml_engine/models/buffalo_s/1k3d68.onnx
+
+# Cloned upstream sub-repo
+ml_engine/silent_face_anti_spoofing/
