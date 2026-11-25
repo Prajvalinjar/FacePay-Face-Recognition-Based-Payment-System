@@ -10,16 +10,16 @@ import {
   Moon,
   Sun,
   LogOut,
-  Layers3,
   LogIn,
 } from "lucide-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Brand, Simulated, Failure } from "@/components/ui/common";
 import { Button } from "@/components/ui/button";
 import { roleTitles } from "@/lib/config";
 import { nav } from "./navigation";
 import { api } from "@/lib/api/client";
 import type { Person, Role } from "@/types";
+
 export function Shell({
   role,
   section,
@@ -39,6 +39,25 @@ export function Shell({
   const [error, setError] = useState("");
   const toggle = useRef<HTMLButtonElement>(null);
   const cache = useQueryClient();
+  const router = useRouter();
+
+  const isCustomer = role === "user" && Boolean(me) && !mock;
+
+  const sidebarWallet = useQuery({
+    queryKey: ["wallet", me?.id],
+    queryFn: () => api.wallet(),
+    enabled: isCustomer,
+    refetchInterval: 10000,
+    staleTime: 0,
+  });
+
+  const sidebarBio = useQuery({
+    queryKey: ["biometricStatus", me?.id],
+    queryFn: () => api.biometricStatus(),
+    enabled: isCustomer,
+    staleTime: 0,
+  });
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -49,7 +68,7 @@ export function Shell({
     if (open) document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [open]);
-  const router = useRouter();
+
   useEffect(() => {
     if (!me) return;
     const expire = () => {
@@ -72,17 +91,29 @@ export function Shell({
       es.onmessage = (event) => {
         try {
           const payload = JSON.parse(event.data);
-          if (payload.event_type === "PAYMENT_SUCCEEDED") {
-            void cache.invalidateQueries({ queryKey: ["wallet"] });
-            void cache.invalidateQueries({ queryKey: ["walletHistory"] });
+          const evType = payload.type || payload.event_type;
+          const evData = payload.data || {};
+          const relevantCustomer =
+            !me?.id ||
+            evData.customer_id === me.id ||
+            evData.user_id === me.id ||
+            role !== "user";
+
+          if (evType === "PAYMENT_SUCCEEDED" || evType === "PAYMENT_REFUNDED") {
+            if (relevantCustomer) {
+              void cache.invalidateQueries({ queryKey: ["wallet"] });
+              void cache.invalidateQueries({ queryKey: ["walletHistory"] });
+            }
             void cache.invalidateQueries({ queryKey: ["merchantTransactions"] });
             void cache.invalidateQueries({ queryKey: ["merchantAnalytics"] });
             void cache.invalidateQueries({ queryKey: ["adminOverview"] });
             void cache.invalidateQueries({ queryKey: ["adminTransactions"] });
-          } else if (payload.event_type === "WALLET_UPDATED") {
-            void cache.invalidateQueries({ queryKey: ["wallet"] });
-            void cache.invalidateQueries({ queryKey: ["walletHistory"] });
-          } else if (payload.event_type === "APPOINTMENT_UPDATED") {
+          } else if (evType === "WALLET_UPDATED") {
+            if (relevantCustomer) {
+              void cache.invalidateQueries({ queryKey: ["wallet"] });
+              void cache.invalidateQueries({ queryKey: ["walletHistory"] });
+            }
+          } else if (evType === "APPOINTMENT_UPDATED") {
             void cache.invalidateQueries({ queryKey: ["myAppointments"] });
             void cache.invalidateQueries({ queryKey: ["agentAssignments"] });
             void cache.invalidateQueries({ queryKey: ["agentOverview"] });
@@ -97,11 +128,13 @@ export function Shell({
       window.removeEventListener("focus", check);
       if (es) es.close();
     };
-  }, [me, cache, router]);
+  }, [me, role, cache, router]);
+
   const groups = nav[role];
   const current =
     groups.flatMap((g) => g.items).find((i) => i.slug === section)?.label ||
     "Overview";
+
   function theme() {
     const on = document.documentElement.dataset.theme !== "dark";
     document.documentElement.dataset.theme = on ? "dark" : "light";
@@ -110,6 +143,7 @@ export function Shell({
       localStorage.setItem("facepay-theme", on ? "dark" : "light");
     } catch {}
   }
+
   async function logout() {
     try {
       await api.logout();
@@ -120,6 +154,32 @@ export function Shell({
       setError((e as Error).message);
     }
   }
+
+  const bioCanonical =
+    sidebarBio.data?.canonical_status ||
+    me?.biometric_canonical_status ||
+    "NOT_ENROLLED";
+  const bioShortTag =
+    bioCanonical === "ACTIVE"
+      ? "ACTIVE"
+      : bioCanonical === "PENDING_REVIEW"
+        ? "REVIEW"
+        : bioCanonical === "REJECTED"
+          ? "ATTENTION"
+          : bioCanonical === "ENROLLMENT_IN_PROGRESS"
+            ? "IN PROGRESS"
+            : bioCanonical === "SUSPENDED"
+              ? "SUSPENDED"
+              : bioCanonical === "RE_ENROLLMENT_REQUIRED"
+                ? "UPDATE"
+                : "ENROLL";
+  const bioShortColor =
+    bioCanonical === "ACTIVE"
+      ? "#10b981"
+      : bioCanonical === "REJECTED" || bioCanonical === "SUSPENDED"
+        ? "#f87171"
+        : "#a78bfa";
+
   return (
     <div
       className={
@@ -153,26 +213,82 @@ export function Shell({
         </button>
 
         {/* Role-Specific Credential & Status Card */}
-        <div style={{ margin: "10px 12px 14px", padding: "10px 12px", background: "rgba(255, 255, 255, 0.05)", borderRadius: "10px", border: "1px solid rgba(255, 255, 255, 0.08)", fontSize: "0.78rem" }}>
+        <div
+          style={{
+            margin: "10px 12px 14px",
+            padding: "10px 12px",
+            background: "rgba(255, 255, 255, 0.05)",
+            borderRadius: "10px",
+            border: "1px solid rgba(255, 255, 255, 0.08)",
+            fontSize: "0.78rem",
+          }}
+        >
           {role === "user" ? (
             <div>
-              <div style={{ color: "#94a3b8", fontSize: "0.7rem", textTransform: "uppercase", letterSpacing: "0.04em", display: "flex", justifyContent: "space-between" }}>
+              <div
+                style={{
+                  color: "#94a3b8",
+                  fontSize: "0.7rem",
+                  textTransform: "uppercase",
+                  letterSpacing: "0.04em",
+                  display: "flex",
+                  justifyContent: "space-between",
+                }}
+              >
                 <span>Available Balance</span>
                 <span style={{ color: "#a78bfa", fontWeight: 700 }}>INR</span>
               </div>
-              <div style={{ fontSize: "1.05rem", fontWeight: 700, color: "#f8fafc", margin: "2px 0 4px" }}>
-                ₹10,00,250.00
+              <div
+                data-testid="sidebar-wallet-balance"
+                style={{
+                  fontSize: "1.05rem",
+                  fontWeight: 700,
+                  color: sidebarWallet.isError ? "#fca5a5" : "#f8fafc",
+                  margin: "2px 0 4px",
+                }}
+              >
+                {mock
+                  ? "₹0.00"
+                  : sidebarWallet.isLoading
+                    ? "Loading…"
+                    : sidebarWallet.isError
+                      ? "Unavailable"
+                      : `₹${sidebarWallet.data!.balance_rupees.toLocaleString("en-IN", {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}`}
               </div>
-              <div style={{ fontSize: "0.7rem", color: "#cbd5e1", display: "flex", justifyContent: "space-between" }}>
-                <span>Palm / Face ID</span>
-                <span style={{ fontFamily: "monospace", color: "#a78bfa" }}>••••EC5F</span>
+              <div
+                style={{
+                  fontSize: "0.7rem",
+                  color: "#cbd5e1",
+                  display: "flex",
+                  justifyContent: "space-between",
+                }}
+              >
+                <span>FacePay ID</span>
+                <span style={{ fontFamily: "monospace", color: bioShortColor, fontWeight: 700 }}>
+                  {bioShortTag}
+                </span>
               </div>
             </div>
           ) : role === "store" ? (
             <div>
-              <div style={{ color: "#94a3b8", fontSize: "0.7rem", textTransform: "uppercase", letterSpacing: "0.04em", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div
+                style={{
+                  color: "#94a3b8",
+                  fontSize: "0.7rem",
+                  textTransform: "uppercase",
+                  letterSpacing: "0.04em",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                }}
+              >
                 <span>Store Terminal</span>
-                <span style={{ color: "#10b981", fontWeight: 700, fontSize: "0.68rem" }}>• ONLINE</span>
+                <span style={{ color: "#10b981", fontWeight: 700, fontSize: "0.68rem" }}>
+                  • ONLINE
+                </span>
               </div>
               <div style={{ fontSize: "0.92rem", fontWeight: 700, color: "#f8fafc", margin: "2px 0 2px" }}>
                 D-Mart - Store 001
@@ -190,7 +306,7 @@ export function Shell({
                 Vikram Patel
               </div>
               <div style={{ fontSize: "0.7rem", color: "#93c5fd" }}>
-                ID: PP-AGT-4401 • L2 CERTIFIED
+                ID: FP-AGT-4401 • L2 CERTIFIED
               </div>
             </div>
           ) : (
@@ -232,11 +348,9 @@ export function Shell({
                         "nav-badge " +
                         (i.badge === "POS"
                           ? "nav-badge-pos"
-                          : i.badge === "PAY"
-                          ? "nav-badge-pay"
                           : i.badge === "SCAN"
-                          ? "nav-badge-scan"
-                          : "nav-badge-radar")
+                            ? "nav-badge-scan"
+                            : "nav-badge-radar")
                       }
                     >
                       {i.badge}
@@ -249,14 +363,14 @@ export function Shell({
         </nav>
         <div className="side-bottom">
           <div className="avatar">
-            {(me?.name || "Demo Admin")
+            {(me?.name || "User")
               .split(" ")
               .slice(0, 2)
               .map((x) => x[0])
               .join("")}
           </div>
           <div>
-            <strong>{me?.name || "Demo workspace"}</strong>
+            <strong>{me?.name || "Workspace"}</strong>
             <small>{me ? roleTitles[role] : "Read-only overview"}</small>
           </div>
           {me ? (
@@ -294,16 +408,15 @@ export function Shell({
             <ChevronRight size={13} />
             <strong>{current}</strong>
 
-            {/* Role Header Telemetry Indicator */}
-            <div style={{ marginLeft: "1.25rem", display: "inline-flex", alignItems: "center", gap: "0.4rem", fontSize: "0.75rem", fontWeight: 600 }}>
+            <div className="topbar-telemetry">
               {role === "admin" && (
-                <span style={{ color: "#818cf8" }}>((•)) SUPER ADMIN COMMAND CENTER • 342 TERMINAL NODES LIVE</span>
+                <span style={{ color: "#818cf8" }}>((•)) SUPER ADMIN COMMAND CENTER • LIVE TELEMETRY</span>
               )}
               {role === "store" && (
-                <span style={{ color: "#10b981" }}>((•)) TERMINAL #001 ACTIVE (850nm NIR READY)</span>
+                <span style={{ color: "#10b981" }}>((•)) TERMINAL #001 ACTIVE (FACEPAY POS READY)</span>
               )}
               {role === "agent" && (
-                <span style={{ color: "#60a5fa" }}>((•)) PORTABLE SCANNER #AGT-04 ONLINE (BATTERY 94%)</span>
+                <span style={{ color: "#60a5fa" }}>((•)) PORTABLE STATION #AGT-04 ONLINE</span>
               )}
             </div>
           </div>
@@ -313,7 +426,7 @@ export function Shell({
                 href="/store/payments"
                 className="btn sm"
                 style={{
-                  padding: "5px 12px",
+                  padding: "6px 12px",
                   fontSize: "0.8rem",
                   background: "#059669",
                   color: "#ffffff",
@@ -324,13 +437,13 @@ export function Shell({
                   gap: "4px",
                 }}
               >
-                + New Payment Request
+                + New Payment
               </Link>
             )}
             {role === "user" && (
               <>
                 <Link
-                  href="/user/wallet"
+                  href="/user/wallet?topup=1"
                   className="btn outline"
                   style={{
                     padding: "5px 10px",
@@ -343,7 +456,7 @@ export function Shell({
                   + Add Money
                 </Link>
                 <Link
-                  href="/user/scan-pay"
+                  href="/user/enroll"
                   className="btn sm"
                   style={{
                     padding: "5px 12px",
@@ -354,7 +467,7 @@ export function Shell({
                     fontWeight: 600,
                   }}
                 >
-                  Scan & Pay
+                  {bioCanonical === "ACTIVE" ? "Manage Face" : "Enroll Face"}
                 </Link>
               </>
             )}
@@ -368,7 +481,7 @@ export function Shell({
             </button>
             <Link
               href="/welcome"
-              className="btn outline"
+              className="btn outline topbar-public-link"
               style={{
                 padding: "5px 10px",
                 fontSize: "0.8rem",
@@ -390,12 +503,37 @@ export function Shell({
         <main id="main" className="main">
           {error && <Failure error={error} />} {children}
         </main>
+
+        {/* Mobile Bottom Navigation Bar */}
+        <nav className="mobile-bottom-nav" aria-label="Mobile quick navigation">
+          {groups
+            .flatMap((g) => g.items)
+            .slice(0, 4)
+            .map((i) => (
+              <Link
+                key={`mob-${i.slug}`}
+                href={!me && i.slug === "dashboard" ? "/" : "/" + role + "/" + i.slug}
+                aria-current={section === i.slug ? "page" : undefined}
+              >
+                <i.icon size={18} />
+                <span>{i.label.split(" ")[0]}</span>
+              </Link>
+            ))}
+          <button
+            type="button"
+            aria-label="Open full navigation"
+            onClick={() => setOpen(true)}
+          >
+            <Menu size={18} />
+            <span>More</span>
+          </button>
+        </nav>
       </div>
 
       {/* Floating Demo Environment Badge */}
       <div className="demo-env-floating-pill">
         <span className="pulse-dot" />
-        <span>DEMO ENV (Academic Prototype v3.0 - ACID Verified)</span>
+        <span>DEMO ENV (Academic Prototype v3.1 - ACID Verified)</span>
       </div>
     </div>
   );

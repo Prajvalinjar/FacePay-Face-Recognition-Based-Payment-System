@@ -66,12 +66,12 @@ export function RegistrationFeature() {
   }
 
   const centers = centersQuery.data || [
-    { id: "CTR-01", name: "PalmPay Bandra West Lounge", address: "Linking Road, Bandra West", distance_km: 2.4, available_slots: 8 },
-    { id: "CTR-02", name: "PalmPay Bellandur Tech Park Kiosk", address: "Ecospace Business Park, Bellandur", distance_km: 3.1, available_slots: 12 },
-    { id: "CTR-03", name: "PalmPay Connaught Place Lounge", address: "Barakhamba Road, Connaught Place", distance_km: 4.5, available_slots: 5 },
-    { id: "CTR-04", name: "PalmPay Cyber City Center", address: "DLF Cyber City, Phase 2", distance_km: 5.8, available_slots: 14 },
-    { id: "CTR-05", name: "PalmPay HITEC City Hub", address: "Madhapur, HITEC City", distance_km: 6.2, available_slots: 9 },
-    { id: "CTR-06", name: "PalmPay HSR Layout Center", address: "Sector 1, HSR Layout", distance_km: 1.8, available_slots: 15 },
+    { id: "CTR-01", name: "FacePay Bandra West Lounge", address: "Linking Road, Bandra West", distance_km: 2.4, available_slots: 8 },
+    { id: "CTR-02", name: "FacePay Bellandur Tech Park Kiosk", address: "Ecospace Business Park, Bellandur", distance_km: 3.1, available_slots: 12 },
+    { id: "CTR-03", name: "FacePay Connaught Place Lounge", address: "Barakhamba Road, Connaught Place", distance_km: 4.5, available_slots: 5 },
+    { id: "CTR-04", name: "FacePay Cyber City Center", address: "DLF Cyber City, Phase 2", distance_km: 5.8, available_slots: 14 },
+    { id: "CTR-05", name: "FacePay HITEC City Hub", address: "Madhapur, HITEC City", distance_km: 6.2, available_slots: 9 },
+    { id: "CTR-06", name: "FacePay HSR Layout Center", address: "Sector 1, HSR Layout", distance_km: 1.8, available_slots: 15 },
   ];
 
   const myAppointments = appointmentsQuery.data || [];
@@ -115,7 +115,7 @@ export function RegistrationFeature() {
         </div>
 
         {/* Tab Toggle: Option 1 vs Option 2 */}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem", marginBottom: "1.75rem" }}>
+        <div className="grid-2" style={{ gap: "1rem", marginBottom: "1.75rem" }}>
           <button
             type="button"
             onClick={() => setSelectedTab("center")}
@@ -164,7 +164,7 @@ export function RegistrationFeature() {
         {/* Tab Content: Option 1 (Visit Center) */}
         {selectedTab === "center" && (
           <div className="card" style={{ padding: "1.75rem", borderRadius: "1rem" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.25rem" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", marginBottom: "1.25rem" }}>
               <div>
                 <h2 style={{ fontSize: "1.15rem", fontWeight: 700, margin: 0 }}>Find a Registration Center</h2>
                 <p style={{ fontSize: "0.85rem", color: "var(--muted)", margin: "0.25rem 0 0" }}>
@@ -176,7 +176,7 @@ export function RegistrationFeature() {
               </span>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem" }}>
+            <div className="grid-2" style={{ gap: "1rem" }}>
               {centers.map((c) => (
                 <div
                   key={c.id}
@@ -262,7 +262,7 @@ export function RegistrationFeature() {
                 />
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem" }}>
+              <div className="grid-2" style={{ gap: "1rem" }}>
                 <div>
                   <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--muted)", display: "block", marginBottom: "0.35rem" }}>
                     Preferred Date

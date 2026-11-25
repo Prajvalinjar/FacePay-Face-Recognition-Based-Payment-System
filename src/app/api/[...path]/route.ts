@@ -6,7 +6,7 @@ import { createFixtures } from "@/mocks/fixtures";
 import { overview } from "@/mocks/metrics";
 export const dynamic = "force-dynamic";
 const allowed =
-  /^(auth\/(login|register|logout|session|reset|forgot|demo)|scanners(\/[a-zA-Z0-9-]+\/capture)?|dashboard|profile|settings|preview\/dashboard|records\/(users|owners|stores|devices|identifications|enrollments|audit|templates)(\/[a-zA-Z0-9-]+)?|enrollment\/(start|capture|batch|status\/[a-zA-Z0-9-]+)|identification|wallet(\/(topups|transactions|transfers))?|merchant(\/(payments(\/[a-zA-Z0-9-]+(\/(scan|authorize))?)?|transactions|analytics|refunds))?|registration\/(centers|appointments(\/[a-zA-Z0-9-]+|\/me)?)|agent\/(overview|assignments(\/[a-zA-Z0-9-]+)?)|admin\/(overview|transactions|security-events)|events)$/;
+  /^(auth\/(login|register|logout|session|reset|forgot|demo|send-verification|verify-contact|consent|identity-verify)|scanners(\/[a-zA-Z0-9-]+\/capture)?|dashboard|profile|settings|preview\/dashboard|records\/(users|owners|stores|devices|identifications|enrollments|audit|templates)(\/[a-zA-Z0-9-]+)?|enrollment\/(start|capture|batch|cancel|status\/[a-zA-Z0-9-]+)|biometrics\/(status|my-data)|identification|wallet(\/(topups|transactions|transfers|gateway\/(config|orders(\/[a-zA-Z0-9_-]+(\/(attempt|authorize|confirm|retry|outcome))?)?)|cashfree\/(config|orders(\/[a-zA-Z0-9_-]+\/verify)?)))?|merchant(\/(payments(\/[a-zA-Z0-9-]+(\/(scan|authorize))?)?|transactions|analytics|refunds))?|registration\/(centers|appointments(\/[a-zA-Z0-9-]+|\/me)?)|agent\/(overview|assignments(\/[a-zA-Z0-9-]+)?)|admin\/(overview|transactions|security-events|reviews(\/[a-zA-Z0-9-]+\/decision)?)|events)$/;
 async function handle(
   req: NextRequest,
   ctx: { params: Promise<{ path: string[] }> },
@@ -16,7 +16,7 @@ async function handle(
     if (!allowed.test(path)) throw new ApiError(404, "Endpoint unavailable.");
     const params = req.nextUrl.searchParams;
     let body: unknown;
-    if (req.method !== "GET") {
+    if (req.method !== "GET" && req.method !== "DELETE") {
       const origin = req.headers.get("origin");
       if (
         origin &&
@@ -36,6 +36,15 @@ async function handle(
       } catch {
         throw new ApiError(400, "Invalid JSON.");
       }
+    }
+    if (req.method === "DELETE") {
+      const origin = req.headers.get("origin");
+      if (
+        origin &&
+        origin !== req.nextUrl.origin &&
+        new URL(origin).host !== req.headers.get("host")
+      )
+        throw new ApiError(403, "Cross-origin request rejected.");
     }
     if (path === "preview/dashboard" && mockMode() && req.method === "GET")
       return NextResponse.json(
@@ -79,4 +88,4 @@ async function handle(
     );
   }
 }
-export { handle as GET, handle as POST, handle as PATCH };
+export { handle as GET, handle as POST, handle as PATCH, handle as DELETE };

@@ -59,7 +59,7 @@ export function MerchantSettlementsFeature({ refundMode = false }: { refundMode?
       />
 
       {/* Overview Cards */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "1.25rem" }}>
+      <div className="grid-3">
         <div className="card" style={{ padding: "1.5rem" }}>
           <div style={{ fontSize: "0.8rem", color: "var(--muted)", marginBottom: "0.35rem" }}>Today's Gross Sales</div>
           <div style={{ fontSize: "1.85rem", fontWeight: 800, color: "#059669" }}>
@@ -116,7 +116,7 @@ export function MerchantSettlementsFeature({ refundMode = false }: { refundMode?
           </div>
         )}
 
-        <form onSubmit={handleRefund} style={{ display: "grid", gridTemplateColumns: "1.5fr 2fr 1fr", gap: "1rem", alignItems: "flex-end" }}>
+        <form onSubmit={handleRefund} className="refund-grid">
           <div>
             <label style={{ fontSize: "0.75rem", fontWeight: 600, color: "var(--muted)", display: "block", marginBottom: "0.35rem" }}>
               Select Payment Session

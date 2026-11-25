@@ -9,6 +9,16 @@ const person = z.object({
   phone: z.string().nullish().transform((v) => v ?? ""),
   role: z.enum(roles),
   workspace: z.string().optional(),
+  email_verified: z.boolean().optional(),
+  phone_verified: z.boolean().optional(),
+  identity_verified: z.boolean().optional(),
+  identity_verification_level: z.string().optional(),
+  privacy_notice_accepted: z.boolean().optional(),
+  payment_eligible: z.boolean().optional(),
+  has_active_biometric: z.boolean().optional(),
+  biometric_status: z.string().nullish(),
+  biometric_canonical_status: z.string().nullish(),
+  biometric_label: z.string().nullish(),
 });
 const item = z.object({
   id: z.coerce.string(),
@@ -47,10 +57,15 @@ const item = z.object({
 });
 const job = z.object({
   id: z.string(),
-  status: z.enum(["capturing", "processing", "completed", "failed"]),
+  status: z.enum(["capturing", "processing", "completed", "failed", "cancelled", "expired"]),
   required: z.number().int().positive(),
   count: z.number().int().nonnegative(),
   message: z.string().optional(),
+  challenge_nonce: z.string().nullish(),
+  expires_at: z.string().nullish(),
+  template_status: z.string().nullish(),
+  payment_eligible: z.boolean().nullish(),
+  liveness_status: z.string().nullish(),
 });
 const identified = item
   .extend({
@@ -113,18 +128,28 @@ const walletSchema = z.object({
 });
 const ledgerEntrySchema = z.object({
   id: z.string(),
-  entry_type: z.string(),
+  entry_type: z.enum(["debit", "credit"]).or(z.string()),
   amount_paise: z.number(),
   amount_rupees: z.number(),
+  balance_after_paise: z.number().optional(),
   balance_after_rupees: z.number(),
   created_at: z.string(),
 });
 const transactionSchema = z.object({
   id: z.string(),
   transaction_type: z.string(),
+  direction: z.enum(["debit", "credit"]).optional(),
   amount_paise: z.number(),
   amount_rupees: z.number(),
+  signed_amount_paise: z.number().optional(),
+  signed_amount_rupees: z.number().optional(),
   description: z.string(),
+  display_description: z.string().optional(),
+  reference: z.string().optional(),
+  counterparty: z.string().optional(),
+  payment_session_id: z.string().nullish(),
+  receipt_number: z.string().nullish(),
+  biometric_verified: z.boolean().optional(),
   status: z.string(),
   created_at: z.string(),
   entries: z.array(ledgerEntrySchema).optional(),
@@ -160,9 +185,11 @@ const paymentSessionSchema = z.object({
 });
 export function parseResponse(path: string, method: string, data: unknown) {
   let schema: z.ZodType | undefined;
-  if (["auth/login", "auth/session", "profile"].includes(path)) schema = person;
+  if (["auth/login", "auth/session", "profile", "auth/verify-contact", "auth/consent", "auth/identity-verify"].includes(path)) schema = person;
   else if (path === "auth/register")
-    schema = z.object({ pending: z.boolean() });
+    schema = z.object({ pending: z.boolean(), verification_required: z.boolean().optional(), payment_eligible: z.boolean().optional() });
+  else if (path === "auth/send-verification")
+    schema = z.object({ sent: z.boolean(), channel: z.string(), destination_masked: z.string(), expires_in_seconds: z.number(), dev_otp_preview: z.string().nullish() });
   else if (
     path === "auth/forgot" ||
     path === "auth/reset" ||
@@ -175,11 +202,21 @@ export function parseResponse(path: string, method: string, data: unknown) {
   else if (path === "dashboard") schema = dashboard;
   else if (path === "identification") schema = identified;
   else if (path.startsWith("enrollment/")) schema = job;
+  else if (path === "biometrics/status" || path === "biometrics/my-data") schema = z.record(z.string(), z.any());
   else if (path === "scanners") schema = z.array(scanner);
   else if (path.startsWith("scanners/")) schema = received;
   else if (path === "wallet") schema = walletSchema;
   else if (path === "wallet/topups" || path === "wallet/transfers") schema = transactionSchema;
   else if (path === "wallet/transactions") schema = walletHistorySchema;
+  else if (
+    path === "wallet/gateway/config" ||
+    path === "wallet/gateway/orders" ||
+    path.startsWith("wallet/gateway/orders/") ||
+    path === "wallet/cashfree/config" ||
+    path === "wallet/cashfree/orders" ||
+    path.startsWith("wallet/cashfree/orders/")
+  )
+    schema = z.union([z.record(z.string(), z.any()), z.array(z.any())]);
   else if (path.startsWith("merchant/payments")) schema = paymentSessionSchema;
   else if (path === "merchant/transactions") schema = z.array(z.any());
   else if (path === "merchant/analytics" || path === "merchant/refunds") schema = z.record(z.string(), z.any());
@@ -188,7 +225,8 @@ export function parseResponse(path: string, method: string, data: unknown) {
   else if (path === "agent/overview") schema = z.record(z.string(), z.any());
   else if (path.startsWith("agent/assignments")) schema = z.union([z.array(z.any()), z.record(z.string(), z.any())]);
   else if (path === "admin/overview") schema = z.record(z.string(), z.any());
-  else if (path === "admin/transactions" || path === "admin/security-events") schema = z.array(z.any());
+  else if (path === "admin/transactions" || path === "admin/security-events" || path === "admin/reviews") schema = z.array(z.any());
+  else if (path.startsWith("admin/reviews/")) schema = z.record(z.string(), z.any());
   else if (path === "events") schema = z.any();
   if (!schema) throw new ApiError(502, "Unrecognized service contract.");
   const parsed = schema.safeParse(data);

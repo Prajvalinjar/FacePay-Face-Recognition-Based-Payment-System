@@ -12,7 +12,6 @@ import { Directory } from "@/features/admin/directory";
 import { Settings } from "@/features/admin/settings";
 import { WalletFeature } from "@/features/wallet/wallet";
 import { PaymentTerminalFeature } from "@/features/payment/payment-terminal";
-import { RegistrationFeature } from "@/features/registration/registration-flow";
 import { SendMoneyFeature } from "@/features/customer/send-money";
 import { BiometricIdFeature } from "@/features/customer/biometric-id";
 import { CustomerOverview } from "@/features/customer/customer-overview";
@@ -28,10 +27,13 @@ export const dynamic = "force-dynamic";
 
 export default async function Workspace({
   params,
+  searchParams,
 }: {
   params: Promise<{ role: string; section: string }>;
+  searchParams?: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const path = await params;
+  const query = searchParams ? await searchParams : {};
   const role = path.role as Role;
   const section = path.section;
 
@@ -44,19 +46,28 @@ export default async function Workspace({
 
   const me = await authorize(role, "/" + role + "/" + section);
   const mock = mockMode();
+  const topupParam = query?.topup === "1";
+  const rawCfOrder = query?.cashfree_order_id;
+  const cashfreeOrderId = Array.isArray(rawCfOrder) ? rawCfOrder[0] : rawCfOrder;
 
   let content: React.ReactNode = null;
 
   if (role === "user") {
     if (section === "dashboard") content = <CustomerOverview me={me} />;
-    else if (section === "wallet") content = <WalletFeature />;
-    else if (section === "add-money") content = <WalletFeature defaultOpenTopUp={true} />;
-    else if (section === "send-money") content = <SendMoneyFeature />;
-    else if (section === "transactions") content = <WalletFeature />;
+    else if (section === "wallet")
+      content = (
+        <WalletFeature
+          defaultOpenTopUp={topupParam}
+          cashfreeOrderId={cashfreeOrderId}
+          mode="wallet"
+          me={me}
+        />
+      );
+    else if (section === "transactions")
+      content = <WalletFeature mode="transactions" me={me} />;
+    else if (section === "send-money") content = <SendMoneyFeature me={me} />;
     else if (section === "biometric-id") content = <BiometricIdFeature me={me} />;
-    else if (section === "registration") content = <RegistrationFeature />;
-    else if (section === "scan-pay") content = <PaymentTerminalFeature mock={mock} />;
-    else if (section === "enroll") content = <Enrollment mock={mock} />;
+    else if (section === "enroll") content = <Enrollment mock={mock} me={me} />;
     else if (section === "settings") content = <Profile me={me} />;
   } else if (role === "store") {
     if (section === "dashboard" || section === "reports") content = <MerchantOverviewFeature />;
@@ -70,7 +81,7 @@ export default async function Workspace({
     if (section === "dashboard" || section === "home-visits" || section === "center-appointments") {
       content = <AgentDashboardFeature />;
     } else if (section === "biometrics") {
-      content = <Enrollment mock={mock} />;
+      content = <Enrollment mock={mock} me={me} />;
     }
   } else if (role === "admin") {
     if (section === "dashboard" || section === "fraud-radar") content = <AdminOverviewFeature />;
@@ -84,7 +95,7 @@ export default async function Workspace({
     if (section === "dashboard") {
       content = <Overview role={role} me={me} />;
     } else if (section === "enroll") {
-      content = <Enrollment mock={mock} />;
+      content = <Enrollment mock={mock} me={me} />;
     } else if (section === "identify") {
       content = <Identify mock={mock} />;
     } else if (section === "profile") {

@@ -1,11 +1,10 @@
-import os
 import secrets
 import hashlib
 import base64
-from typing import Optional
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from backend.app.core.config import settings
 
 # Initialize Argon2 password hasher
 ph = PasswordHasher(
@@ -16,9 +15,8 @@ ph = PasswordHasher(
     salt_len=16
 )
 
-# 256-bit encryption key for biometric templates
-# In production, this would be managed by HSM or KMS
-AES_KEY = hashlib.sha256(b"palmpass-aes256-master-key-2026-v2").digest()
+# 256-bit encryption key for biometric templates (loaded from env/secrets manager)
+AES_KEY = hashlib.sha256(settings.BIOMETRIC_ENCRYPTION_KEY.encode("utf-8")).digest()
 aesgcm = AESGCM(AES_KEY)
 
 def hash_password(password: str) -> str:
@@ -40,9 +38,14 @@ def hash_session_token(token: str) -> str:
     """Hash a session token with SHA-256 before database lookup."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
+def hash_otp_code(code: str, user_id: str) -> str:
+    """Hash a short-lived email/phone verification OTP bound to user_id."""
+    salted = f"{settings.SECRET_KEY}:{user_id}:{code.strip()}"
+    return hashlib.sha256(salted.encode("utf-8")).hexdigest()
+
 def encrypt_biometric_template(embedding_bytes: bytes) -> str:
     """
-    Encrypt a 128-dim biometric embedding using AES-256-GCM.
+    Encrypt biometric embeddings using AES-256-GCM.
     Returns base64-encoded ciphertext (nonce + ciphertext + tag).
     """
     nonce = secrets.token_bytes(12)  # 96-bit nonce for AES-GCM

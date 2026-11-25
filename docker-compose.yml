@@ -1,0 +1,56 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: facepay
+      POSTGRES_USER: facepay_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_strong_db_password}
+    volumes:
+      - facepay_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U facepay_app -d facepay"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      FACEPAY_ENV: ${FACEPAY_ENV:-production}
+      DATABASE_URL: postgresql+asyncpg://facepay_app:${POSTGRES_PASSWORD:-change_me_strong_db_password}@postgres:5432/facepay
+      SECRET_KEY: ${SECRET_KEY:?Set a 32+ char SECRET_KEY in .env}
+      BIOMETRIC_ENCRYPTION_KEY: ${BIOMETRIC_ENCRYPTION_KEY:?Set a 32+ char BIOMETRIC_ENCRYPTION_KEY in .env}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-https://facepay.example.com}
+      BIOMETRIC_PAYMENT_ENABLED: ${BIOMETRIC_PAYMENT_ENABLED:-false}
+      AUTOMATIC_WALLET_SETTLEMENT_ENABLED: "false"
+      REMOTE_AUTO_ACTIVATE_ELIGIBILITY: "false"
+      EXPOSE_DEV_OTP: "false"
+      BIOMETRIC_RETENTION_DAYS: ${BIOMETRIC_RETENTION_DAYS:-365}
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      NODE_ENV: production
+      FACEPAY_MODE: fastapi
+      PALMPASS_MODE: fastapi
+      FASTAPI_BASE_URL: http://backend:8000
+    ports:
+      - "3000:3000"
+
+volumes:
+  facepay_pgdata:

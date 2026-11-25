@@ -210,7 +210,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
         </p>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1.2fr", gap: "1.75rem", alignItems: "start" }}>
+      <div className="split-grid-equal">
         {/* Left Column: Payment Parameters */}
         <div className="card" style={{ padding: "1.75rem" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.25rem" }}>
@@ -246,7 +246,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
             />
 
             {/* Quick Chips */}
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "0.5rem", marginTop: "0.6rem" }}>
+            <div className="grid-4" style={{ gap: "0.5rem", marginTop: "0.6rem" }}>
               {PRESET_AMOUNTS.map((amt) => (
                 <button
                   key={amt}
@@ -303,8 +303,8 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
               onChange={(e) => setSelectedDeviceId(e.target.value)}
               style={{ width: "100%", padding: "0.65rem 0.75rem", borderRadius: "0.5rem", border: "1px solid var(--line, #cbd5e1)", fontSize: "0.9rem" }}
             >
-              <option value="DEV-101">PALMPAY TERMINAL #001 (Counter 1 - Main)</option>
-              <option value="DEV-102">PALMPAY TERMINAL #002 (Express Kiosk 2)</option>
+              <option value="DEV-101">FACEPAY TERMINAL #001 (Counter 1 - Main)</option>
+              <option value="DEV-102">FACEPAY TERMINAL #002 (Express Kiosk 2)</option>
             </select>
           </div>
 
@@ -350,7 +350,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", fontSize: "0.8rem", color: "#34d399", fontWeight: 600 }}>
                   <span style={{ width: "7px", height: "7px", borderRadius: "50%", background: "#10b981", display: "inline-block" }} />
-                  <span>PALMPAY TERMINAL #001</span>
+                  <span>FACEPAY TERMINAL #001</span>
                 </div>
                 <span style={{ fontSize: "0.7rem", fontWeight: 700, padding: "0.2rem 0.6rem", borderRadius: "0.35rem", background: "rgba(124, 58, 237, 0.2)", color: "#c4b5fd" }}>
                   AUTOMATIC BIOMETRIC TERMINAL

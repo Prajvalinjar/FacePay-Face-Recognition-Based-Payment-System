@@ -13,6 +13,7 @@ from backend.app.db.models.payment import PaymentSession, Receipt
 from backend.app.db.models.ledger import LedgerTransaction, LedgerEntry
 from backend.app.db.models.identification import IdentificationLog
 from backend.app.db.models.audit import AuditLog, PaymentAuditLog
+from backend.app.db.models.biometric import BiometricTemplate, Enrollment
 
 router = APIRouter(prefix="/admin", tags=["Super Admin Command Center"])
 
@@ -160,3 +161,93 @@ async def list_admin_transactions(
             )
         )
     return txns
+
+
+class ReviewDecisionRequest(BaseModel):
+    decision: str  # "approve" or "reject"
+    notes: Optional[str] = None
+
+
+@router.get("/reviews")
+async def list_pending_biometric_reviews(
+    current_user: User = Depends(require_role(["admin", "agent"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """List remote self-enrollments & duplicate-flagged biometric templates awaiting supervised review."""
+    stmt = (
+        select(BiometricTemplate, User)
+        .join(User, BiometricTemplate.user_id == User.id)
+        .where(BiometricTemplate.status == "ReviewRequired")
+        .order_by(BiometricTemplate.created_at.desc())
+    )
+    rows = (await db.execute(stmt)).all()
+    items = []
+    for tmpl, u in rows:
+        items.append({
+            "template_id": tmpl.id,
+            "user_id": u.id,
+            "user_name": u.name,
+            "user_email": u.email,
+            "identity_verification_level": u.identity_verification_level,
+            "email_verified": bool(u.email_verified),
+            "phone_verified": bool(u.phone_verified),
+            "capture_channel": tmpl.capture_channel,
+            "liveness_score": tmpl.liveness_score,
+            "review_reason": tmpl.review_reason,
+            "model_version": tmpl.model_version,
+            "version": tmpl.version,
+            "created_at": tmpl.created_at.isoformat(),
+        })
+    return items
+
+
+@router.post("/reviews/{template_id}/decision")
+async def decide_biometric_review(
+    template_id: str,
+    req: ReviewDecisionRequest,
+    current_user: User = Depends(require_role(["admin", "agent"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """Approve or reject a biometric template queued for supervised review."""
+    if req.decision not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="Decision must be 'approve' or 'reject'.")
+
+    tmpl = await db.get(BiometricTemplate, template_id)
+    if not tmpl:
+        raise HTTPException(status_code=404, detail="Biometric template not found")
+
+    user = await db.get(User, tmpl.user_id)
+    now = datetime.now(timezone.utc)
+
+    if req.decision == "approve":
+        tmpl.status = "Active"
+        tmpl.reviewed_by = current_user.id
+        tmpl.reviewed_at = now
+        if user:
+            user.payment_eligible = True
+            if user.identity_verification_level in ("none", "self_id_proofed"):
+                user.identity_verification_level = "admin_approved"
+                user.identity_verified = True
+        action = "biometric.review_approved"
+    else:
+        tmpl.status = "Revoked"
+        tmpl.reviewed_by = current_user.id
+        tmpl.reviewed_at = now
+        tmpl.review_reason = req.notes or tmpl.review_reason or "Rejected by reviewer"
+        if user:
+            user.payment_eligible = False
+        action = "biometric.review_rejected"
+
+    db.add(AuditLog(
+        actor_id=current_user.id,
+        action=action,
+        resource_type="biometric_template",
+        resource_id=tmpl.id,
+        details={"user_id": tmpl.user_id, "notes": req.notes or "", "decision": req.decision}
+    ))
+    await db.commit()
+    return {
+        "template_id": tmpl.id,
+        "status": tmpl.status,
+        "payment_eligible": bool(user.payment_eligible) if user else False,
+    }

@@ -1,6 +1,16 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Camera, ScanFace, ScanLine, VideoOff, Sparkles, UserCheck } from "lucide-react";
+import {
+  Camera,
+  ScanFace,
+  ScanLine,
+  VideoOff,
+  Sparkles,
+  RefreshCw,
+  Maximize2,
+  Minimize2,
+  ShieldAlert,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Failure } from "@/components/ui/common";
 import type { Capture } from "@/types";
@@ -9,14 +19,21 @@ export function detectFacePresence(
   pixels: Uint8ClampedArray,
   width: number,
   height: number,
-): { detected: boolean; skinRatio: number } {
-  if (width < 20 || height < 20) return { detected: false, skinRatio: 0 };
+): { detected: boolean; skinRatio: number; centered: boolean } {
+  if (width < 20 || height < 20) return { detected: false, skinRatio: 0, centered: false };
   const boxX1 = Math.round(width * 0.25);
   const boxX2 = Math.round(width * 0.75);
   const boxY1 = Math.round(height * 0.15);
   const boxY2 = Math.round(height * 0.85);
   let total = 0;
   let skinCount = 0;
+  let centerTotal = 0;
+  let centerSkin = 0;
+
+  const cx1 = Math.round(width * 0.35);
+  const cx2 = Math.round(width * 0.65);
+  const cy1 = Math.round(height * 0.25);
+  const cy2 = Math.round(height * 0.75);
 
   for (let y = boxY1; y < boxY2; y += 4) {
     for (let x = boxX1; x < boxX2; x += 4) {
@@ -25,21 +42,28 @@ export function detectFacePresence(
       const g = pixels[idx + 1];
       const b = pixels[idx + 2];
       total++;
-      if (
+      const isSkin =
         r > 65 &&
         g > 30 &&
         b > 15 &&
         r > g &&
         r > b &&
         Math.max(r, g, b) - Math.min(r, g, b) > 12 &&
-        Math.abs(r - g) > 10
-      ) {
-        skinCount++;
+        Math.abs(r - g) > 10;
+      if (isSkin) skinCount++;
+      if (x >= cx1 && x <= cx2 && y >= cy1 && y <= cy2) {
+        centerTotal++;
+        if (isSkin) centerSkin++;
       }
     }
   }
   const skinRatio = total > 0 ? skinCount / total : 0;
-  return { detected: skinRatio >= 0.10, skinRatio };
+  const centerRatio = centerTotal > 0 ? centerSkin / centerTotal : 0;
+  return {
+    detected: skinRatio >= 0.10,
+    skinRatio,
+    centered: centerRatio >= 0.14,
+  };
 }
 
 export const detectPalmPresence = detectFacePresence;
@@ -74,7 +98,7 @@ export function frameMetrics(
   width: number,
   height: number,
 ) {
-  if (width < 10 || height < 10) return { mean: 0, std: 0, quality: 0 };
+  if (width < 10 || height < 10) return { mean: 0, std: 0, sharpness: 0, quality: 0 };
   let sum = 0,
     squares = 0,
     count = 0;
@@ -84,16 +108,38 @@ export function frameMetrics(
     squares += v * v;
     count++;
   }
+
+  // Lightweight horizontal/vertical edge gradient sharpness estimate on center crop
+  let gradSum = 0;
+  let gradCount = 0;
+  const yStart = Math.floor(height * 0.25);
+  const yEnd = Math.floor(height * 0.75);
+  const xStart = Math.floor(width * 0.25);
+  const xEnd = Math.floor(width * 0.75);
+  for (let y = yStart; y < yEnd - 2; y += 6) {
+    for (let x = xStart; x < xEnd - 2; x += 6) {
+      const idx = (y * width + x) * 4;
+      const idxR = (y * width + (x + 2)) * 4;
+      const idxD = ((y + 2) * width + x) * 4;
+      const l = pixels[idx + 1];
+      const dX = Math.abs(l - pixels[idxR + 1]);
+      const dY = Math.abs(l - pixels[idxD + 1]);
+      gradSum += dX + dY;
+      gradCount++;
+    }
+  }
+  const sharpness = gradCount > 0 ? gradSum / gradCount : 15;
   const mean = sum / count;
   const variance = Math.max(0, squares / count - mean * mean);
   const std = Math.sqrt(variance);
   const brightnessScore = Math.max(0, 100 - Math.abs(mean - 128) * 0.8);
   const contrastScore = Math.min(100, std * 2.5);
+  const sharpScore = Math.min(100, sharpness * 4.5);
   const quality = Math.min(
     99,
-    Math.max(10, Math.round(brightnessScore * 0.4 + contrastScore * 0.6)),
+    Math.max(10, Math.round(brightnessScore * 0.35 + contrastScore * 0.35 + sharpScore * 0.30)),
   );
-  return { mean, std, quality };
+  return { mean, std, sharpness, quality };
 }
 
 export function PalmCamera({
@@ -118,6 +164,9 @@ export function PalmCamera({
   const seq = useRef(0);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selected, setSelected] = useState("");
+  const [facingMode, setFacingMode] = useState<"user" | "environment">(
+    purpose === "enrollment" ? "user" : "user",
+  );
   const [live, setLive] = useState(false);
   const [ready, setReady] = useState(false);
   const [pending, setPending] = useState(false);
@@ -125,8 +174,11 @@ export function PalmCamera({
   const [autoMode, setAutoMode] = useState(autoCapture);
   const [liveQuality, setLiveQuality] = useState<number | null>(null);
   const [palmInFrame, setPalmInFrame] = useState(false);
+  const [faceCentered, setFaceCentered] = useState(true);
   const [flashActive, setFlashActive] = useState(false);
   const [simulating, setSimulating] = useState(false);
+  const [fullscreenMobile, setFullscreenMobile] = useState(false);
+  const [insecureContext, setInsecureContext] = useState(false);
 
   const lastCaptureTime = useRef(0);
   const isCapturingFrame = useRef(false);
@@ -153,7 +205,32 @@ export function PalmCamera({
   }, [release]);
 
   useEffect(() => {
-    const media = navigator.mediaDevices;
+    if (typeof window !== "undefined") {
+      const host = window.location.hostname;
+      const isLocal = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+      if (!window.isSecureContext && !isLocal) {
+        setInsecureContext(true);
+      }
+    }
+  }, []);
+
+  // Ensure camera hardware tracks stop immediately when leaving page, hiding tab, or locking phone
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") stop();
+    };
+    const onPageHide = () => stop();
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      release();
+    };
+  }, [release, stop]);
+
+  useEffect(() => {
+    const media = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
     if (!media) return;
     let mounted = true;
     const update = () =>
@@ -172,32 +249,68 @@ export function PalmCamera({
     return () => {
       mounted = false;
       media.removeEventListener?.("devicechange", update);
-      release();
     };
-  }, [release]);
+  }, []);
 
   useEffect(() => {
-    if (autoStart && !live && !pending && !stream.current && (purpose === "payment" || currentCount === undefined || currentCount < targetFrames)) {
+    if (
+      autoStart &&
+      !live &&
+      !pending &&
+      !stream.current &&
+      (purpose === "payment" || currentCount === undefined || currentCount < targetFrames)
+    ) {
       void start();
     }
-  }, [autoStart, live, pending, currentCount, targetFrames, purpose]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoStart, purpose]);
 
-  async function start() {
+  // Stop tracks automatically once target frames reached
+  useEffect(() => {
+    if (purpose !== "payment" && currentCount >= targetFrames && live) {
+      stop();
+    }
+  }, [currentCount, targetFrames, purpose, live, stop]);
+
+  async function start(overrideFacing?: "user" | "environment") {
     stop();
+    const targetFacing = overrideFacing ?? facingMode;
     const ticket = seq.current;
     setPending(true);
     setError("");
     try {
       if (!navigator.mediaDevices?.getUserMedia)
         throw new Error(
-          "Camera access requires HTTPS or localhost and a supported browser.",
+          "Camera access requires HTTPS or localhost and a supported mobile or desktop browser (iOS Safari / Android Chrome).",
         );
-      const media = await navigator.mediaDevices.getUserMedia({
+
+      const primaryConstraints: MediaStreamConstraints = {
         video: selected
           ? { deviceId: { exact: selected } }
-          : { width: { ideal: 960 }, height: { ideal: 720 } },
+          : {
+              facingMode: { ideal: targetFacing },
+              width: { ideal: 720, max: 1280 },
+              height: { ideal: 960, max: 1280 },
+            },
         audio: false,
-      });
+      };
+
+      let media: MediaStream;
+      try {
+        media = await navigator.mediaDevices.getUserMedia(primaryConstraints);
+      } catch (constraintErr) {
+        // Fallback for strict iOS/Android camera constraint combinations
+        const name = (constraintErr as Error).name;
+        if (name === "OverconstrainedError" || name === "ConstraintNotSatisfiedError") {
+          media = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: targetFacing },
+            audio: false,
+          });
+        } else {
+          throw constraintErr;
+        }
+      }
+
       if (ticket !== seq.current) {
         media.getTracks().forEach((t) => t.stop());
         return;
@@ -207,41 +320,50 @@ export function PalmCamera({
       track.onended = () => {
         stop();
         setError(
-          "Camera disconnected. Reconnect it and start the preview again.",
+          "Camera disconnected or interrupted by OS. Tap Start camera to resume.",
         );
       };
       if (video.current) {
+        video.current.setAttribute("playsinline", "true");
+        video.current.setAttribute("webkit-playsinline", "true");
         video.current.srcObject = media;
         await video.current.play();
       }
       if (ticket !== seq.current) return;
       setLive(true);
       setPending(false);
-      setDevices(
-        (await navigator.mediaDevices.enumerateDevices()).filter(
-          (d) => d.kind === "videoinput",
-        ),
+      const updatedDevices = (await navigator.mediaDevices.enumerateDevices()).filter(
+        (d) => d.kind === "videoinput" && Boolean(d.deviceId),
       );
+      setDevices(Array.from(new Map(updatedDevices.map((d) => [d.deviceId, d])).values()));
     } catch (e) {
       if (ticket !== seq.current) return;
       stop();
       const err = e as Error;
       setError(
-        err.name === "NotAllowedError"
-          ? "Camera permission denied. Allow camera access in your browser and retry."
+        err.name === "NotAllowedError" || err.name === "PermissionDeniedError"
+          ? "Camera permission denied. Allow camera access in Safari/Chrome site settings and retry."
           : err.name === "NotFoundError" || err.name === "OverconstrainedError"
             ? "No camera detected. Connect a camera or choose another device."
-            : err.name === "NotReadableError"
-              ? "Camera unavailable or in use. Close other camera apps and retry."
+            : err.name === "NotReadableError" || err.name === "TrackStartError"
+              ? "Camera unavailable or in use by another app. Close other camera apps and retry."
               : err.message,
       );
     }
   }
 
+  function clientChannel(): string {
+    if (typeof window === "undefined") return "web_browser";
+    return window.innerWidth <= 768 ? "mobile_browser" : "desktop_browser";
+  }
+
   function capture() {
     try {
       const v = video.current;
-      if (!v?.videoWidth) throw new Error("Wait for a camera frame and retry.");
+      const track = stream.current?.getVideoTracks()[0];
+      if (!v?.videoWidth || (track && track.readyState !== "live")) {
+        throw new Error("Wait for an active live camera frame and retry.");
+      }
       const c = document.createElement("canvas");
       const ratio = Math.min(1, 960 / v.videoWidth);
       c.width = Math.round(v.videoWidth * ratio);
@@ -255,7 +377,7 @@ export function PalmCamera({
         setError(reason);
         return;
       }
-      const image = c.toDataURL("image/jpeg", 0.75);
+      const image = c.toDataURL("image/jpeg", 0.78);
       if (!autoMode) {
         stop();
       }
@@ -263,6 +385,7 @@ export function PalmCamera({
         source: "browser-rgb",
         image,
         sampleId: crypto.randomUUID(),
+        client_channel: clientChannel(),
       });
     } catch (e) {
       setError((e as Error).message);
@@ -283,7 +406,8 @@ export function PalmCamera({
       if (now - lastCaptureTime.current < 350) return;
 
       const v = video.current;
-      if (!v || !v.videoWidth || v.readyState < 2) return;
+      const track = stream.current?.getVideoTracks()[0];
+      if (!v || !v.videoWidth || v.readyState < 2 || (track && track.readyState !== "live")) return;
 
       try {
         isCapturingFrame.current = true;
@@ -296,9 +420,9 @@ export function PalmCamera({
         ctx.drawImage(v, 0, 0, c.width, c.height);
         const imgData = ctx.getImageData(0, 0, c.width, c.height);
 
-        // Client-side face presence check inside center guide box
-        const pd = detectPalmPresence(imgData.data, c.width, c.height);
+        const pd = detectFacePresence(imgData.data, c.width, c.height);
         setPalmInFrame(pd.detected);
+        setFaceCentered(pd.centered);
 
         if (!pd.detected) {
           stableTicks.current = 0;
@@ -317,15 +441,18 @@ export function PalmCamera({
 
         const m = frameMetrics(imgData.data, c.width, c.height);
         setLiveQuality(m.quality);
+        if (m.sharpness < 4.0) {
+          setError("Hold the phone steady — image is slightly blurry.");
+          return;
+        }
         setError("");
 
-        const minInterval = purpose === "payment" ? 400 : 280;
+        const minInterval = purpose === "payment" ? 450 : 300;
         if (now - lastCaptureTime.current < minInterval) return;
 
-        // Require at least 2 consecutive frames of face presence before auto-capturing
         if (stableTicks.current >= 2 && m.quality >= 40) {
           lastCaptureTime.current = now;
-          const image = c.toDataURL("image/jpeg", 0.72);
+          const image = c.toDataURL("image/jpeg", 0.74);
           setFlashActive(true);
           setTimeout(() => setFlashActive(false), 150);
 
@@ -333,6 +460,7 @@ export function PalmCamera({
             source: "browser-rgb",
             image,
             sampleId: crypto.randomUUID(),
+            client_channel: clientChannel(),
           });
         }
       } catch {
@@ -343,9 +471,8 @@ export function PalmCamera({
     }, 250);
 
     return () => clearInterval(interval);
-  }, [live, ready, autoMode, currentCount, targetFrames, onCapture, stop]);
+  }, [live, ready, autoMode, currentCount, targetFrames, onCapture, stop, purpose]);
 
-  // Mock burst simulation
   async function simulateBurst() {
     setSimulating(true);
     for (let i = currentCount; i < targetFrames; i++) {
@@ -355,43 +482,87 @@ export function PalmCamera({
     setSimulating(false);
   }
 
+  const isMirrored = facingMode === "user";
+
   return (
-    <div className="stack">
+    <div className={fullscreenMobile ? "stack camera-fullscreen-mobile" : "stack"}>
+      {insecureContext && (
+        <div
+          style={{
+            padding: "0.75rem 1rem",
+            borderRadius: "0.5rem",
+            background: "#fef2f2",
+            border: "1px solid #fecaca",
+            color: "#991b1b",
+            fontSize: "0.84rem",
+            display: "flex",
+            alignItems: "center",
+            gap: "0.5rem",
+          }}
+        >
+          <ShieldAlert size={18} style={{ flexShrink: 0 }} />
+          <span>
+            Mobile camera access requires <strong>HTTPS</strong>. Open this FacePay site over <code>https://</code> on your phone.
+          </span>
+        </div>
+      )}
+
       <div className="panel-title">
         <div>
-          <h2>{purpose === "payment" ? "Biometric Face Scanner" : "Camera preview"}</h2>
-          <span className="pill">{purpose === "payment" ? "Live Identification" : "Development camera · RGB"}</span>
+          <h2>{purpose === "payment" ? "Biometric Face Scanner" : "Live Front Camera"}</h2>
+          <span className="pill">
+            {purpose === "payment" ? "Live Identification" : "Live Webcam · No Gallery Upload"}
+          </span>
         </div>
-        {autoCapture && (
-          <label style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.85rem", cursor: "pointer" }}>
-            <input
-              type="checkbox"
-              checked={autoMode}
-              onChange={(e) => setAutoMode(e.target.checked)}
-            />
-            {purpose === "payment" ? "Auto-detect face" : "Auto-capture samples"}
-          </label>
-        )}
+        <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
+          {autoCapture && (
+            <label style={{ display: "flex", alignItems: "center", gap: "0.45rem", fontSize: "0.85rem", cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={autoMode}
+                onChange={(e) => setAutoMode(e.target.checked)}
+              />
+              {purpose === "payment" ? "Auto-detect face" : "Auto-capture"}
+            </label>
+          )}
+          <button
+            type="button"
+            onClick={() => setFullscreenMobile((v) => !v)}
+            aria-label={fullscreenMobile ? "Exit full-screen preview" : "Full-screen camera preview"}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "0.3rem",
+              fontSize: "0.78rem",
+              padding: "0.35rem 0.6rem",
+              borderRadius: "0.4rem",
+              border: "1px solid var(--line)",
+              background: "var(--panel)",
+              color: "var(--text)",
+            }}
+          >
+            {fullscreenMobile ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            <span>{fullscreenMobile ? "Compact" : "Expand"}</span>
+          </button>
+        </div>
       </div>
 
       {autoCapture && (
-        <div style={{
-          background: purpose === "payment"
-            ? palmInFrame ? "#f0fdf4" : "#fffbeb"
-            : "#f1f5f9",
-          border: purpose === "payment"
-            ? palmInFrame ? "1px solid #bbf7d0" : "1px solid #fde68a"
-            : undefined,
-          color: purpose === "payment"
-            ? palmInFrame ? "#166534" : "#92400e"
-            : "inherit",
-          padding: "0.75rem 1rem",
-          borderRadius: "0.5rem",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          fontSize: "0.85rem"
-        }}>
+        <div
+          style={{
+            background: purpose === "payment" ? (palmInFrame ? "#f0fdf4" : "#fffbeb") : "var(--hover)",
+            border: purpose === "payment" ? (palmInFrame ? "1px solid #bbf7d0" : "1px solid #fde68a") : "1px solid var(--line)",
+            color: purpose === "payment" ? (palmInFrame ? "#166534" : "#92400e") : "var(--text)",
+            padding: "0.7rem 0.9rem",
+            borderRadius: "0.5rem",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: "0.5rem",
+            fontSize: "0.84rem",
+          }}
+        >
           <div>
             {purpose === "payment" ? (
               <span style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontWeight: 600 }}>
@@ -405,42 +576,70 @@ export function PalmCamera({
                   }}
                 />
                 {palmInFrame
-                  ? "Face detected • Auto-scanning customer"
-                  : "Position face inside the center oval guide"}
+                  ? faceCentered
+                    ? "Face aligned • Scanning biometrics"
+                    : "Center face inside the oval guide"
+                  : "Position customer face inside the oval guide"}
               </span>
             ) : (
-              <span><strong>Face Samples:</strong> {currentCount} / {targetFrames} collected</span>
+              <span>
+                <strong>Live Samples:</strong> {currentCount} / {targetFrames}
+                {palmInFrame && !faceCentered ? " · Center face in oval" : ""}
+              </span>
             )}
           </div>
           {liveQuality !== null && (
-            <div style={{ color: liveQuality > 65 ? "#16a34a" : "#f59e0b", fontWeight: 600 }}>
-              Live Quality: {liveQuality}%
+            <div style={{ color: liveQuality > 65 ? "#16a34a" : "#d97706", fontWeight: 600 }}>
+              Quality: {liveQuality}%
             </div>
           )}
         </div>
       )}
 
-      <label className="field">
-        Camera source
-        <select
-          value={selected}
-          onChange={(e) => {
-            stop();
-            setSelected(e.target.value);
-          }}
-        >
-          <option value="">Default camera</option>
-          {devices
-            .filter((d) => d.deviceId)
-            .map((d, i) => (
-              <option key={`cam-${d.deviceId}-${i}`} value={d.deviceId}>
-                {d.label || "Camera " + (i + 1)}
-              </option>
-            ))}
-        </select>
-      </label>
+      <div className="grid-2" style={{ gap: "0.75rem" }}>
+        <label className="field">
+          Camera lens
+          <select
+            value={selected}
+            onChange={(e) => {
+              stop();
+              setSelected(e.target.value);
+            }}
+          >
+            <option value="">
+              {facingMode === "user" ? "Front Camera (Recommended)" : "Rear Camera"}
+            </option>
+            {devices
+              .filter((d) => d.deviceId)
+              .map((d, i) => (
+                <option key={`cam-${d.deviceId}-${i}`} value={d.deviceId}>
+                  {d.label || "Camera " + (i + 1)}
+                </option>
+              ))}
+          </select>
+        </label>
 
-      <div className="camera-stage">
+        {purpose === "payment" && (
+          <div style={{ display: "flex", alignItems: "flex-end" }}>
+            <Button
+              type="button"
+              variant="outline"
+              style={{ width: "100%" }}
+              onClick={() => {
+                const next = facingMode === "user" ? "environment" : "user";
+                setSelected("");
+                setFacingMode(next);
+                if (live) void start(next);
+              }}
+            >
+              <RefreshCw size={15} />
+              Switch to {facingMode === "user" ? "Rear" : "Front"} Camera
+            </Button>
+          </div>
+        )}
+      </div>
+
+      <div className="camera-stage mobile-portrait-stage">
         <video
           ref={video}
           autoPlay
@@ -448,6 +647,9 @@ export function PalmCamera({
           muted
           onLoadedData={() => setReady(true)}
           aria-label="Live camera preview"
+          style={{
+            transform: isMirrored ? "scaleX(-1)" : undefined,
+          }}
         />
         <div
           className="guide face-oval-guide"
@@ -457,7 +659,7 @@ export function PalmCamera({
               ? "#14b8a6"
               : palmInFrame
                 ? "#10b981"
-                : "rgba(203, 213, 225, 0.7)",
+                : "rgba(203, 213, 225, 0.75)",
             boxShadow: flashActive
               ? "0 0 24px #14b8a6"
               : palmInFrame
@@ -477,26 +679,25 @@ export function PalmCamera({
             ? autoMode
               ? purpose === "payment"
                 ? palmInFrame
-                  ? "Face recognized in guide — verifying ArcFace biometrics..."
-                  : "Position your face inside the center oval"
-                : `Auto-capturing samples (${currentCount}/${targetFrames}) — ${
+                  ? "Face detected — running MiniFASNet liveness & ArcFace match..."
+                  : "Align face inside the oval guide"
+                : `Auto-capturing (${currentCount}/${targetFrames}) — ${
                     currentCount < Math.round(targetFrames * 0.35)
-                      ? "Look directly forward"
+                      ? "Look straight ahead"
                       : currentCount < Math.round(targetFrames * 0.7)
-                        ? "Turn head slightly to your left"
-                        : "Turn head slightly to your right"
+                        ? "Turn slightly left"
+                        : "Turn slightly right"
                   }`
-              : "Position your face within the guide"
-            : "Preview stopped"}
+              : "Align your face inside the oval guide"
+            : "Camera preview stopped"}
         </small>
       </div>
 
       <p className="hint">
-        Keep your face upright, centered, and well-lit. ArcFace facial landmark
-        alignment (eyes, nose, mouth) operates automatically on live camera feed.
+        Use bright, even lighting and hold your phone at eye level. Photo uploads and screen replays are blocked by MiniFASNet liveness protection.
       </p>
 
-      {error && <Failure error={error} />}
+      {error && <Failure error={error} retry={() => void start()} />}
 
       <div className="actions">
         {live ? (
@@ -511,7 +712,7 @@ export function PalmCamera({
             </Button>
           </>
         ) : (
-          <Button onClick={start} disabled={pending}>
+          <Button onClick={() => void start()} disabled={pending}>
             <Camera size={16} />
             {pending ? "Requesting camera…" : "Start camera"}
           </Button>
@@ -575,7 +776,7 @@ export function Review({ sample }: { sample: Capture }) {
           ? "Fixture ready for workflow testing."
           : sample.source === "nir-device" || sample.source === "face-scanner"
             ? "The scanner service accepted the image quality."
-            : "Frame exposure, contrast and resolution passed the local precheck."}
+            : "Frame exposure, contrast, sharpness and resolution passed local precheck."}
       </p>
     </div>
   );

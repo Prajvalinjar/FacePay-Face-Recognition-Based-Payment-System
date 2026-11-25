@@ -267,13 +267,14 @@ async def get_records(
         stmt = stmt.order_by(AuditLog.created_at.desc()).offset((page - 1) * size).limit(size)
         rows = (await db.execute(stmt)).scalars().all()
         for a in rows:
+            detail_val = a.details if isinstance(a.details, str) else str(a.details or "Audit log entry")
             items.append(Item(
                 id=a.id,
                 name=a.action or "Event",
-                detail=a.details or "Audit log entry",
+                detail=detail_val,
                 status="Logged",
                 created=iso_ts(a.created_at),
-                userId=a.user_id
+                userId=getattr(a, "actor_id", None)
             ))
 
     pages = max(1, math.ceil(total / size)) if total > 0 else 1

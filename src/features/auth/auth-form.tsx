@@ -4,7 +4,7 @@ import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ShieldCheck, Store, UserRound, ScanFace } from "lucide-react";
 import { Field } from "@/components/ui/field";
 import { Brand, Failure, Simulated } from "@/components/ui/common";
@@ -49,6 +49,7 @@ export function AuthForm({
 }) {
   const [message, setMessage] = useState("");
   const [resetToken, setResetToken] = useState("");
+  const queryClient = useQueryClient();
   const schema = z
     .object({
       name: z.string(),
@@ -87,6 +88,7 @@ export function AuthForm({
     },
   });
   function enter(me: Person) {
+    queryClient.clear();
     const valid = next.startsWith("/" + me.role + "/") && !next.includes("\\");
     window.location.assign(valid ? next : "/" + me.role + "/dashboard");
   }

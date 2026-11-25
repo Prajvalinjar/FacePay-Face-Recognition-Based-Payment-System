@@ -1,14 +1,22 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "@fontsource-variable/inter";
 import "./globals.css";
 import { Providers } from "@/components/layout/providers";
+
 export const metadata: Metadata = {
   title: {
-    default: "FacePay | Operations console",
+    default: "FacePay | AI Biometric Payments",
     template: "%s | FacePay",
   },
   description: "FacePay facial recognition biometric payment and enrollment platform.",
 };
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+};
+
 export default function RootLayout({
   children,
 }: {

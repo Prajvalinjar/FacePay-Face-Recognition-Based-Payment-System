@@ -84,15 +84,20 @@ export const api = {
       id ? "PATCH" : "POST",
       body,
     ),
-  start: (consent: boolean, scenario?: string, handDesignation?: string) =>
+  start: (consent: boolean, scenario?: string, handDesignation?: string, captureChannel?: string) =>
     request<Job>("enrollment/start", "POST", {
       consent,
       hand_designation: handDesignation || "Frontal",
       required_samples: 25,
+      capture_channel: captureChannel || "mobile_browser",
       ...(scenario ? { scenario } : {}),
     }),
-  capture: (id: string, capture: Capture) =>
-    request<Job>("enrollment/capture", "POST", { id, capture }),
+  capture: (id: string, capture: Capture, challengeNonce?: string) =>
+    request<Job>("enrollment/capture", "POST", {
+      id,
+      capture,
+      ...(challengeNonce ? { challenge_nonce: challengeNonce } : {}),
+    }),
   cancelEnrollment: (id: string) =>
     request<Job>("enrollment/cancel", "POST", { id }),
   batchEnrollment: (id: string, captures: Capture[]) =>
@@ -116,6 +121,91 @@ export const api = {
     }),
   walletHistory: () =>
     request<import("@/types").WalletHistory>("wallet/transactions"),
+  gatewayConfig: () =>
+    request<import("@/types").GatewayConfig>("wallet/gateway/config"),
+  gatewayOrders: () =>
+    request<import("@/types").CashfreeOrderStatusItem[]>("wallet/gateway/orders"),
+  gatewayOrderStatus: (order_id: string) =>
+    request<import("@/types").GatewayOrderResponse>(
+      `wallet/gateway/orders/${encodeURIComponent(order_id)}`,
+    ),
+  createGatewayOrder: (body: {
+    amount_paise: number;
+    payment_method: import("@/types").DemoPaymentMethodId;
+    provider_mode?: "demo_simulator" | "cashfree_sandbox";
+    idempotency_key?: string;
+    return_origin?: string;
+  }) => request<import("@/types").GatewayOrderResponse>("wallet/gateway/orders", "POST", body),
+  selectGatewayMethod: (
+    order_id: string,
+    body: {
+      payment_method: import("@/types").DemoPaymentMethodId;
+      sub_method: import("@/types").DemoSubMethodId;
+      instrument_label?: string;
+      demo_upi_id?: string;
+      idempotency_key?: string;
+    },
+  ) =>
+    request<import("@/types").GatewayOrderResponse>(
+      `wallet/gateway/orders/${encodeURIComponent(order_id)}/attempt`,
+      "POST",
+      body,
+    ),
+  authorizeGatewayAttempt: (order_id: string, attempt_id?: string) =>
+    request<import("@/types").GatewayOrderResponse>(
+      `wallet/gateway/orders/${encodeURIComponent(order_id)}/authorize`,
+      "POST",
+      { attempt_id },
+    ),
+  confirmGatewayPayment: (
+    order_id: string,
+    action: "success" | "fail" | "timeout" | "cancel",
+    attempt_id?: string,
+  ) =>
+    request<import("@/types").GatewayOutcomeResponse>(
+      `wallet/gateway/orders/${encodeURIComponent(order_id)}/confirm`,
+      "POST",
+      { action, attempt_id },
+    ),
+  retryGatewayOrder: (
+    order_id: string,
+    body?: {
+      payment_method?: import("@/types").DemoPaymentMethodId;
+      sub_method?: import("@/types").DemoSubMethodId;
+      instrument_label?: string;
+      demo_upi_id?: string;
+    },
+  ) =>
+    request<import("@/types").GatewayOrderResponse>(
+      `wallet/gateway/orders/${encodeURIComponent(order_id)}/retry`,
+      "POST",
+      body || {},
+    ),
+  submitGatewayOutcome: (
+    order_id: string,
+    action: "success" | "fail" | "cancel" | "expire" | "timeout",
+    attempt_id?: string,
+  ) =>
+    request<import("@/types").GatewayOutcomeResponse>(
+      `wallet/gateway/orders/${encodeURIComponent(order_id)}/outcome`,
+      "POST",
+      { action, attempt_id },
+    ),
+  cashfreeConfig: () =>
+    request<import("@/types").CashfreeConfig>("wallet/cashfree/config"),
+  cashfreeOrders: () =>
+    request<import("@/types").CashfreeOrderStatusItem[]>("wallet/cashfree/orders"),
+  createCashfreeOrder: (amount_paise: number, return_origin?: string) =>
+    request<import("@/types").CashfreeOrder>("wallet/cashfree/orders", "POST", {
+      amount_paise,
+      return_origin,
+    }),
+  verifyCashfreeOrder: (order_id: string) =>
+    request<import("@/types").CashfreeVerifyResult>(
+      `wallet/cashfree/orders/${encodeURIComponent(order_id)}/verify`,
+      "POST",
+      {},
+    ),
   createPayment: (amount_paise: number, device_id: string) =>
     request<import("@/types").PaymentSession>("merchant/payments", "POST", {
       amount_paise,
@@ -168,4 +258,33 @@ export const api = {
     request<any>("admin/overview"),
   adminTransactions: () =>
     request<any[]>("admin/transactions"),
+  sendVerification: (channel: "email" | "phone") =>
+    request<{ sent: boolean; channel: string; destination_masked: string; expires_in_seconds: number; dev_otp_preview?: string | null }>(
+      "auth/send-verification",
+      "POST",
+      { channel },
+    ),
+  verifyContact: (channel: "email" | "phone", code: string) =>
+    request<Person>("auth/verify-contact", "POST", { channel, code }),
+  acceptConsent: (body: {
+    consent_given: boolean;
+    privacy_notice_version?: string;
+    consent_version?: string;
+    purpose?: string;
+    client_channel?: string;
+  }) => request<Person>("auth/consent", "POST", body),
+  submitIdentityProofing: (body: {
+    document_type: "aadhaar_ref" | "pan_ref" | "passport_ref" | "driving_license";
+    document_last4: string;
+    full_name_confirmed: string;
+    attestation_accepted: boolean;
+  }) => request<Person>("auth/identity-verify", "POST", body),
+  biometricStatus: () => request<any>("biometrics/status"),
+  deleteBiometricData: () => request<any>("biometrics/my-data", "DELETE"),
+  adminReviews: () => request<any[]>("admin/reviews"),
+  decideReview: (templateId: string, decision: "approve" | "reject", notes?: string) =>
+    request<any>(`admin/reviews/${encodeURIComponent(templateId)}/decision`, "POST", {
+      decision,
+      notes,
+    }),
 };

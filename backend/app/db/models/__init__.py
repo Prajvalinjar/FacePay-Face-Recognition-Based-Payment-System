@@ -1,6 +1,6 @@
 from backend.app.db.base import Base
 from backend.app.db.models.user import User, UserSession
-from backend.app.db.models.biometric import BiometricTemplate, Enrollment
+from backend.app.db.models.biometric import BiometricTemplate, Enrollment, BiometricSample, BiometricConsentRecord
 from backend.app.db.models.store import Store, Device
 from backend.app.db.models.identification import IdentificationLog
 from backend.app.db.models.wallet import Wallet
@@ -9,6 +9,7 @@ from backend.app.db.models.payment import PaymentSession, Receipt
 from backend.app.db.models.audit import PaymentAuditLog, AuditLog
 from backend.app.db.models.registration import RegistrationCenter, RegistrationAppointment, AgentProfile
 from backend.app.db.models.notification import Notification
+from backend.app.db.models.cashfree_order import CashfreeTopupOrder, DemoPaymentAttempt
 
 __all__ = [
     "Base",
@@ -16,6 +17,8 @@ __all__ = [
     "UserSession",
     "BiometricTemplate",
     "Enrollment",
+    "BiometricSample",
+    "BiometricConsentRecord",
     "Store",
     "Device",
     "IdentificationLog",
@@ -30,4 +33,6 @@ __all__ = [
     "RegistrationAppointment",
     "AgentProfile",
     "Notification",
+    "CashfreeTopupOrder",
+    "DemoPaymentAttempt",
 ]

@@ -58,20 +58,18 @@ export function MerchantOverviewFeature() {
     <>
       {/* Emerald Green Hero Banner */}
       <div
+        className="hero-banner"
         style={{
           background: "linear-gradient(135deg, #064e3b 0%, #047857 50%, #059669 100%)",
           borderRadius: "1rem",
-          padding: "1.75rem 2rem",
+          padding: "1.5rem 1.75rem",
           color: "#ffffff",
-          marginBottom: "1.5rem",
+          marginBottom: "1.25rem",
           boxShadow: "0 10px 20px -5px rgba(5, 150, 105, 0.3)",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
         }}
       >
         <div>
-          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.25rem" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "0.25rem", flexWrap: "wrap" }}>
             <span style={{ fontSize: "0.72rem", fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#a7f3d0" }}>
               Retail Register Terminal
             </span>
@@ -79,9 +77,9 @@ export function MerchantOverviewFeature() {
               COUNTER #01
             </span>
           </div>
-          <h1 style={{ fontSize: "1.85rem", fontWeight: 800, margin: "0.25rem 0 0.35rem" }}>D-Mart — Store 001</h1>
+          <h1 style={{ fontSize: "clamp(1.35rem, 3vw, 1.85rem)", fontWeight: 800, margin: "0.25rem 0 0.35rem" }}>D-Mart — Store 001</h1>
           <p style={{ margin: 0, fontSize: "0.85rem", color: "#d1fae5" }}>
-            Outer Ring Road, Bellandur • Multi-Spectral Biometric POS Node Connected
+            Outer Ring Road, Bellandur • FacePay Biometric POS Node Connected
           </p>
         </div>
         <Link
@@ -106,7 +104,7 @@ export function MerchantOverviewFeature() {
       </div>
 
       {/* 5 Metric Cards */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: "1rem", marginBottom: "1.75rem" }}>
+      <div className="grid-5" style={{ marginBottom: "1.5rem" }}>
         <div className="card" style={{ padding: "1.25rem", borderRadius: "0.75rem" }}>
           <span style={{ fontSize: "0.8rem", color: "var(--muted)" }}>Today&apos;s Sales</span>
           <div style={{ fontSize: "1.75rem", fontWeight: 800, color: "var(--text)", margin: "0.25rem 0" }}>
@@ -151,7 +149,7 @@ export function MerchantOverviewFeature() {
       </div>
 
       {/* Grid: Live Retail Payment Feed (Left) & Terminal Node (Right) */}
-      <div style={{ display: "grid", gridTemplateColumns: "1.6fr 1fr", gap: "1.5rem" }}>
+      <div className="split-grid">
         {/* Live Retail Payment Feed */}
         <div className="card" style={{ padding: "1.5rem", borderRadius: "1rem" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.25rem" }}>

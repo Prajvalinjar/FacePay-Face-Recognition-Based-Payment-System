@@ -1,28 +1,87 @@
 "use client";
+import { useState } from "react";
 import Link from "next/link";
-import { ScanFace, ShieldCheck, Lock, Key, RefreshCw, CheckCircle2 } from "lucide-react";
-import { PageTitle, Badge } from "@/components/ui/common";
+import { useRouter } from "next/navigation";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { ScanFace, ShieldCheck, Lock, RefreshCw, Trash2, CheckCircle2, Clock, AlertTriangle } from "lucide-react";
+import { api } from "@/lib/api/client";
+import { PageTitle, Failure, Loading } from "@/components/ui/common";
 import { Button } from "@/components/ui/button";
 import type { Person } from "@/types";
 
 export function BiometricIdFeature({ me }: { me: Person | null }) {
-  const maskedId = "PP-BIO-2736-EC5F";
+  const router = useRouter();
+  const qc = useQueryClient();
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deletedBanner, setDeletedBanner] = useState(false);
+
+  const statusQuery = useQuery({
+    queryKey: ["biometricStatus", me?.id],
+    queryFn: () => api.biometricStatus(),
+    staleTime: 0,
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: () => api.deleteBiometricData(),
+    onSuccess: () => {
+      setConfirmDelete(false);
+      setDeletedBanner(true);
+      void qc.invalidateQueries({ queryKey: ["biometricStatus"] });
+      void qc.invalidateQueries({ queryKey: ["session-enrollment"] });
+      router.refresh();
+    },
+  });
+
+  const bio = statusQuery.data;
+  const canonicalStatus: string =
+    bio?.canonical_status || me?.biometric_canonical_status || "NOT_ENROLLED";
+  const displayLabel: string =
+    bio?.display_label ||
+    (canonicalStatus === "ACTIVE"
+      ? "Face Enrollment Active"
+      : canonicalStatus === "PENDING_REVIEW"
+        ? "Face Enrollment Under Review"
+        : canonicalStatus === "REJECTED"
+          ? "Enrollment Requires Attention"
+          : canonicalStatus === "SUSPENDED"
+            ? "Biometric Access Suspended"
+            : canonicalStatus === "RE_ENROLLMENT_REQUIRED"
+              ? "Update Face Enrollment"
+              : canonicalStatus === "ENROLLMENT_IN_PROGRESS"
+                ? "Enrollment in Progress"
+                : "Enroll Your Face");
+
+  const isActive = canonicalStatus === "ACTIVE";
+  const isErrorState = canonicalStatus === "REJECTED" || canonicalStatus === "SUSPENDED";
+  const maskedId = bio?.masked_id || "NOT-ENROLLED";
+  const paymentEligible = Boolean((bio?.payment_eligible ?? me?.payment_eligible) && isActive);
 
   return (
     <>
       <PageTitle
         tag="Customer security"
         title="Digital Biometric ID"
-        subtitle="Manage your encrypted biometric identity credentials, vault status, and merchant payment authorization eligibility."
+        subtitle="Manage your encrypted FacePay identity credentials, retention policy, and payment eligibility."
       />
 
-      <div style={{ maxWidth: "680px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "1.5rem" }}>
+      <div style={{ maxWidth: "720px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "1.25rem" }}>
+        {deletedBanner && (
+          <div className="notice success" role="status">
+            <CheckCircle2 size={18} />
+            <span>Your biometric templates and sample embeddings have been permanently deleted.</span>
+          </div>
+        )}
+
+        {statusQuery.isError && (
+          <Failure error={statusQuery.error} retry={() => statusQuery.refetch()} />
+        )}
+
         {/* Main Digital ID Card */}
         <div
           style={{
             background: "linear-gradient(135deg, #1e1b4b 0%, #312e81 50%, #4c1d95 100%)",
             borderRadius: "1.25rem",
-            padding: "2rem",
+            padding: "1.5rem",
             color: "#f8fafc",
             boxShadow: "0 10px 25px -5px rgba(76, 29, 149, 0.4)",
             border: "1px solid rgba(255, 255, 255, 0.15)",
@@ -30,82 +89,166 @@ export function BiometricIdFeature({ me }: { me: Person | null }) {
             overflow: "hidden",
           }}
         >
-          {/* Subtle watermark badge */}
-          <div style={{ position: "absolute", right: "-15px", bottom: "-20px", opacity: 0.08 }}>
+          <div style={{ position: "absolute", right: "-15px", bottom: "-20px", opacity: 0.08, pointerEvents: "none" }}>
             <ScanFace size={180} />
           </div>
 
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "1.5rem" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "0.75rem", marginBottom: "1.25rem" }}>
             <div>
               <span style={{ fontSize: "0.75rem", textTransform: "uppercase", letterSpacing: "0.08em", color: "#c4b5fd" }}>
-                PalmPay / FacePay ID Card
+                FacePay Digital Identity Card
               </span>
-              <h2 style={{ fontSize: "1.5rem", fontWeight: 800, margin: "0.25rem 0 0" }}>{me?.name || "Verified Citizen"}</h2>
-              <span style={{ fontSize: "0.8rem", color: "#a78bfa" }}>{me?.email}</span>
+              <h2 style={{ fontSize: "1.4rem", fontWeight: 800, margin: "0.25rem 0 0" }}>
+                {me?.name || "Customer Account"}
+              </h2>
+              <span style={{ fontSize: "0.8rem", color: "#a78bfa", wordBreak: "break-all" }}>{me?.email}</span>
             </div>
-            <div style={{ padding: "0.4rem 0.85rem", background: "rgba(16, 185, 129, 0.2)", borderRadius: "9999px", color: "#34d399", fontSize: "0.75rem", fontWeight: 700, display: "flex", alignItems: "center", gap: "0.35rem", border: "1px solid rgba(16, 185, 129, 0.4)" }}>
-              <ShieldCheck size={14} />
-              <span>ACTIVE</span>
+            <div
+              data-testid="biometric-id-status-pill"
+              style={{
+                padding: "0.4rem 0.85rem",
+                background: isActive
+                  ? "rgba(16, 185, 129, 0.2)"
+                  : isErrorState
+                    ? "rgba(239, 68, 68, 0.2)"
+                    : "rgba(245, 158, 11, 0.2)",
+                borderRadius: "9999px",
+                color: isActive ? "#34d399" : isErrorState ? "#fca5a5" : "#fcd34d",
+                fontSize: "0.75rem",
+                fontWeight: 700,
+                display: "flex",
+                alignItems: "center",
+                gap: "0.35rem",
+                border: isActive
+                  ? "1px solid rgba(16, 185, 129, 0.4)"
+                  : isErrorState
+                    ? "1px solid rgba(239, 68, 68, 0.4)"
+                    : "1px solid rgba(245, 158, 11, 0.4)",
+              }}
+            >
+              {isActive ? <ShieldCheck size={14} /> : isErrorState ? <AlertTriangle size={14} /> : <Clock size={14} />}
+              <span>{statusQuery.isLoading ? "CHECKING..." : displayLabel}</span>
             </div>
           </div>
 
-          <div style={{ marginBottom: "1.5rem" }}>
+          <div style={{ marginBottom: "1.25rem" }}>
             <span style={{ fontSize: "0.75rem", color: "#c4b5fd" }}>MASKED BIOMETRIC IDENTITY</span>
-            <div style={{ fontSize: "1.6rem", fontWeight: 700, fontFamily: "monospace", letterSpacing: "0.1em", marginTop: "0.25rem", color: "#f8fafc" }}>
-              {maskedId}
+            <div style={{ fontSize: "clamp(1.1rem, 4vw, 1.55rem)", fontWeight: 700, fontFamily: "monospace", letterSpacing: "0.08em", marginTop: "0.25rem", color: "#f8fafc" }}>
+              {statusQuery.isLoading ? "LOADING..." : maskedId}
             </div>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "1rem", paddingTop: "1.25rem", borderTop: "1px solid rgba(255, 255, 255, 0.15)", fontSize: "0.8rem" }}>
+          <div className="grid-3" style={{ gap: "0.85rem", paddingTop: "1rem", borderTop: "1px solid rgba(255, 255, 255, 0.15)", fontSize: "0.8rem" }}>
             <div>
-              <div style={{ color: "#c4b5fd", fontSize: "0.7rem" }}>Modality</div>
-              <div style={{ fontWeight: 600 }}>ArcFace 512-d</div>
+              <div style={{ color: "#c4b5fd", fontSize: "0.7rem" }}>Modality &amp; Version</div>
+              <div style={{ fontWeight: 600 }}>
+                {bio?.has_template ? `ArcFace 512-d · v${bio.version}` : "No active template"}
+              </div>
             </div>
             <div>
               <div style={{ color: "#c4b5fd", fontSize: "0.7rem" }}>Vault Encryption</div>
               <div style={{ fontWeight: 600 }}>AES-256-GCM</div>
             </div>
             <div>
-              <div style={{ color: "#c4b5fd", fontSize: "0.7rem" }}>Verification</div>
-              <div style={{ fontWeight: 600, color: "#34d399" }}>Eligible</div>
+              <div style={{ color: "#c4b5fd", fontSize: "0.7rem" }}>Retail Payments</div>
+              <div style={{ fontWeight: 600, color: paymentEligible ? "#34d399" : "#fcd34d" }}>
+                {paymentEligible
+                  ? "Eligible"
+                  : canonicalStatus === "PENDING_REVIEW"
+                    ? "Pending Review"
+                    : "Not Eligible"}
+              </div>
             </div>
           </div>
         </div>
 
-        {/* Security & Vault Details Card */}
-        <div className="card" style={{ padding: "1.5rem", borderRadius: "1rem" }}>
-          <h3 style={{ fontSize: "1.05rem", fontWeight: 700, marginBottom: "0.75rem", display: "flex", alignItems: "center", gap: "0.5rem" }}>
-            <Lock size={18} style={{ color: "#7c3aed" }} />
-            <span>Biometric Data Protection Principles</span>
-          </h3>
-          <p style={{ fontSize: "0.85rem", color: "var(--muted)", lineHeight: 1.6, margin: "0 0 1rem" }}>
-            Your biometric identity is stored in an encrypted vault. Under no circumstances are raw images or unencrypted embeddings transmitted or exposed over APIs. Biometric authentication decisions are verified server-side with calibrated similarity thresholds and presentation-attack detection.
-          </p>
+        {bio?.review_reason && (canonicalStatus === "PENDING_REVIEW" || canonicalStatus === "REJECTED") && (
+          <div
+            style={{
+              padding: "0.9rem 1rem",
+              borderRadius: "0.75rem",
+              background: canonicalStatus === "REJECTED" ? "#fef2f2" : "#fffbeb",
+              border: canonicalStatus === "REJECTED" ? "1px solid #fecaca" : "1px solid #fde68a",
+              color: canonicalStatus === "REJECTED" ? "#991b1b" : "#92400e",
+              fontSize: "0.85rem",
+            }}
+          >
+            <strong>{canonicalStatus === "REJECTED" ? "Attention Required:" : "Supervised Verification Pending:"}</strong>{" "}
+            {bio.review_reason}
+          </div>
+        )}
 
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: "1rem", borderTop: "1px solid var(--line)" }}>
+        {/* Security, Retention & Deletion Controls */}
+        <div className="card form-card stack">
+          <h3 style={{ fontSize: "1.05rem", fontWeight: 700, display: "flex", alignItems: "center", gap: "0.5rem" }}>
+            <Lock size={18} style={{ color: "#7c3aed" }} />
+            <span>Biometric Privacy, Retention &amp; Deletion</span>
+          </h3>
+          {statusQuery.isLoading ? (
+            <Loading label="Loading biometric status…" />
+          ) : (
+            <p style={{ fontSize: "0.86rem", color: "var(--muted)", lineHeight: 1.6 }}>
+              Your facial template is encrypted with AES-256-GCM and retained for{" "}
+              <strong>{bio?.retention_days ?? 365} days</strong>
+              {bio?.retention_expires_at
+                ? ` (scheduled expiry: ${new Date(bio.retention_expires_at).toLocaleDateString("en-IN")})`
+                : ""}. Raw camera photos are never saved on disk. You may re-enroll or permanently erase your biometric data at any time.
+            </p>
+          )}
+
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", paddingTop: "1rem", borderTop: "1px solid var(--line)" }}>
             <div style={{ fontSize: "0.85rem" }}>
-              <strong>Need to update your facial registration?</strong>
-              <div style={{ fontSize: "0.75rem", color: "var(--muted)" }}>Capture a fresh biometric sample to re-calibrate your identity.</div>
+              <strong>Update or reset facial biometrics</strong>
+              <div style={{ fontSize: "0.75rem", color: "var(--muted)" }}>
+                Use your device front camera to enroll, update, or permanently delete stored templates.
+              </div>
             </div>
-            <Link
-              href="/user/enroll"
-              className="btn sm"
+            <div className="actions">
+              <Button asChild>
+                <Link href="/user/enroll">
+                  <RefreshCw size={14} />
+                  {isActive ? "Manage / Update Face" : "Enroll Your Face"}
+                </Link>
+              </Button>
+              {bio?.has_template && !confirmDelete && (
+                <Button variant="outline" onClick={() => setConfirmDelete(true)}>
+                  <Trash2 size={14} />
+                  Delete Biometric Data
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {confirmDelete && (
+            <div
               style={{
-                padding: "0.5rem 1rem",
-                background: "#7c3aed",
-                color: "#fff",
-                borderRadius: "0.5rem",
-                fontWeight: 600,
-                fontSize: "0.85rem",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "0.4rem",
+                padding: "1rem",
+                borderRadius: "0.75rem",
+                background: "#fef2f2",
+                border: "1px solid #fecaca",
+                color: "#991b1b",
+                display: "grid",
+                gap: "0.75rem",
               }}
             >
-              <RefreshCw size={14} />
-              <span>Re-enroll Face</span>
-            </Link>
-          </div>
+              <div style={{ fontSize: "0.86rem" }}>
+                <strong>Confirm Permanent Biometric Deletion:</strong> This immediately revokes retail FacePay eligibility and deletes your encrypted template and consent record.
+              </div>
+              <div className="actions">
+                <Button
+                  onClick={() => deleteMutation.mutate()}
+                  disabled={deleteMutation.isPending}
+                  style={{ background: "#dc2626", color: "#fff" }}
+                >
+                  {deleteMutation.isPending ? "Deleting…" : "Confirm Permanent Delete"}
+                </Button>
+                <Button variant="outline" onClick={() => setConfirmDelete(false)}>
+                  Keep Template
+                </Button>
+              </div>
+              {deleteMutation.error && <Failure error={deleteMutation.error} />}
+            </div>
+          )}
         </div>
       </div>
     </>

@@ -58,29 +58,27 @@ export function AdminOverviewFeature() {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "1.75rem" }}>
-      {/* Platform Governance & Telemetry Banner Matching Screenshot 1 */}
+      {/* Platform Governance & Telemetry Banner */}
       <div
+        className="hero-banner"
         style={{
           background: "linear-gradient(135deg, #090919 0%, #171738 50%, #201e50 100%)",
           borderRadius: "1.25rem",
-          padding: "2rem 2.5rem",
+          padding: "1.75rem 2rem",
           color: "#ffffff",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
           border: "1px solid rgba(255, 255, 255, 0.12)",
           boxShadow: "0 10px 25px -5px rgba(0, 0, 0, 0.4)",
         }}
       >
         <div>
           <span style={{ fontSize: "0.75rem", fontWeight: 700, letterSpacing: "0.08em", color: "#a5b4fc", textTransform: "uppercase" }}>
-            PLATFORM GOVERNANCE & TELEMETRY
+            PLATFORM GOVERNANCE &amp; TELEMETRY
           </span>
-          <h1 style={{ fontSize: "2rem", fontWeight: 800, margin: "0.35rem 0 0.4rem", letterSpacing: "-0.01em" }}>
-            PalmPay Platform Command Center
+          <h1 style={{ fontSize: "clamp(1.35rem, 3vw, 2rem)", fontWeight: 800, margin: "0.35rem 0 0.4rem", letterSpacing: "-0.01em" }}>
+            FacePay Platform Command Center
           </h1>
           <p style={{ color: "#c7d2fe", fontSize: "0.9rem", margin: 0 }}>
-            Real-time biometric ledger telemetry across retail merchants & enrollment lounges
+            Real-time biometric ledger telemetry across retail merchants &amp; enrollment lounges
           </p>
         </div>
 
@@ -104,8 +102,8 @@ export function AdminOverviewFeature() {
         </div>
       </div>
 
-      {/* 6 Metrics Grid Matching Screenshot 1 */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(6, 1fr)", gap: "1rem" }}>
+      {/* 6 Metrics Grid */}
+      <div className="grid-6">
         <div className="card" style={{ padding: "1.25rem" }}>
           <div style={{ fontSize: "0.8rem", color: "var(--muted)", marginBottom: "0.35rem" }}>Total Registered Users</div>
           <div style={{ fontSize: "1.75rem", fontWeight: 800 }}>{data.total_users}</div>
@@ -155,8 +153,8 @@ export function AdminOverviewFeature() {
         </div>
       </div>
 
-      {/* Split Grid: Chart Left & Geographic Density Right Matching Screenshot 1 */}
-      <div style={{ display: "grid", gridTemplateColumns: "1.6fr 1fr", gap: "1.5rem" }}>
+      {/* Split Grid: Chart Left & Geographic Density Right */}
+      <div className="split-grid">
         {/* Hourly Retail Volume Chart */}
         <div className="card" style={{ padding: "1.75rem" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "1.25rem" }}>

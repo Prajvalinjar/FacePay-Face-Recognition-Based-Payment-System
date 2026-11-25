@@ -26,9 +26,9 @@ export function MerchantTransactionsFeature() {
         subtitle="All biometric checkouts and customer authorizations processed at this retail store."
       />
 
-      <div className="card" style={{ padding: "1.75rem" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.5rem" }}>
-          <div style={{ position: "relative", width: "320px" }}>
+      <div className="card" style={{ padding: "1.25rem" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", marginBottom: "1.25rem" }}>
+          <div style={{ position: "relative", width: "100%", maxWidth: "340px" }}>
             <Search size={16} style={{ position: "absolute", left: "0.75rem", top: "50%", transform: "translateY(-50%)", color: "var(--muted)" }} />
             <input
               type="text"

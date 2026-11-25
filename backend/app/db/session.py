@@ -1,11 +1,24 @@
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from backend.app.core.config import settings
 
-# Create async engine
+is_sqlite = settings.DATABASE_URL.startswith("sqlite")
+
+engine_kwargs = {
+    "echo": False,
+    "future": True,
+}
+if not is_sqlite:
+    engine_kwargs.update({
+        "pool_pre_ping": True,
+        "pool_size": 10,
+        "max_overflow": 20,
+        "pool_recycle": 1800,
+    })
+
+# Create async engine (PostgreSQL in production, SQLite in local dev)
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=False,
-    future=True
+    **engine_kwargs
 )
 
 # Async session factory

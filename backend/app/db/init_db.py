@@ -1,6 +1,6 @@
 import asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func
 from backend.app.core.config import settings
 from backend.app.core.security import hash_password
 from backend.app.db.session import engine, AsyncSessionLocal
@@ -9,61 +9,150 @@ from backend.app.db.models import (
     User, Store, Device, Wallet, BiometricTemplate, Enrollment,
     IdentificationLog, LedgerTransaction, LedgerEntry, PaymentSession, Receipt,
     PaymentAuditLog, AuditLog, RegistrationCenter, RegistrationAppointment,
-    AgentProfile, Notification
+    AgentProfile, Notification, CashfreeTopupOrder
 )
+
+DEMO_EMAIL_MIGRATIONS = {
+    "admin@palmpass.local": "admin@facepay.local",
+    "store@palmpass.local": "store@facepay.local",
+    "user@palmpass.local": "user@facepay.local",
+    "agent@palmpass.local": "agent@facepay.local",
+}
+
+
+async def migrate_demo_accounts_to_facepay(session: AsyncSession):
+    """Safely migrate system demo account emails from @palmpass.local to @facepay.local without altering UUIDs, hashes, wallets, or records."""
+    changed = False
+    for old_email, new_email in DEMO_EMAIL_MIGRATIONS.items():
+        old_res = await session.execute(select(User).where(func.lower(User.email) == old_email))
+        old_user = old_res.scalar_one_or_none()
+        if not old_user:
+            continue
+        new_res = await session.execute(select(User).where(func.lower(User.email) == new_email))
+        if new_res.scalar_one_or_none():
+            # Target already exists; do not violate unique email constraint
+            continue
+        old_user.email = new_email
+        if old_user.workspace == "PalmPay Platform HQ":
+            old_user.workspace = "FacePay Platform HQ"
+        session.add(AuditLog(
+            actor_id="SYSTEM",
+            action="demo_account.email_migrated",
+            resource_type="user",
+            resource_id=old_user.id,
+            details={"previous_email": old_email, "migrated_email": new_email},
+        ))
+        changed = True
+    if changed:
+        await session.flush()
+
+
+def ensure_sqlite_columns(sync_conn) -> None:
+    """Apply additive SQLite column migrations across existing tables (PostgreSQL uses Alembic)."""
+    if sync_conn.dialect.name != "sqlite":
+        return
+    migrations = {
+        "payment_sessions": [
+            ("challenge_nonce", "TEXT"),
+            ("capture_hash", "TEXT"),
+            ("capture_auth_token", "TEXT"),
+            ("liveness_status", "TEXT"),
+            ("liveness_score", "REAL"),
+            ("attack_type", "TEXT"),
+        ],
+        "users": [
+            ("email_verified", "BOOLEAN DEFAULT 1 NOT NULL"),
+            ("phone_verified", "BOOLEAN DEFAULT 0 NOT NULL"),
+            ("identity_verified", "BOOLEAN DEFAULT 1 NOT NULL"),
+            ("identity_verification_level", "TEXT DEFAULT 'seed_verified' NOT NULL"),
+            ("identity_document_last4", "TEXT"),
+            ("privacy_notice_version", "TEXT"),
+            ("privacy_notice_accepted_at", "DATETIME"),
+            ("payment_eligible", "BOOLEAN DEFAULT 1 NOT NULL"),
+            ("verification_code_hash", "TEXT"),
+            ("verification_code_expires_at", "DATETIME"),
+            ("verification_attempts", "INTEGER DEFAULT 0 NOT NULL"),
+        ],
+        "enrollments": [
+            ("challenge_nonce", "TEXT"),
+            ("expires_at", "DATETIME"),
+            ("capture_channel", "TEXT DEFAULT 'web_browser' NOT NULL"),
+            ("liveness_status", "TEXT"),
+            ("min_liveness_score", "REAL"),
+            ("reviewed_by", "TEXT"),
+            ("review_notes", "TEXT"),
+        ],
+        "biometric_templates": [
+            ("capture_channel", "TEXT DEFAULT 'web_browser' NOT NULL"),
+            ("liveness_score", "REAL"),
+            ("review_reason", "TEXT"),
+            ("reviewed_by", "TEXT"),
+            ("reviewed_at", "DATETIME"),
+            ("retention_expires_at", "DATETIME"),
+        ],
+        "cashfree_topup_orders": [
+            ("provider_mode", "TEXT DEFAULT 'cashfree_sandbox' NOT NULL"),
+            ("idempotency_key", "TEXT"),
+            ("dummy_instrument", "TEXT"),
+            ("failure_reason", "TEXT"),
+            ("receipt_number", "TEXT"),
+            ("expires_at", "DATETIME"),
+            ("upi_sub_method", "TEXT"),
+            ("attempt_status", "TEXT"),
+            ("attempt_count", "INTEGER DEFAULT 0 NOT NULL"),
+            ("completed_at", "DATETIME"),
+        ],
+    }
+    for table, columns in migrations.items():
+        try:
+            res = sync_conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()
+            cols = {r[1] for r in res}
+            for col_name, col_type in columns:
+                if col_name not in cols:
+                    sync_conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_type}")
+                    print(f"✓ Migrated {table}: added column {col_name}")
+        except Exception as e:
+            print(f"[!] Migration notice ({table}): {e}")
+    try:
+        sync_conn.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ix_cashfree_topup_orders_idempotency_key "
+            "ON cashfree_topup_orders (idempotency_key)"
+        )
+    except Exception as e:
+        print(f"[!] Index notice (cashfree_topup_orders): {e}")
+
 
 async def init_db():
     print(f"Initializing database using {settings.DATABASE_URL}...")
-    
+
     # Create all tables
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        
-        # SQLite schema migration for PAD / Nonce columns in payment_sessions
-        def _migrate_sqlite_columns(sync_conn):
-            try:
-                res = sync_conn.execute("PRAGMA table_info(payment_sessions)").fetchall()
-                cols = {r[1] for r in res}
-                new_cols = [
-                    ("challenge_nonce", "TEXT"),
-                    ("capture_hash", "TEXT"),
-                    ("capture_auth_token", "TEXT"),
-                    ("liveness_status", "TEXT"),
-                    ("liveness_score", "REAL"),
-                    ("attack_type", "TEXT")
-                ]
-                for col_name, col_type in new_cols:
-                    if col_name not in cols:
-                        sync_conn.execute(f"ALTER TABLE payment_sessions ADD COLUMN {col_name} {col_type}")
-                        print(f"✓ Migrated payment_sessions: added column {col_name}")
-            except Exception as e:
-                print(f"[!] Migration notice: {e}")
-
-        await conn.run_sync(_migrate_sqlite_columns)
+        await conn.run_sync(ensure_sqlite_columns)
     print("✓ All tables created successfully.")
 
-    # Seed default data
     async with AsyncSessionLocal() as session:
-        # Check if already seeded
-        result = await session.execute(select(User).where(User.email.in_(["admin@palmpass.local", "admin@facepay.local"])))
+        await migrate_demo_accounts_to_facepay(session)
+
+        result = await session.execute(select(User).where(User.email.in_(["admin@facepay.local", "admin@palmpass.local"])))
         if result.scalar_one_or_none():
-            # Check if centers and agent need to be seeded
             await seed_centers_and_agent(session)
+            await session.commit()
             print("✓ Database already seeded.")
             return
 
-        print("Seeding initial accounts, stores, wallets, centers, and agents...")
-        
+        print("Seeding initial accounts, stores, wallets (₹0.00 default), centers, and agents...")
+
         # 1. Admin
         admin = User(
             id="USR-ADMIN-01",
             name="Priya Nair",
-            email="admin@palmpass.local",
+            email="admin@facepay.local",
             phone="+91 98765 43210",
             password_hash=hash_password("admin123"),
             role="admin",
             status="active",
-            workspace="PalmPay Platform HQ"
+            workspace="FacePay Platform HQ"
         )
         session.add(admin)
 
@@ -71,7 +160,7 @@ async def init_db():
         store_owner = User(
             id="USR-STORE-01",
             name="Rajesh Verma",
-            email="store@palmpass.local",
+            email="store@facepay.local",
             phone="+91 98765 11111",
             password_hash=hash_password("store123"),
             role="store",
@@ -81,7 +170,7 @@ async def init_db():
         session.add(store_owner)
         await session.flush()
 
-        # Merchant Store (D-Mart - Store 001)
+        # Merchant Store
         store = Store(
             id="STR-101",
             name="D-Mart - Store 001",
@@ -96,12 +185,12 @@ async def init_db():
         device1 = Device(
             id="DEV-101",
             store_id=store.id,
-            name="PALMPAY TERMINAL #001 (Counter 1 - Main)",
+            name="FACEPAY TERMINAL #001 (Counter 1 - Main)",
             device_type="browser-rgb",
             hardware_id="HW-POS-001",
             status="Active",
             ready=True,
-            message="Online and ready for scan"
+            message="Online and ready for face scan"
         )
         device2 = Device(
             id="DEV-102",
@@ -115,22 +204,22 @@ async def init_db():
         )
         session.add_all([device1, device2])
 
-        # Merchant Wallet
+        # Merchant Wallet (₹0.00 default — no automatic pre-credit)
         merchant_wallet = Wallet(
             id="WLT-MERCHANT-01",
             user_id=store_owner.id,
-            balance_paise=150000,  # ₹1,500.00
+            balance_paise=0,
             wallet_type="merchant",
             status="active",
             daily_limit_paise=10000000
         )
         session.add(merchant_wallet)
 
-        # 3. Customer User
+        # 3. Demo Customer User (starts at ₹0.00; requires explicit demo top-up)
         user = User(
             id="USR-USER-01",
-            name="Test Automator",
-            email="user@palmpass.local",
+            name="Demo Customer",
+            email="user@facepay.local",
             phone="+91 98765 22222",
             password_hash=hash_password("user123"),
             role="user",
@@ -140,56 +229,28 @@ async def init_db():
         session.add(user)
         await session.flush()
 
-        # Customer Wallet (funded with demo ₹10,00,250.00 = 100025000 paise)
         user_wallet = Wallet(
             id="WLT-USER-01",
             user_id=user.id,
-            balance_paise=100025000,
+            balance_paise=0,
             wallet_type="customer",
             status="active",
             daily_limit_paise=2500000
         )
         session.add(user_wallet)
 
-        # 4. Field Registration Agent
-        agent_user = User(
-            id="USR-AGENT-01",
-            name="Vikram Patel",
-            email="agent@palmpass.local",
-            phone="+91 98765 33333",
-            password_hash=hash_password("agent123"),
-            role="agent",
-            status="active",
-            workspace="Field Registration Operations"
-        )
-        session.add(agent_user)
-        await session.flush()
-
-        agent_profile = AgentProfile(
-            user_id=agent_user.id,
-            agent_code="PP-AGT-4401",
-            name="Vikram Patel",
-            certification="L2 CERTIFIED",
-            hub="Koramangala Hub",
-            device_name="Portable USB Biometric Scanner",
-            scanner_id="#AGT-04",
-            battery_pct=94,
-            status="Active"
-        )
-        session.add(agent_profile)
-
         await seed_centers_and_agent(session)
         await session.commit()
-        print("✓ Initial accounts, stores, wallets, centers, and agents seeded successfully.")
+        print("✓ Initial accounts, stores, wallets (₹0.00), centers, and agents seeded successfully.")
+
 
 async def seed_centers_and_agent(session: AsyncSession):
-    # Check & seed agent user
     agent = await session.get(User, "USR-AGENT-01")
     if not agent:
         agent_user = User(
             id="USR-AGENT-01",
             name="Vikram Patel",
-            email="agent@palmpass.local",
+            email="agent@facepay.local",
             phone="+91 98765 33333",
             password_hash=hash_password("agent123"),
             role="agent",
@@ -199,11 +260,11 @@ async def seed_centers_and_agent(session: AsyncSession):
         session.add(agent_user)
         await session.flush()
 
-    prof_res = await session.execute(select(AgentProfile).where(AgentProfile.agent_code == "PP-AGT-4401"))
+    prof_res = await session.execute(select(AgentProfile).where(AgentProfile.user_id == "USR-AGENT-01"))
     if not prof_res.scalar_one_or_none():
         agent_profile = AgentProfile(
             user_id="USR-AGENT-01",
-            agent_code="PP-AGT-4401",
+            agent_code="FP-AGT-4401",
             name="Vikram Patel",
             certification="L2 CERTIFIED",
             hub="Koramangala Hub",
@@ -214,13 +275,12 @@ async def seed_centers_and_agent(session: AsyncSession):
         )
         session.add(agent_profile)
 
-    # Check & seed centers
     c_res = await session.execute(select(RegistrationCenter))
     if not c_res.scalars().first():
         centers = [
             RegistrationCenter(
                 id="CTR-01",
-                name="PalmPay Bandra West Lounge",
+                name="FacePay Bandra West Lounge",
                 address="Linking Road, Bandra West, Mumbai",
                 city="Mumbai",
                 hub_group="Mumbai Metro Hubs",
@@ -230,7 +290,7 @@ async def seed_centers_and_agent(session: AsyncSession):
             ),
             RegistrationCenter(
                 id="CTR-02",
-                name="PalmPay Bellandur Tech Park Kiosk",
+                name="FacePay Bellandur Tech Park Kiosk",
                 address="Ecospace Business Park, Bellandur, Bengaluru",
                 city="Bengaluru",
                 hub_group="Bengaluru Metro Hubs",
@@ -240,7 +300,7 @@ async def seed_centers_and_agent(session: AsyncSession):
             ),
             RegistrationCenter(
                 id="CTR-03",
-                name="PalmPay Connaught Place Lounge",
+                name="FacePay Connaught Place Lounge",
                 address="Barakhamba Road, Connaught Place, New Delhi",
                 city="Delhi NCR",
                 hub_group="Delhi NCR Hubs",
@@ -250,7 +310,7 @@ async def seed_centers_and_agent(session: AsyncSession):
             ),
             RegistrationCenter(
                 id="CTR-04",
-                name="PalmPay Cyber City Center",
+                name="FacePay Cyber City Center",
                 address="DLF Cyber City, Phase 2, Gurugram",
                 city="Delhi NCR",
                 hub_group="Delhi NCR Hubs",
@@ -260,7 +320,7 @@ async def seed_centers_and_agent(session: AsyncSession):
             ),
             RegistrationCenter(
                 id="CTR-05",
-                name="PalmPay HITEC City Hub",
+                name="FacePay HITEC City Hub",
                 address="Madhapur, HITEC City, Hyderabad",
                 city="Hyderabad",
                 hub_group="Hyderabad Hubs",
@@ -270,7 +330,7 @@ async def seed_centers_and_agent(session: AsyncSession):
             ),
             RegistrationCenter(
                 id="CTR-06",
-                name="PalmPay HSR Layout Center",
+                name="FacePay HSR Layout Center",
                 address="Sector 1, HSR Layout, Bengaluru",
                 city="Bengaluru",
                 hub_group="Bengaluru Metro Hubs",
@@ -281,7 +341,6 @@ async def seed_centers_and_agent(session: AsyncSession):
         ]
         session.add_all(centers)
 
-    # Check & seed appointments
     apt_res = await session.execute(select(RegistrationAppointment))
     if not apt_res.scalars().first():
         appts = [
@@ -317,6 +376,7 @@ async def seed_centers_and_agent(session: AsyncSession):
         session.add_all(appts)
 
     await session.commit()
+
 
 if __name__ == "__main__":
     asyncio.run(init_db())

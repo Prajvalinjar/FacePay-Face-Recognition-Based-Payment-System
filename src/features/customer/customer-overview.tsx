@@ -1,5 +1,4 @@
 "use client";
-import { useState } from "react";
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -11,56 +10,117 @@ import {
   ArrowRight,
   TrendingUp,
   History,
-  Lock,
+  CheckCircle2,
+  Clock,
+  AlertTriangle,
 } from "lucide-react";
 import { api } from "@/lib/api/client";
 import type { Person } from "@/types";
-import { Loading, Badge } from "@/components/ui/common";
-import { WalletFeature } from "@/features/wallet/wallet";
+import { Loading, Failure } from "@/components/ui/common";
+
+const BIO_LABELS: Record<string, string> = {
+  NOT_ENROLLED: "Enroll Your Face",
+  ENROLLMENT_IN_PROGRESS: "Enrollment in Progress",
+  PENDING_REVIEW: "Face Enrollment Under Review",
+  ACTIVE: "Face Enrollment Active",
+  REJECTED: "Enrollment Requires Attention",
+  SUSPENDED: "Biometric Access Suspended",
+  RE_ENROLLMENT_REQUIRED: "Update Face Enrollment",
+};
 
 export function CustomerOverview({ me }: { me?: Person | null }) {
-  const [topUpModalOpen, setTopUpModalOpen] = useState(false);
-
   const walletQuery = useQuery({
-    queryKey: ["wallet"],
+    queryKey: ["wallet", me?.id],
     queryFn: () => api.wallet(),
+    refetchInterval: 10000,
+    staleTime: 0,
   });
 
   const historyQuery = useQuery({
-    queryKey: ["walletHistory"],
+    queryKey: ["walletHistory", me?.id],
     queryFn: () => api.walletHistory(),
+    refetchInterval: 10000,
+    staleTime: 0,
+  });
+
+  const bioQuery = useQuery({
+    queryKey: ["biometricStatus", me?.id],
+    queryFn: () => api.biometricStatus(),
+    staleTime: 0,
   });
 
   const wallet = walletQuery.data;
   const history = historyQuery.data?.transactions || [];
+  const bio = bioQuery.data;
 
-  const balance = wallet?.balance_rupees ?? 1000250.0;
   const totalTransactions = history.length;
-  // Calculate total debited
-  const totalSpent = history
-    .filter((tx) => tx.transaction_type !== "topup" && !tx.description.includes("+"))
-    .reduce((sum, tx) => sum + tx.amount_rupees, 0);
+
+  // Authoritative spending metric: completed customer debit entries excluding top-ups, refunds, and opening reconciliations
+  const debitTransactions = history.filter((tx) => {
+    const dir = tx.direction ?? tx.entries?.[0]?.entry_type;
+    return (
+      tx.status === "completed" &&
+      dir === "debit" &&
+      tx.transaction_type !== "topup" &&
+      tx.transaction_type !== "refund" &&
+      tx.transaction_type !== "opening_balance"
+    );
+  });
+  const totalSpent = debitTransactions.reduce((sum, tx) => sum + tx.amount_rupees, 0);
 
   const recentTxs = history.slice(0, 5);
 
+  // Separate KYC / identity verification state from biometric enrollment state
+  const contactVerified = Boolean(
+    bio?.email_verified ?? bio?.phone_verified ?? me?.email_verified ?? me?.phone_verified
+  );
+  const identityVerified = Boolean(bio?.identity_verified ?? me?.identity_verified);
+  const verificationBadge = identityVerified
+    ? { label: "KYC VERIFIED", bg: "rgba(16, 185, 129, 0.15)", color: "#10b981", border: "rgba(16, 185, 129, 0.35)" }
+    : contactVerified
+      ? { label: "IDENTITY PROOFING PENDING", bg: "rgba(245, 158, 11, 0.15)", color: "#fbbf24", border: "rgba(245, 158, 11, 0.35)" }
+      : { label: "CONTACT VERIFICATION PENDING", bg: "rgba(245, 158, 11, 0.15)", color: "#fbbf24", border: "rgba(245, 158, 11, 0.35)" };
+
+  const bioCanonical: string =
+    bio?.canonical_status || me?.biometric_canonical_status || "NOT_ENROLLED";
+  const bioLabel: string =
+    bio?.display_label || BIO_LABELS[bioCanonical] || "Enroll Your Face";
+  const isBioActive = bioCanonical === "ACTIVE";
+  const paymentEligible = Boolean(
+    (bio?.payment_eligible ?? me?.payment_eligible) && isBioActive
+  );
+
+  const bioDotColor = isBioActive
+    ? "#10b981"
+    : bioCanonical === "REJECTED" || bioCanonical === "SUSPENDED"
+      ? "#ef4444"
+      : "#fbbf24";
+
+  const enrollActionLabel =
+    bioCanonical === "ACTIVE"
+      ? "Manage Face Enrollment"
+      : bioCanonical === "PENDING_REVIEW" || bioCanonical === "ENROLLMENT_IN_PROGRESS"
+        ? "View Enrollment Status"
+        : bioCanonical === "RE_ENROLLMENT_REQUIRED"
+          ? "Update Face Enrollment"
+          : "Enroll Your Face";
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1.75rem" }}>
-      {/* Top Banner Matching Screenshot 8 */}
+    <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }}>
+      {/* Top Banner */}
       <div
+        className="hero-banner"
         style={{
           background: "linear-gradient(135deg, #09090b 0%, #18181b 60%, #27272a 100%)",
           borderRadius: "1.25rem",
-          padding: "2rem 2.5rem",
+          padding: "1.75rem 2rem",
           color: "#ffffff",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
           border: "1px solid rgba(255, 255, 255, 0.12)",
           boxShadow: "0 10px 25px -5px rgba(0, 0, 0, 0.4)",
         }}
       >
         <div>
-          <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", marginBottom: "0.4rem" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "0.6rem", marginBottom: "0.45rem", flexWrap: "wrap" }}>
             <span style={{ fontSize: "0.75rem", fontWeight: 700, letterSpacing: "0.08em", color: "#a1a1aa", textTransform: "uppercase" }}>
               WELCOME BACK
             </span>
@@ -70,126 +130,174 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
                 fontWeight: 700,
                 padding: "0.2rem 0.6rem",
                 borderRadius: "9999px",
-                background: "rgba(16, 185, 129, 0.15)",
-                color: "#10b981",
-                border: "1px solid rgba(16, 185, 129, 0.3)",
+                background: verificationBadge.bg,
+                color: verificationBadge.color,
+                border: `1px solid ${verificationBadge.border}`,
               }}
             >
-              VERIFIED CITIZEN
+              {verificationBadge.label}
+            </span>
+            <span
+              style={{
+                fontSize: "0.7rem",
+                fontWeight: 700,
+                padding: "0.2rem 0.6rem",
+                borderRadius: "9999px",
+                background: paymentEligible ? "rgba(16, 185, 129, 0.12)" : "rgba(148, 163, 184, 0.16)",
+                color: paymentEligible ? "#34d399" : "#cbd5e1",
+                border: paymentEligible ? "1px solid rgba(16, 185, 129, 0.3)" : "1px solid rgba(148, 163, 184, 0.3)",
+              }}
+            >
+              {paymentEligible ? "FACEPAY CHECKOUT READY" : "CHECKOUT NOT ACTIVE"}
             </span>
           </div>
 
-          <h1 style={{ fontSize: "2rem", fontWeight: 800, margin: "0 0 0.35rem", letterSpacing: "-0.01em" }}>
-            {me?.name || "Test Automator"}
+          <h1 style={{ fontSize: "clamp(1.35rem, 3vw, 2rem)", fontWeight: 800, margin: "0 0 0.35rem", letterSpacing: "-0.01em" }}>
+            {me?.name || "Customer Account"}
           </h1>
-          <div style={{ fontSize: "0.8rem", color: "#71717a", fontFamily: "monospace" }}>
-            Account ID: {me?.id || "82867b6f-0b5f-4ac3-a610-fd2abfc76075"}
+          <div style={{ fontSize: "0.78rem", color: "#94a3b8", fontFamily: "monospace", wordBreak: "break-all" }}>
+            Account ID: {me?.id || "—"}
           </div>
         </div>
 
-        {/* Right Linked ID Badge */}
+        {/* Right Linked Biometric ID Card */}
         <div
           style={{
             background: "rgba(39, 39, 42, 0.7)",
             border: "1px solid rgba(255, 255, 255, 0.1)",
             borderRadius: "0.75rem",
-            padding: "1rem 1.5rem",
+            padding: "0.9rem 1.25rem",
             display: "flex",
             alignItems: "center",
-            gap: "1rem",
+            gap: "0.85rem",
+            flexWrap: "wrap",
           }}
         >
           <div
             style={{
-              width: "2.75rem",
-              height: "2.75rem",
+              width: "2.5rem",
+              height: "2.5rem",
               borderRadius: "0.6rem",
               background: "rgba(124, 58, 237, 0.2)",
               color: "#a78bfa",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
+              flexShrink: 0,
             }}
           >
-            <ShieldCheck size={24} />
+            <ShieldCheck size={22} />
           </div>
           <div>
             <div style={{ fontSize: "0.7rem", fontWeight: 700, color: "#a1a1aa", letterSpacing: "0.05em", textTransform: "uppercase" }}>
-              LINKED BIOMETRIC ID
+              LINKED FACEPAY ID
             </div>
-            <div style={{ fontSize: "1.1rem", fontWeight: 700, fontFamily: "monospace", color: "#f4f4f5", marginTop: "0.15rem" }}>
-              PP-BIO-2736-EC5F
+            <div style={{ fontSize: "1rem", fontWeight: 700, fontFamily: "monospace", color: "#f4f4f5", marginTop: "0.15rem" }}>
+              {bioQuery.isLoading ? "LOADING..." : bio?.masked_id || "NOT ASSIGNED"}
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: "0.35rem", fontSize: "0.75rem", color: "#10b981", marginTop: "0.15rem" }}>
-              <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: "#10b981", display: "inline-block" }} />
-              <span>Biometrics Active</span>
+            <div style={{ display: "flex", alignItems: "center", gap: "0.35rem", fontSize: "0.75rem", color: bioDotColor, marginTop: "0.15rem" }}>
+              <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: bioDotColor, display: "inline-block" }} />
+              <span>{bioLabel}</span>
             </div>
           </div>
         </div>
       </div>
 
-      {/* 4 Stat Cards Matching Screenshot 8 */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "1.25rem" }}>
-        <div className="card" style={{ padding: "1.5rem" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--muted)", fontSize: "0.85rem", marginBottom: "0.5rem" }}>
+      {/* 4 Stat Cards */}
+      <div className="grid-4">
+        <div className="card" style={{ padding: "1.25rem" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--muted)", fontSize: "0.82rem", marginBottom: "0.5rem" }}>
             <span>Available Balance</span>
             <CreditCard size={18} style={{ color: "#7c3aed" }} />
           </div>
-          <div style={{ fontSize: "1.75rem", fontWeight: 800, color: "var(--text)" }}>
-            {walletQuery.isLoading ? <Loading /> : `₹${balance.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`}
-          </div>
+          {walletQuery.isLoading ? (
+            <Loading label="Loading balance…" />
+          ) : walletQuery.isError ? (
+            <Failure error={walletQuery.error} retry={() => walletQuery.refetch()} />
+          ) : (
+            <div data-testid="overview-wallet-balance" style={{ fontSize: "clamp(1.25rem, 3vw, 1.65rem)", fontWeight: 800, color: "var(--text)" }}>
+              ₹{wallet!.balance_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </div>
+          )}
           <div style={{ fontSize: "0.75rem", color: "#10b981", display: "flex", alignItems: "center", gap: "0.3rem", marginTop: "0.5rem" }}>
             <TrendingUp size={14} />
-            <span>Live PostgreSQL Ledger</span>
+            <span>Live Double-Entry Ledger</span>
           </div>
         </div>
 
-        <div className="card" style={{ padding: "1.5rem" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--muted)", fontSize: "0.85rem", marginBottom: "0.5rem" }}>
-            <span>Spending History</span>
+        <div className="card" style={{ padding: "1.25rem" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--muted)", fontSize: "0.82rem", marginBottom: "0.5rem" }}>
+            <span>Total Spending</span>
             <ArrowRight size={18} style={{ color: "#f59e0b" }} />
           </div>
-          <div style={{ fontSize: "1.75rem", fontWeight: 800, color: "var(--text)" }}>
-            ₹{totalSpent > 0 ? totalSpent.toLocaleString("en-IN", { minimumFractionDigits: 2 }) : "950.00"}
-          </div>
+          {historyQuery.isLoading ? (
+            <Loading label="Loading…" />
+          ) : historyQuery.isError ? (
+            <Failure error={historyQuery.error} retry={() => historyQuery.refetch()} />
+          ) : (
+            <div data-testid="overview-total-spending" style={{ fontSize: "clamp(1.25rem, 3vw, 1.65rem)", fontWeight: 800, color: "var(--text)" }}>
+              ₹{totalSpent.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+            </div>
+          )}
           <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginTop: "0.5rem" }}>
-            Across {totalTransactions > 0 ? totalTransactions : 2} transactions
+            Across {debitTransactions.length} completed debit{debitTransactions.length === 1 ? "" : "s"}
           </div>
         </div>
 
-        <div className="card" style={{ padding: "1.5rem" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--muted)", fontSize: "0.85rem", marginBottom: "0.5rem" }}>
+        <div className="card" style={{ padding: "1.25rem" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--muted)", fontSize: "0.82rem", marginBottom: "0.5rem" }}>
             <span>Biometric Identity</span>
-            <ShieldCheck size={18} style={{ color: "#10b981" }} />
+            {bioCanonical === "REJECTED" || bioCanonical === "SUSPENDED" ? (
+              <AlertTriangle size={18} style={{ color: "#ef4444" }} />
+            ) : bioCanonical === "ACTIVE" ? (
+              <CheckCircle2 size={18} style={{ color: "#10b981" }} />
+            ) : (
+              <Clock size={18} style={{ color: "#d97706" }} />
+            )}
           </div>
-          <div style={{ fontSize: "1.75rem", fontWeight: 800, color: "#10b981" }}>ACTIVE</div>
+          {bioQuery.isLoading ? (
+            <Loading label="Checking…" />
+          ) : bioQuery.isError ? (
+            <Failure error={bioQuery.error} retry={() => bioQuery.refetch()} />
+          ) : (
+            <div
+              data-testid="overview-biometric-status"
+              style={{
+                fontSize: "clamp(1rem, 2.2vw, 1.25rem)",
+                fontWeight: 800,
+                color: isBioActive ? "#10b981" : bioCanonical === "REJECTED" || bioCanonical === "SUSPENDED" ? "#dc2626" : "#d97706",
+              }}
+            >
+              {bioLabel}
+            </div>
+          )}
           <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginTop: "0.5rem" }}>
-            AES-256-GCM Vault
+            {bioCanonical.replace(/_/g, " ")} · AES-256-GCM Vault
           </div>
         </div>
 
-        <div className="card" style={{ padding: "1.5rem" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--muted)", fontSize: "0.85rem", marginBottom: "0.5rem" }}>
+        <div className="card" style={{ padding: "1.25rem" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--muted)", fontSize: "0.82rem", marginBottom: "0.5rem" }}>
             <span>Total Transactions</span>
             <History size={18} style={{ color: "#3b82f6" }} />
           </div>
-          <div style={{ fontSize: "1.75rem", fontWeight: 800, color: "var(--text)" }}>
-            {totalTransactions > 0 ? totalTransactions : 2}
+          <div style={{ fontSize: "clamp(1.25rem, 3vw, 1.65rem)", fontWeight: 800, color: "var(--text)" }}>
+            {historyQuery.isLoading ? "…" : totalTransactions}
           </div>
           <div style={{ fontSize: "0.75rem", color: "#10b981", marginTop: "0.5rem" }}>
-            100% biometric verified
+            MiniFASNet PAD Protected
           </div>
         </div>
       </div>
 
-      {/* Quick Actions Matching Screenshot 8 */}
-      <div className="card" style={{ padding: "1.5rem" }}>
+      {/* Quick Actions */}
+      <div className="card" style={{ padding: "1.35rem" }}>
         <h3 style={{ fontSize: "0.8rem", fontWeight: 700, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.06em", margin: "0 0 1rem" }}>
           QUICK ACTIONS
         </h3>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "1rem" }}>
+        <div className="grid-4">
           <Link
-            href="/user/scan-pay"
+            href="/user/enroll"
             style={{
               display: "flex",
               alignItems: "center",
@@ -200,17 +308,17 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
               background: "#7c3aed",
               color: "#ffffff",
               fontWeight: 700,
-              fontSize: "0.9rem",
+              fontSize: "0.88rem",
               textDecoration: "none",
               boxShadow: "0 4px 10px rgba(124, 58, 237, 0.3)",
             }}
           >
             <ScanFace size={18} />
-            Scan & Pay (Palm/Face)
+            {enrollActionLabel}
           </Link>
 
           <Link
-            href="/user/wallet"
+            href="/user/wallet?topup=1"
             style={{
               display: "flex",
               alignItems: "center",
@@ -227,7 +335,7 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
             }}
           >
             <PlusCircle size={18} style={{ color: "#7c3aed" }} />
-            + Add Money
+            Wallet &amp; Add Money
           </Link>
 
           <Link
@@ -274,31 +382,46 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
         </div>
       </div>
 
-      {/* Recent Transactions Matching Screenshot 8 */}
+      {/* Recent Transactions */}
       <div className="card" style={{ padding: "1.75rem" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.25rem" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.25rem", flexWrap: "wrap", gap: "0.5rem" }}>
           <div>
             <h3 style={{ fontSize: "1.1rem", fontWeight: 700, margin: "0 0 0.25rem" }}>Recent Transactions</h3>
             <p style={{ fontSize: "0.8rem", color: "var(--muted)", margin: 0 }}>
-              Real-time ledger updates & biometric authorization records
+              Real-time ledger updates &amp; biometric authorization records
             </p>
           </div>
           <Link
-            href="/user/wallet"
+            href="/user/transactions"
             style={{ fontSize: "0.85rem", fontWeight: 600, color: "#7c3aed", textDecoration: "none" }}
           >
             View All &gt;
           </Link>
         </div>
 
-        {recentTxs.length === 0 ? (
+        {historyQuery.isLoading ? (
+          <Loading label="Loading ledger records…" />
+        ) : historyQuery.isError ? (
+          <Failure error={historyQuery.error} retry={() => historyQuery.refetch()} />
+        ) : recentTxs.length === 0 ? (
           <div style={{ padding: "2rem", textAlign: "center", color: "var(--muted)" }}>
-            No recent transactions yet. Add demo money or test retail scanning to see records.
+            No transactions recorded yet. Add demo funds in Wallet &amp; Ledger or complete a store FacePay checkout.
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
             {recentTxs.map((tx) => {
-              const isCredit = tx.transaction_type === "topup" || tx.description.includes("+");
+              const dir = tx.direction ?? tx.entries?.[0]?.entry_type ?? "debit";
+              const isCredit = dir === "credit";
+              const title = tx.counterparty || tx.display_description || tx.description;
+              const refCode = tx.reference || `TXN-${tx.id.slice(0, 8).toUpperCase()}`;
+              const subLabel = tx.biometric_verified
+                ? "Biometric Verified"
+                : tx.transaction_type === "topup"
+                  ? "Demo Top-Up"
+                  : tx.transaction_type === "transfer"
+                    ? "P2P Ledger Transfer"
+                    : tx.status.toUpperCase();
+
               return (
                 <div
                   key={tx.id}
@@ -310,6 +433,8 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
                     display: "flex",
                     justifyContent: "space-between",
                     alignItems: "center",
+                    gap: "0.75rem",
+                    flexWrap: "wrap",
                   }}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
@@ -318,36 +443,40 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
                         width: "2.5rem",
                         height: "2.5rem",
                         borderRadius: "0.5rem",
-                        background: "rgba(124, 58, 237, 0.1)",
-                        color: "#7c3aed",
+                        background: isCredit ? "rgba(22, 163, 74, 0.1)" : "rgba(124, 58, 237, 0.1)",
+                        color: isCredit ? "#16a34a" : "#7c3aed",
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "center",
+                        flexShrink: 0,
                       }}
                     >
                       <ScanFace size={20} />
                     </div>
                     <div>
                       <div style={{ fontWeight: 700, fontSize: "0.95rem" }}>
-                        {tx.description.includes("at") ? tx.description.split("at")[1].split("(")[0].trim() : "Retail Store"}
+                        {title}
                       </div>
                       <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginTop: "0.15rem" }}>
-                        PP-TXN-{tx.id.slice(0, 6).toUpperCase()} •{" "}
-                        {new Date(tx.created_at).toLocaleDateString("en-GB", {
+                        {tx.display_description && tx.display_description !== title ? `${tx.display_description} • ` : ""}
+                        <span style={{ fontFamily: "monospace" }}>{refCode}</span> •{" "}
+                        {new Date(tx.created_at).toLocaleString("en-IN", {
                           day: "2-digit",
                           month: "short",
+                          hour: "2-digit",
+                          minute: "2-digit",
                         })}
                       </div>
                     </div>
                   </div>
 
                   <div style={{ textAlign: "right" }}>
-                    <div style={{ fontWeight: 800, fontSize: "1.05rem", color: isCredit ? "#16a34a" : "var(--text)" }}>
-                      {isCredit ? "+" : "-"}₹{tx.amount_rupees.toFixed(2)}
+                    <div style={{ fontWeight: 800, fontSize: "1.05rem", color: isCredit ? "#16a34a" : "#dc2626" }}>
+                      {isCredit ? "+" : "-"}₹{tx.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </div>
-                    <div style={{ fontSize: "0.75rem", color: "#16a34a", fontWeight: 600, display: "flex", alignItems: "center", gap: "0.25rem", justifyContent: "flex-end", marginTop: "0.15rem" }}>
-                      <span style={{ width: "5px", height: "5px", borderRadius: "50%", background: "#16a34a" }} />
-                      <span>Biometric Verified</span>
+                    <div style={{ fontSize: "0.75rem", color: tx.biometric_verified ? "#16a34a" : "var(--muted)", fontWeight: 600, display: "flex", alignItems: "center", gap: "0.3rem", justifyContent: "flex-end", marginTop: "0.15rem" }}>
+                      <span style={{ width: "5px", height: "5px", borderRadius: "50%", background: tx.biometric_verified ? "#16a34a" : "#94a3b8" }} />
+                      <span>{dir.toUpperCase()} · {subLabel}</span>
                     </div>
                   </div>
                 </div>

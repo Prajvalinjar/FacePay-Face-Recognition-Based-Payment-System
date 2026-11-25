@@ -3,11 +3,12 @@ import secrets
 import hashlib
 from datetime import datetime, timezone, timedelta
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 from backend.app.db.session import get_db
 from backend.app.core.config import settings
+from backend.app.core.rate_limit import rate_limiter, client_identifier
 from backend.app.core.deps import get_current_user, require_role
 from backend.app.db.models.user import User
 from backend.app.db.models.store import Store, Device
@@ -109,9 +110,11 @@ async def create_payment_session(
 async def scan_customer_face(
     session_id: str,
     req: PaymentScanRequest,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    rate_limiter.check("merchant_scan", client_identifier(request, current_user.id), settings.RATE_LIMIT_SCAN_PER_MIN, 60)
     """
     Automatic Facial Recognition Biometric Checkout Pipeline:
     1. Check payment session status & expiry.
@@ -386,9 +389,40 @@ async def scan_customer_face(
             created_at=payment.created_at.isoformat()
         )
 
-    # 2. Match Succeeded -> Conclusively verified live identity
+    # 2. Match Succeeded -> Check Payment Eligibility & Verified Active Identity
     customer_id = match_outcome["matched_user_id"]
     customer_name = match_outcome.get("matched_username", "Customer")
+
+    cust_res = await db.execute(select(User).where(User.id == customer_id))
+    customer_user = cust_res.scalar_one_or_none()
+    if not customer_user or not getattr(customer_user, "payment_eligible", True):
+        payment.status = "FAILED"
+        payment.failure_reason = "UNVALIDATED_BIOMETRIC: Customer biometric enrollment is awaiting supervised verification. Face payments are disabled."
+        db.add(PaymentAuditLog(
+            payment_session_id=payment.id,
+            actor_id=current_user.id,
+            previous_state="AWAITING_SCAN",
+            new_state="FAILED",
+            reason="Blocked payment: customer account not payment-eligible / pending supervised review. Zero debit."
+        ))
+        await db.commit()
+        return PaymentSessionResponse(
+            id=payment.id,
+            store_id=payment.store_id,
+            device_id=payment.device_id,
+            merchant_user_id=payment.merchant_user_id,
+            amount_paise=payment.amount_paise,
+            amount_rupees=payment.amount_paise / 100.0,
+            status="FAILED",
+            failure_reason=payment.failure_reason,
+            challenge_nonce=payment.challenge_nonce,
+            liveness_status=payment.liveness_status,
+            liveness_score=payment.liveness_score,
+            attack_type=payment.attack_type,
+            expires_at=payment.expires_at.isoformat(),
+            created_at=payment.created_at.isoformat()
+        )
+
     payment.customer_user_id = customer_id
     payment.liveness_status = "LIVE"
     payment.liveness_score = match_outcome.get("liveness_score", 1.0)
@@ -449,22 +483,32 @@ async def scan_customer_face(
     # AUTOMATIC_WALLET_SETTLEMENT_ENABLED defaults to False.
     # Unsafe automatic payments are disabled. Real scans advance to AWAITING_AUTHORIZATION.
     if settings.AUTOMATIC_WALLET_SETTLEMENT_ENABLED and ("fixture" in source_str or "dataset" in source_str):
+        tx_key = f"PAY-TX-{payment.id}"
+        existing_tx_res = await db.execute(
+            select(LedgerTransaction).where(LedgerTransaction.idempotency_key == tx_key)
+        )
+        if existing_tx_res.scalar_one_or_none():
+            return await get_payment_session(session_id, current_user, db)
+
+        store_res = await db.execute(select(Store).where(Store.id == payment.store_id))
+        store = store_res.scalar_one_or_none()
+        store_name = store.name if store else "Retail Merchant"
+
         customer_wallet.balance_paise -= payment.amount_paise
         merchant_wallet.balance_paise += payment.amount_paise
-        
-        tx_key = f"PAY-TX-{payment.id}"
+
         ledger_tx = LedgerTransaction(
             transaction_type="payment",
             payment_session_id=payment.id,
             idempotency_key=tx_key,
-            description=f"FacePay Merchant Checkout (+₹{payment.amount_paise / 100.0:.2f})",
+            description=f"FacePay Payment at {store_name}",
             amount_paise=payment.amount_paise,
             status="completed",
             created_at=now
         )
         db.add(ledger_tx)
         await db.flush()
-        
+
         debit_entry = LedgerEntry(
             transaction_id=ledger_tx.id,
             wallet_id=customer_wallet.id,
@@ -482,10 +526,6 @@ async def scan_customer_face(
             created_at=now
         )
         db.add_all([debit_entry, credit_entry])
-        
-        store_res = await db.execute(select(Store).where(Store.id == payment.store_id))
-        store = store_res.scalar_one_or_none()
-        store_name = store.name if store else "Central Market"
         
         receipt_num = f"RCP-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
         receipt = Receipt(
@@ -683,17 +723,30 @@ async def manual_authorize_payment(
         db.add(merchant_wallet)
         await db.flush()
 
-    # Atomic Double-Entry Settlement & Ledger Transfer
+    # Atomic Double-Entry Settlement & Ledger Transfer (Idempotent)
+    tx_key = f"PAY-TX-{payment.id}"
+    existing_tx_res = await db.execute(
+        select(LedgerTransaction).where(LedgerTransaction.idempotency_key == tx_key)
+    )
+    if existing_tx_res.scalar_one_or_none():
+        return await get_payment_session(session_id, current_user, db)
+
+    store_res = await db.execute(select(Store).where(Store.id == payment.store_id))
+    store = store_res.scalar_one_or_none()
+    store_name = store.name if store else "Retail Merchant"
+
+    c_res = await db.execute(select(User.name).where(User.id == customer_id))
+    customer_name = c_res.scalar_one_or_none() or "Customer"
+
     now = datetime.now(timezone.utc)
     customer_wallet.balance_paise -= payment.amount_paise
     merchant_wallet.balance_paise += payment.amount_paise
 
-    tx_key = f"PAY-TX-{payment.id}"
     ledger_tx = LedgerTransaction(
         transaction_type="payment",
         payment_session_id=payment.id,
         idempotency_key=tx_key,
-        description=f"FacePay Merchant Checkout (+₹{payment.amount_paise / 100.0:.2f})",
+        description=f"FacePay Payment at {store_name}",
         amount_paise=payment.amount_paise,
         status="completed",
         created_at=now
@@ -718,14 +771,6 @@ async def manual_authorize_payment(
         created_at=now
     )
     db.add_all([debit_entry, credit_entry])
-
-    # Fetch store and customer names for receipt
-    store_res = await db.execute(select(Store).where(Store.id == payment.store_id))
-    store = store_res.scalar_one_or_none()
-    store_name = store.name if store else "Central Market"
-
-    c_res = await db.execute(select(User.name).where(User.id == customer_id))
-    customer_name = c_res.scalar_one_or_none() or "Customer"
 
     receipt_num = f"RCP-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
     receipt = Receipt(

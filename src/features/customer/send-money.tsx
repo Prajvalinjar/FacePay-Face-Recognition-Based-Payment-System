@@ -1,12 +1,15 @@
 "use client";
 import { useState } from "react";
+import { useRouter } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { Send, ArrowUpRight, CheckCircle2, AlertCircle } from "lucide-react";
+import { CheckCircle2, AlertCircle } from "lucide-react";
 import { api } from "@/lib/api/client";
-import { PageTitle, Loading } from "@/components/ui/common";
+import type { Person } from "@/types";
+import { PageTitle, Loading, Failure } from "@/components/ui/common";
 import { Button } from "@/components/ui/button";
 
-export function SendMoneyFeature() {
+export function SendMoneyFeature({ me }: { me?: Person | null }) {
+  const router = useRouter();
   const queryClient = useQueryClient();
   const [recipient, setRecipient] = useState("");
   const [amountRupees, setAmountRupees] = useState("");
@@ -15,8 +18,10 @@ export function SendMoneyFeature() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const walletQuery = useQuery({
-    queryKey: ["wallet"],
+    queryKey: ["wallet", me?.id],
     queryFn: () => api.wallet(),
+    refetchInterval: 10000,
+    staleTime: 0,
   });
 
   const transferMutation = useMutation({
@@ -28,6 +33,7 @@ export function SendMoneyFeature() {
       setAmountRupees("");
       void queryClient.invalidateQueries({ queryKey: ["wallet"] });
       void queryClient.invalidateQueries({ queryKey: ["walletHistory"] });
+      router.refresh();
       setTimeout(() => setSuccess(null), 5000);
     },
     onError: (err: any) => {
@@ -55,17 +61,23 @@ export function SendMoneyFeature() {
       <PageTitle
         tag="Customer workspace"
         title="Send Money"
-        subtitle="Transfer simulated funds to another registered customer wallet with atomic double-entry ledger settlement."
+        subtitle="Transfer simulated demo funds to another registered FacePay wallet with atomic double-entry ledger settlement."
       />
 
       <div style={{ maxWidth: "600px", margin: "0 auto" }}>
         <div className="card" style={{ padding: "1.75rem", borderRadius: "1rem" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.5rem", paddingBottom: "1rem", borderBottom: "1px solid var(--line)" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", marginBottom: "1.5rem", paddingBottom: "1rem", borderBottom: "1px solid var(--line)" }}>
             <div>
               <span style={{ fontSize: "0.75rem", color: "var(--muted)", textTransform: "uppercase" }}>Available Wallet Balance</span>
-              <div style={{ fontSize: "1.5rem", fontWeight: 700, color: "#7c3aed" }}>
-                ₹{(wallet?.balance_rupees ?? 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </div>
+              {walletQuery.isLoading ? (
+                <Loading label="Loading balance…" />
+              ) : walletQuery.isError ? (
+                <Failure error={walletQuery.error} retry={() => walletQuery.refetch()} />
+              ) : (
+                <div style={{ fontSize: "1.5rem", fontWeight: 700, color: "#7c3aed" }}>
+                  ₹{wallet!.balance_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+              )}
             </div>
             <div style={{ padding: "0.4rem 0.8rem", background: "rgba(124, 58, 237, 0.1)", borderRadius: "9999px", color: "#7c3aed", fontSize: "0.75rem", fontWeight: 600 }}>
               P2P Ledger Transfer
@@ -94,7 +106,7 @@ export function SendMoneyFeature() {
               <input
                 type="email"
                 required
-                placeholder="e.g. shreyash@palmpass.local"
+                placeholder="e.g. user@facepay.local"
                 value={recipient}
                 onChange={(e) => setRecipient(e.target.value)}
                 style={{
@@ -156,7 +168,7 @@ export function SendMoneyFeature() {
 
             <Button
               type="submit"
-              disabled={transferMutation.isPending || !recipient || Number(amountRupees) <= 0}
+              disabled={transferMutation.isPending || walletQuery.isError || !recipient || Number(amountRupees) <= 0}
               style={{
                 padding: "0.85rem",
                 fontSize: "1rem",

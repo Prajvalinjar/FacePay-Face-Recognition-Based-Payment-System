@@ -18,6 +18,16 @@ export interface Person {
   role: Role;
   phone: string;
   workspace?: string;
+  email_verified?: boolean;
+  phone_verified?: boolean;
+  identity_verified?: boolean;
+  identity_verification_level?: string;
+  privacy_notice_accepted?: boolean;
+  payment_eligible?: boolean;
+  has_active_biometric?: boolean;
+  biometric_status?: string | null;
+  biometric_canonical_status?: string | null;
+  biometric_label?: string | null;
 }
 export interface Item {
   id: string;
@@ -58,10 +68,15 @@ export interface Dashboard {
 }
 export interface Job {
   id: string;
-  status: "capturing" | "processing" | "completed" | "failed";
+  status: "capturing" | "processing" | "completed" | "failed" | "cancelled" | "expired";
   required: number;
   count: number;
   message?: string;
+  challenge_nonce?: string | null;
+  expires_at?: string | null;
+  template_status?: string | null;
+  payment_eligible?: boolean | null;
+  liveness_status?: string | null;
 }
 export type Outcome = "Matched" | "Unknown" | "Rejected";
 export interface Capture {
@@ -69,6 +84,7 @@ export interface Capture {
   image?: string;
   sampleId: string;
   captureId?: string;
+  client_channel?: string;
 }
 export interface Settings {
   workspace: string;
@@ -98,6 +114,7 @@ export interface LedgerEntry {
   entry_type: "debit" | "credit";
   amount_paise: number;
   amount_rupees: number;
+  balance_after_paise?: number;
   balance_after_rupees: number;
   created_at: string;
 }
@@ -105,9 +122,18 @@ export interface LedgerEntry {
 export interface Transaction {
   id: string;
   transaction_type: string;
+  direction?: "debit" | "credit";
   amount_paise: number;
   amount_rupees: number;
+  signed_amount_paise?: number;
+  signed_amount_rupees?: number;
   description: string;
+  display_description?: string;
+  reference?: string;
+  counterparty?: string;
+  payment_session_id?: string | null;
+  receipt_number?: string | null;
+  biometric_verified?: boolean;
   status: string;
   created_at: string;
   entries?: LedgerEntry[];
@@ -159,3 +185,138 @@ export interface PaymentSession {
   expires_at: string;
   created_at: string;
 }
+
+export interface CashfreeConfig {
+  enabled: boolean;
+  configured: boolean;
+  mode: "sandbox";
+  label: string;
+}
+
+export interface CashfreeOrder {
+  id: string;
+  order_id: string;
+  cf_order_id?: string | null;
+  payment_session_id: string;
+  amount_paise: number;
+  amount_rupees: number;
+  currency: string;
+  order_status: string;
+  mode: "sandbox";
+  label: string;
+  created_at: string;
+}
+
+export interface CashfreeOrderStatusItem {
+  id: string;
+  order_id: string;
+  cf_order_id?: string | null;
+  cf_payment_id?: string | null;
+  amount_paise: number;
+  amount_rupees: number;
+  currency: string;
+  provider_mode?: string;
+  order_status: string;
+  attempt_status?: string | null;
+  attempt_count?: number;
+  payment_method?: string | null;
+  upi_sub_method?: string | null;
+  dummy_instrument?: string | null;
+  bank_reference?: string | null;
+  gateway_message?: string | null;
+  failure_reason?: string | null;
+  receipt_number?: string | null;
+  credited: boolean;
+  ledger_transaction_id?: string | null;
+  verified_via?: string | null;
+  expires_at?: string | null;
+  paid_at?: string | null;
+  completed_at?: string | null;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export interface CashfreeVerifyResult {
+  order: CashfreeOrderStatusItem;
+  balance_paise: number;
+  balance_rupees: number;
+  credited_now: boolean;
+  label: string;
+}
+
+export type DemoPaymentMethodId = "demo_upi" | "demo_card" | "demo_netbanking" | "demo_wallet";
+export type DemoSubMethodId = "upi_app" | "upi_id" | "demo_qr" | "card" | "netbanking" | "external_wallet";
+
+export interface DemoPaymentAttempt {
+  id: string;
+  order_id: string;
+  attempt_number: number;
+  provider: string;
+  payment_method: DemoPaymentMethodId | string;
+  sub_method: DemoSubMethodId | string;
+  instrument_label: string;
+  fictional_reference: string;
+  attempt_status: string;
+  failure_reason?: string | null;
+  authorized_at?: string | null;
+  completed_at?: string | null;
+  created_at: string;
+}
+
+export interface GatewayConfig {
+  default_provider_mode: "demo_simulator" | "cashfree_sandbox";
+  active_provider_mode: "demo_simulator" | "cashfree_sandbox";
+  demo_mode_enabled?: boolean;
+  cashfree_configured: boolean;
+  cashfree_env: "sandbox";
+  cashfree_status_message: string;
+  demo_simulator_available: boolean;
+  default_method?: DemoPaymentMethodId;
+  label: string;
+  payment_methods: Array<{
+    id: DemoPaymentMethodId;
+    label: string;
+    dummy_hint: string;
+    badge?: string | null;
+  }>;
+}
+
+export interface GatewayOrderResponse {
+  order: CashfreeOrderStatusItem;
+  latest_attempt?: DemoPaymentAttempt | null;
+  customer_name?: string | null;
+  payment_session_id?: string | null;
+  label: string;
+}
+
+export interface GatewayReceipt {
+  receipt_number: string;
+  order_id: string;
+  transaction_reference: string;
+  fictional_upi_reference?: string | null;
+  ledger_transaction_id: string;
+  payment_method: string;
+  sub_method?: string | null;
+  dummy_instrument: string;
+  amount_paise: number;
+  amount_rupees: number;
+  currency: string;
+  provider_mode: string;
+  customer_name?: string | null;
+  wallet_balance_rupees: number;
+  paid_at: string;
+  disclaimer: string;
+}
+
+export interface GatewayOutcomeResponse {
+  order: CashfreeOrderStatusItem;
+  attempt?: DemoAttemptAlias | DemoPaymentAttempt | null;
+  balance_paise: number;
+  balance_rupees: number;
+  credited_now: boolean;
+  duplicate_ignored: boolean;
+  receipt?: GatewayReceipt | null;
+  label: string;
+}
+
+type DemoAttemptAlias = DemoPaymentAttempt;

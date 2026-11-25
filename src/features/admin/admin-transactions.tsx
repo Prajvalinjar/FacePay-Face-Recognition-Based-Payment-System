@@ -27,9 +27,9 @@ export function AdminTransactionsFeature() {
         subtitle="Global cross-merchant biometric payment sessions with immutable double-entry ledger settlement."
       />
 
-      <div className="card" style={{ padding: "1.75rem" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.5rem" }}>
-          <div style={{ position: "relative", width: "320px" }}>
+      <div className="card" style={{ padding: "1.25rem" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", marginBottom: "1.25rem" }}>
+          <div style={{ position: "relative", width: "100%", maxWidth: "340px" }}>
             <Search size={16} style={{ position: "absolute", left: "0.75rem", top: "50%", transform: "translateY(-50%)", color: "var(--muted)" }} />
             <input
               type="text"
@@ -83,10 +83,10 @@ export function AdminTransactionsFeature() {
                     <td style={{ padding: "1rem", fontWeight: 600 }}>{t.store_name || "D-Mart Retail"}</td>
                     <td style={{ padding: "1rem" }}>
                       <div style={{ fontWeight: 600 }}>{t.customer_name || "Enrolled Customer"}</div>
-                      <div style={{ fontSize: "0.75rem", color: "var(--muted)" }}>{t.customer_email || "customer@palmpass.local"}</div>
+                      <div style={{ fontSize: "0.75rem", color: "var(--muted)" }}>{t.customer_email || "customer@facepay.local"}</div>
                     </td>
                     <td style={{ padding: "1rem", fontFamily: "monospace", fontSize: "0.8rem", color: "var(--muted)" }}>
-                      {t.device_id || "PALMPAY-TERM-001"}
+                      {t.device_id || "FACEPAY-TERM-001"}
                     </td>
                     <td style={{ padding: "1rem", textAlign: "right", fontWeight: 800, fontSize: "0.95rem" }}>
                       ₹{t.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2 })}

@@ -80,23 +80,21 @@ export function AgentDashboardFeature() {
     <>
       {/* Blue Hero Banner */}
       <div
+        className="hero-banner"
         style={{
           background: "linear-gradient(135deg, #1e3a8a 0%, #1d4ed8 50%, #2563eb 100%)",
           borderRadius: "1rem",
-          padding: "1.75rem 2rem",
+          padding: "1.5rem 1.75rem",
           color: "#ffffff",
-          marginBottom: "1.5rem",
+          marginBottom: "1.25rem",
           boxShadow: "0 10px 20px -5px rgba(37, 99, 235, 0.3)",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
         }}
       >
         <div>
           <span style={{ fontSize: "0.75rem", fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#bfdbfe" }}>
-            PalmPay Field Registration Agent
+            FacePay Field Registration Agent
           </span>
-          <h1 style={{ fontSize: "1.85rem", fontWeight: 800, margin: "0.25rem 0 0.35rem" }}>Agent Dashboard</h1>
+          <h1 style={{ fontSize: "clamp(1.35rem, 3vw, 1.85rem)", fontWeight: 800, margin: "0.25rem 0 0.35rem" }}>Agent Dashboard</h1>
           <p style={{ margin: 0, fontSize: "0.85rem", color: "#dbeafe" }}>
             Field kit: {overview.scanner_name} • {overview.hub}
           </p>
@@ -123,7 +121,7 @@ export function AgentDashboardFeature() {
       </div>
 
       {/* 4 Stat Cards */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: "1rem", marginBottom: "1.75rem" }}>
+      <div className="grid-4" style={{ marginBottom: "1.5rem" }}>
         <div className="card" style={{ padding: "1.25rem", borderRadius: "0.75rem" }}>
           <span style={{ fontSize: "0.8rem", color: "var(--muted)" }}>Today&apos;s Visits</span>
           <div style={{ fontSize: "1.85rem", fontWeight: 800, color: "var(--text)", margin: "0.25rem 0" }}>
