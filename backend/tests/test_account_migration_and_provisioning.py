@@ -24,6 +24,9 @@ from backend.app.db.models import (
     Device,
     LedgerEntry,
     LedgerTransaction,
+    PaymentSession,
+    CashfreeTopupOrder,
+    RegistrationCenter,
     Store,
     User,
     Wallet,
@@ -293,3 +296,172 @@ def test_backup_compare_legacy_palmpass_filter_and_conflict_preservation(tmp_pat
     for u in pp_inspect["users"]:
         if u["role"] == "user":
             assert u["payment_eligible"] is False
+
+
+def test_stage1_accounts_migration_preserves_production_pool_and_writes_restorable_sql(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[2]
+    facepay_db = repo_root / "facepay.db"
+    if not facepay_db.exists():
+        pytest.skip("Local facepay.db not present")
+
+    target_db = tmp_path / "prod_clone_stage1.db"
+    target_url = _init_alembic_sqlite_target(target_db)
+
+    # Seed simulated existing production rows including shared WLT-DEMO-FUNDING-POOL & 1 active topup
+    sync_url = f"sqlite:///{target_db.as_posix()}"
+    eng = create_engine(sync_url)
+    try:
+        with Session(eng) as db:
+            db.add(User(
+                id="USR-DEMO-FUNDING-POOL",
+                name="FacePay Demo Treasury Pool",
+                email="demo-funding-pool@facepay.internal",
+                phone="",
+                password_hash="$argon2id$v=19$m=19456,t=2,p=1$placeholder$hash",
+                role="system",
+                status="system",
+                workspace="Treasury",
+            ))
+            db.add(User(
+                id="PROD-USER-EXISTING",
+                name="Existing Production User",
+                email="existing.prod@example.org",
+                phone="",
+                password_hash="$argon2id$v=19$m=19456,t=2,p=1$placeholder$hash",
+                role="user",
+                status="active",
+                workspace="Personal",
+                payment_eligible=False,
+            ))
+            db.flush()
+            db.add(Wallet(
+                id="WLT-DEMO-FUNDING-POOL",
+                user_id="USR-DEMO-FUNDING-POOL",
+                wallet_type="demo_funding_source",
+                balance_paise=9_999_900_000,
+                status="active",
+                daily_limit_paise=10_000_000_000,
+            ))
+            db.add(Wallet(
+                id="WLT-PROD-EXISTING",
+                user_id="PROD-USER-EXISTING",
+                wallet_type="customer",
+                balance_paise=100_000,
+                status="active",
+                daily_limit_paise=2_500_000,
+            ))
+            db.add(LedgerTransaction(
+                id="TX-PROD-01",
+                transaction_type="topup",
+                idempotency_key="PROD-TOPUP-01",
+                description="Live Topup",
+                amount_paise=100_000,
+                status="completed",
+            ))
+            db.flush()
+            db.add_all([
+                LedgerEntry(
+                    id="LE-PROD-1",
+                    transaction_id="TX-PROD-01",
+                    wallet_id="WLT-DEMO-FUNDING-POOL",
+                    entry_type="debit",
+                    amount_paise=100_000,
+                    balance_after_paise=9_999_900_000,
+                ),
+                LedgerEntry(
+                    id="LE-PROD-2",
+                    transaction_id="TX-PROD-01",
+                    wallet_id="WLT-PROD-EXISTING",
+                    entry_type="credit",
+                    amount_paise=100_000,
+                    balance_after_paise=100_000,
+                ),
+            ])
+            db.commit()
+    finally:
+        eng.dispose()
+
+    json_bk = tmp_path / "stage1_pre.backup.json"
+    sql_bk = tmp_path / "stage1_pre.backup.sql"
+    manifest_path = tmp_path / "stage1_manifest.json"
+
+    # Guard: Stage-1 refuses --include-biometrics
+    with pytest.raises(ValueError, match="excludes biometric templates"):
+        migrate_local_sqlite(
+            source_db_path=str(facepay_db),
+            target_url=target_url,
+            stage="accounts",
+            include_biometrics=True,
+            target_biometric_key="unused-key",
+        )
+
+    # Dry-run first
+    dry = migrate_local_sqlite(
+        source_db_path=str(facepay_db),
+        target_url=target_url,
+        stage="accounts",
+        apply=False,
+    )
+    assert dry["mode"] == "DRY_RUN"
+    assert dry["stage"] == "accounts"
+    assert dry["planned_or_inserted_counts"] == {
+        "users": 4,
+        "wallets": 2,
+        "stores": 1,
+        "devices": 2,
+        "agent_profiles": 1,
+        "registration_centers": 6,
+    }
+    assert len(dry["conflicts"]) == 2  # USR-DEMO-FUNDING-POOL and WLT-DEMO-FUNDING-POOL skipped
+
+    # Apply Stage-1 with complete JSON + SQL backup
+    applied = migrate_local_sqlite(
+        source_db_path=str(facepay_db),
+        target_url=target_url,
+        stage="accounts",
+        apply=True,
+        manifest_out=str(manifest_path),
+        backup_out=str(json_bk),
+        sql_backup_out=str(sql_bk),
+    )
+    assert json_bk.exists() and sql_bk.exists()
+    sql_text = sql_bk.read_text(encoding="utf-8")
+    assert sql_text.startswith("-- FacePay PostgreSQL Pre-Migration Backup")
+    assert "BEGIN;" in sql_text and "COMMIT;" in sql_text
+    assert 'INSERT INTO "alembic_version"' in sql_text
+    assert 'INSERT INTO "users"' in sql_text
+    assert "WLT-DEMO-FUNDING-POOL" in sql_text
+
+    # Verify target DB post-Stage-1: zero historical ledger/payment/biometric pollution, untouched pool, parity preserved
+    eng2 = create_engine(sync_url)
+    try:
+        with Session(eng2) as db:
+            users_by_email = {u.email: u for u in db.scalars(select(User)).all()}
+            assert {"admin@facepay.local", "store@facepay.local", "agent@facepay.local", "user@facepay.local"}.issubset(users_by_email)
+            assert users_by_email["user@facepay.local"].payment_eligible is False
+
+            pool_w = db.get(Wallet, "WLT-DEMO-FUNDING-POOL")
+            assert pool_w is not None and pool_w.balance_paise == 9_999_900_000
+            prod_w = db.get(Wallet, "WLT-PROD-EXISTING")
+            assert prod_w is not None and prod_w.balance_paise == 100_000
+            user_w = db.get(Wallet, "WLT-USER-01")
+            merch_w = db.get(Wallet, "WLT-MERCHANT-01")
+            assert user_w is not None and user_w.balance_paise == 0
+            assert merch_w is not None and merch_w.balance_paise == 0
+
+            # No localhost payment sessions, Cashfree orders, biometrics, or extra ledger txns imported
+            assert len(db.scalars(select(LedgerTransaction)).all()) == 1
+            assert len(db.scalars(select(LedgerEntry)).all()) == 2
+            assert len(db.scalars(select(PaymentSession)).all()) == 0
+            assert len(db.scalars(select(CashfreeTopupOrder)).all()) == 0
+            assert len(db.scalars(select(BiometricTemplate)).all()) == 0
+            assert len(db.scalars(select(RegistrationCenter)).all()) == 6
+    finally:
+        eng2.dispose()
+
+    # Verify rollback cleanly restores original pre-Stage-1 user/wallet state
+    rb = rollback_migration(target_url, str(manifest_path))
+    assert rb["users"] == 4
+    after_rb = inspect_target_database(target_url)
+    assert after_rb["user_count"] == 2
+    assert after_rb["wallet_count"] == 2
