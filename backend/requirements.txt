@@ -6,7 +6,7 @@ pydantic-settings>=2.6.0
 python-multipart>=0.0.12
 
 # Database & Migrations (PostgreSQL + SQLite Dev)
-SQLAlchemy>=2.0.36
+SQLAlchemy[asyncio]>=2.0.36
 alembic>=1.14.0
 asyncpg>=0.30.0
 aiosqlite>=0.20.0

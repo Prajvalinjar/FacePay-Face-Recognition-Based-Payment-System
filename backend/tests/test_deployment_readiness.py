@@ -1,3 +1,4 @@
+from pathlib import Path
 import pytest
 from httpx import AsyncClient, ASGITransport
 
@@ -8,6 +9,24 @@ from backend.app.db.session import (
     redact_database_url,
 )
 from backend.app.main import app
+
+
+def test_greenlet_and_sqlalchemy_asyncio_smoke():
+    import greenlet
+    import sqlalchemy.ext.asyncio as sa_asyncio
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+    assert hasattr(greenlet, "greenlet")
+    assert hasattr(sa_asyncio, "create_async_engine")
+    assert AsyncSession is not None
+    assert async_sessionmaker is not None
+
+    # Verify async engine creation succeeds with greenlet present
+    async_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    assert async_engine is not None
+
+    req_text = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8")
+    assert "SQLAlchemy[asyncio]>=2.0.36" in req_text
 
 
 def test_supabase_url_normalization_async_and_sync():
