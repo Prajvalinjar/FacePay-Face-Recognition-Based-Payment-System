@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List, Optional
 import os
@@ -28,23 +29,35 @@ class Settings(BaseSettings):
     PROJECT_NAME: str = "FacePay API"
     VERSION: str = "3.1.0"
     API_V1_PREFIX: str = "/api/v1"
-    ENV: str = os.getenv("FACEPAY_ENV", "development").strip().lower()
+    ENV: str = Field(default_factory=lambda: os.getenv("FACEPAY_ENV", "development").strip().lower())
 
     # Security & Secrets
-    SECRET_KEY: str = os.getenv("SECRET_KEY", DEFAULT_DEV_SECRET_KEY)
-    BIOMETRIC_ENCRYPTION_KEY: str = os.getenv("BIOMETRIC_ENCRYPTION_KEY", DEFAULT_DEV_BIOMETRIC_KEY)
+    SECRET_KEY: str = Field(default_factory=lambda: os.getenv("SECRET_KEY", DEFAULT_DEV_SECRET_KEY))
+    BIOMETRIC_ENCRYPTION_KEY: str = Field(default_factory=lambda: os.getenv("BIOMETRIC_ENCRYPTION_KEY", DEFAULT_DEV_BIOMETRIC_KEY))
     ALGORITHM: str = "HS256"
     SESSION_COOKIE_NAME: str = "facepay_session"
     SESSION_MAX_AGE_SECONDS: int = int(os.getenv("SESSION_MAX_AGE_SECONDS", "86400"))  # 24 hours
-    COOKIE_SECURE: bool = (
-        os.getenv(
-            "COOKIE_SECURE",
-            "true" if os.getenv("FACEPAY_ENV", "development").strip().lower() == "production" else "false",
-        ).strip().lower()
-        == "true"
+    COOKIE_SECURE: bool = Field(
+        default_factory=lambda: (
+            os.getenv(
+                "COOKIE_SECURE",
+                "true" if os.getenv("FACEPAY_ENV", "development").strip().lower() == "production" else "false",
+            ).strip().lower()
+            == "true"
+        )
     )
-    SESSION_COOKIE_SAMESITE: str = os.getenv("SESSION_COOKIE_SAMESITE", "lax").strip().lower()
-    SEED_DEMO_ACCOUNTS: bool = os.getenv("SEED_DEMO_ACCOUNTS", "true").strip().lower() == "true"
+    SESSION_COOKIE_SAMESITE: str = Field(
+        default_factory=lambda: os.getenv("SESSION_COOKIE_SAMESITE", "lax").strip().lower()
+    )
+    SEED_DEMO_ACCOUNTS: bool = Field(
+        default_factory=lambda: (
+            os.getenv(
+                "SEED_DEMO_ACCOUNTS",
+                "false" if os.getenv("FACEPAY_ENV", "development").strip().lower() == "production" else "true",
+            ).strip().lower()
+            == "true"
+        )
+    )
 
     # Database (Supports postgresql+asyncpg://... and sqlite+aiosqlite://...)
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./facepay.db")
@@ -62,7 +75,12 @@ class Settings(BaseSettings):
     BIOMETRIC_PAYMENT_ENABLED: bool = os.getenv("BIOMETRIC_PAYMENT_ENABLED", "false").lower() == "true"
     AUTOMATIC_WALLET_SETTLEMENT_ENABLED: bool = os.getenv("AUTOMATIC_WALLET_SETTLEMENT_ENABLED", "false").lower() == "true"
     REMOTE_AUTO_ACTIVATE_ELIGIBILITY: bool = os.getenv("REMOTE_AUTO_ACTIVATE_ELIGIBILITY", "false").lower() == "true"
-    EXPOSE_DEV_OTP: bool = os.getenv("EXPOSE_DEV_OTP", "true" if os.getenv("FACEPAY_ENV", "development") != "production" else "false").lower() == "true"
+    EXPOSE_DEV_OTP: bool = Field(
+        default_factory=lambda: os.getenv(
+            "EXPOSE_DEV_OTP",
+            "true" if os.getenv("FACEPAY_ENV", "development").strip().lower() != "production" else "false",
+        ).strip().lower() == "true"
+    )
     LIVENESS_CHALLENGE_TIMEOUT_SECONDS: int = 60
     MIN_LIVENESS_CONFIDENCE: float = 0.65
 

@@ -1,0 +1,658 @@
+"""
+Safe, reversible CLI utility to audit Supabase/PostgreSQL accounts and migrate
+approved localhost FacePay accounts from local SQLite into PostgreSQL/Supabase.
+
+Security & Integrity Guarantees:
+- Dry-run by default (`--apply` is required to write).
+- Never drops, resets, or overwrites existing users, wallets, or ledger history.
+- Filters out orphaned SQLite test rows so PostgreSQL foreign keys remain intact.
+- Preserves exact user IDs, Argon2id password hashes, roles, linked wallets,
+  balances, and double-entry ledger transactions/entries without fabrication.
+- Biometric templates/samples are opt-in (`--include-biometrics`), verified for
+  model/preprocessing compatibility and AES-256-GCM decryptability, and
+  re-encrypted to `--target-biometric-key` before writing.
+- Never prints database passwords, password hashes, or encryption keys.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import getpass
+import hashlib
+import json
+import os
+import secrets
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, Integer, JSON, create_engine, delete, select, text
+from sqlalchemy.orm import Session
+
+from backend.app.core.config import settings
+from backend.app.db.models import (
+    AgentProfile,
+    BiometricConsentRecord,
+    BiometricSample,
+    BiometricTemplate,
+    CashfreeTopupOrder,
+    DemoPaymentAttempt,
+    Device,
+    Enrollment,
+    IdentificationLog,
+    LedgerEntry,
+    LedgerTransaction,
+    Notification,
+    PaymentAuditLog,
+    PaymentSession,
+    Receipt,
+    RegistrationAppointment,
+    RegistrationCenter,
+    Store,
+    User,
+    Wallet,
+)
+from backend.app.db.session import build_sync_database_url, redact_database_url
+
+DEFAULT_APPROVED_EMAILS = (
+    "admin@facepay.local",
+    "store@facepay.local",
+    "user@facepay.local",
+    "agent@facepay.local",
+    "demo-funding-pool@facepay.internal",
+)
+
+ROLLBACK_MODEL_ORDER = (
+    ("demo_payment_attempts", DemoPaymentAttempt),
+    ("cashfree_topup_orders", CashfreeTopupOrder),
+    ("payment_audit_logs", PaymentAuditLog),
+    ("receipts", Receipt),
+    ("payment_sessions", PaymentSession),
+    ("identification_logs", IdentificationLog),
+    ("ledger_entries", LedgerEntry),
+    ("ledger_transactions", LedgerTransaction),
+    ("notifications", Notification),
+    ("registration_appointments", RegistrationAppointment),
+    ("registration_centers", RegistrationCenter),
+    ("agent_profiles", AgentProfile),
+    ("biometric_consent_records", BiometricConsentRecord),
+    ("biometric_samples", BiometricSample),
+    ("enrollments", Enrollment),
+    ("biometric_templates", BiometricTemplate),
+    ("devices", Device),
+    ("stores", Store),
+    ("wallets", Wallet),
+    ("users", User),
+)
+
+
+def _make_aesgcm(raw_key: str) -> AESGCM:
+    digest = hashlib.sha256(raw_key.encode("utf-8")).digest()
+    return AESGCM(digest)
+
+
+def _decrypt_with_cipher(cipher: AESGCM, encrypted_b64: str) -> bytes:
+    payload = base64.b64decode(encrypted_b64.encode("utf-8"))
+    if len(payload) <= 12:
+        raise ValueError("Encrypted biometric payload too short.")
+    return cipher.decrypt(payload[:12], payload[12:], None)
+
+
+def _encrypt_with_cipher(cipher: AESGCM, raw_bytes: bytes) -> str:
+    nonce = secrets.token_bytes(12)
+    ciphertext = cipher.encrypt(nonce, raw_bytes, None)
+    return base64.b64encode(nonce + ciphertext).decode("utf-8")
+
+
+def _parse_iso_dt(val: Any) -> Optional[datetime]:
+    if val is None or isinstance(val, datetime):
+        if isinstance(val, datetime) and val.tzinfo is None:
+            return val.replace(tzinfo=timezone.utc)
+        return val
+    text_val = str(val).strip()
+    if not text_val:
+        return None
+    if text_val.endswith("Z"):
+        text_val = text_val[:-1] + "+00:00"
+    dt = datetime.fromisoformat(text_val)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _coerce_row_for_model(model: Any, raw: Dict[str, Any]) -> Dict[str, Any]:
+    coerced: Dict[str, Any] = {}
+    for col in model.__table__.columns:
+        name = col.name
+        if name not in raw:
+            continue
+        val = raw[name]
+        if val is None:
+            coerced[name] = None
+            continue
+        col_type = col.type
+        if isinstance(col_type, Boolean):
+            if isinstance(val, str):
+                coerced[name] = val.strip().lower() in {"1", "true", "yes", "t"}
+            else:
+                coerced[name] = bool(val)
+        elif isinstance(col_type, (Integer, BigInteger)):
+            coerced[name] = int(val)
+        elif isinstance(col_type, Float):
+            coerced[name] = float(val)
+        elif isinstance(col_type, DateTime):
+            coerced[name] = _parse_iso_dt(val)
+        elif isinstance(col_type, JSON):
+            coerced[name] = json.loads(val) if isinstance(val, str) else val
+        else:
+            coerced[name] = val
+    return coerced
+
+
+def _fetch_sqlite_rows(con: sqlite3.Connection, table: str) -> List[Dict[str, Any]]:
+    exists = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table,),
+    ).fetchone()
+    if not exists:
+        return []
+    con.row_factory = sqlite3.Row
+    return [dict(row) for row in con.execute(f'SELECT * FROM "{table}"').fetchall()]
+
+
+def inspect_target_database(target_url: str) -> Dict[str, Any]:
+    """Read-only inspection of target database state without leaking secrets."""
+    sync_url = build_sync_database_url(target_url)
+    engine = create_engine(sync_url)
+    try:
+        with Session(engine) as db:
+            alembic_ver = None
+            try:
+                alembic_ver = db.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar_one_or_none()
+            except Exception:
+                alembic_ver = None
+
+            users = db.execute(
+                select(
+                    User.id,
+                    User.email,
+                    User.role,
+                    User.status,
+                    User.email_verified,
+                    User.identity_verified,
+                    User.payment_eligible,
+                ).order_by(User.created_at)
+            ).all()
+            wallets_count = db.execute(text("SELECT COUNT(*) FROM wallets")).scalar_one()
+            templates_count = db.execute(text("SELECT COUNT(*) FROM biometric_templates")).scalar_one()
+            stores_count = db.execute(text("SELECT COUNT(*) FROM stores")).scalar_one()
+            ledger_count = db.execute(text("SELECT COUNT(*) FROM ledger_transactions")).scalar_one()
+
+            return {
+                "target": redact_database_url(sync_url),
+                "alembic_version": alembic_ver,
+                "user_count": len(users),
+                "wallet_count": wallets_count,
+                "store_count": stores_count,
+                "biometric_template_count": templates_count,
+                "ledger_transaction_count": ledger_count,
+                "users": [
+                    {
+                        "id": u.id,
+                        "email": u.email,
+                        "role": u.role,
+                        "status": u.status,
+                        "email_verified": bool(u.email_verified),
+                        "identity_verified": bool(u.identity_verified),
+                        "payment_eligible": bool(u.payment_eligible),
+                    }
+                    for u in users
+                ],
+            }
+    finally:
+        engine.dispose()
+
+
+def _validate_and_reencrypt_biometric_b64(
+    encrypted_b64: str,
+    model_version: str,
+    preprocessing_version: str,
+    source_cipher: AESGCM,
+    target_cipher: AESGCM,
+    same_key: bool,
+) -> str:
+    if model_version != settings.BIOMETRIC_MODEL_VERSION:
+        raise ValueError(
+            f"Incompatible model_version={model_version!r} (expected {settings.BIOMETRIC_MODEL_VERSION!r})."
+        )
+    if preprocessing_version != settings.BIOMETRIC_PREPROCESSING_VERSION:
+        raise ValueError(
+            f"Incompatible preprocessing_version={preprocessing_version!r} "
+            f"(expected {settings.BIOMETRIC_PREPROCESSING_VERSION!r})."
+        )
+    raw_bytes = _decrypt_with_cipher(source_cipher, encrypted_b64)
+    if not raw_bytes or len(raw_bytes) % (512 * 4) != 0:
+        raise ValueError(
+            f"Invalid decrypted embedding byte length ({len(raw_bytes)}); expected multiple of 2048 bytes (512-d float32)."
+        )
+    vec = np.frombuffer(raw_bytes, dtype=np.float32)
+    if not np.all(np.isfinite(vec)):
+        raise ValueError("Decrypted biometric embedding contains non-finite values.")
+    if same_key:
+        return encrypted_b64
+    return _encrypt_with_cipher(target_cipher, raw_bytes)
+
+
+def migrate_local_sqlite(
+    *,
+    source_db_path: str,
+    target_url: str,
+    approved_emails: Sequence[str] = DEFAULT_APPROVED_EMAILS,
+    include_all_users: bool = False,
+    include_biometrics: bool = False,
+    source_biometric_key: Optional[str] = None,
+    target_biometric_key: Optional[str] = None,
+    apply: bool = False,
+    manifest_out: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Prepare or execute an idempotent, non-destructive migration of approved users and
+    their linked wallets/stores/ledger history from local SQLite into PostgreSQL/Supabase.
+    """
+    src_path = Path(source_db_path)
+    if not src_path.exists():
+        raise FileNotFoundError(f"Source SQLite database not found: {src_path}")
+
+    sync_url = build_sync_database_url(target_url)
+    approved_lower = {e.strip().lower() for e in approved_emails if e.strip()}
+
+    src_cipher: Optional[AESGCM] = None
+    dst_cipher: Optional[AESGCM] = None
+    same_biometric_key = False
+    if include_biometrics:
+        src_key = source_biometric_key or os.getenv("SOURCE_BIOMETRIC_ENCRYPTION_KEY") or settings.BIOMETRIC_ENCRYPTION_KEY
+        dst_key = target_biometric_key or os.getenv("TARGET_BIOMETRIC_ENCRYPTION_KEY") or os.getenv("BIOMETRIC_ENCRYPTION_KEY")
+        if not dst_key:
+            raise ValueError(
+                "Refusing biometric migration without explicit --target-biometric-key "
+                "(or TARGET_BIOMETRIC_ENCRYPTION_KEY) to protect template compatibility."
+            )
+        src_cipher = _make_aesgcm(src_key)
+        dst_cipher = _make_aesgcm(dst_key)
+        same_biometric_key = src_key == dst_key
+
+    con = sqlite3.connect(str(src_path))
+    try:
+        all_users = _fetch_sqlite_rows(con, "users")
+        selected_users = [
+            u for u in all_users
+            if include_all_users or str(u.get("email", "")).strip().lower() in approved_lower
+        ]
+        selected_user_ids: Set[str] = {u["id"] for u in selected_users}
+
+        all_wallets = _fetch_sqlite_rows(con, "wallets")
+        selected_wallets = [w for w in all_wallets if w["user_id"] in selected_user_ids]
+        selected_wallet_ids: Set[str] = {w["id"] for w in selected_wallets}
+
+        all_stores = _fetch_sqlite_rows(con, "stores")
+        selected_stores = [s for s in all_stores if s["owner_id"] in selected_user_ids]
+        selected_store_ids: Set[str] = {s["id"] for s in selected_stores}
+
+        all_devices = _fetch_sqlite_rows(con, "devices")
+        selected_devices = [d for d in all_devices if d["store_id"] in selected_store_ids]
+        selected_device_ids: Set[str] = {d["id"] for d in selected_devices}
+
+        selected_agents = [
+            a for a in _fetch_sqlite_rows(con, "agent_profiles")
+            if a["user_id"] in selected_user_ids
+        ]
+        selected_centers = _fetch_sqlite_rows(con, "registration_centers")
+        selected_center_ids: Set[str] = {c["id"] for c in selected_centers}
+
+        selected_appointments = [
+            a for a in _fetch_sqlite_rows(con, "registration_appointments")
+            if a["customer_id"] in selected_user_ids
+            and (a.get("center_id") is None or a.get("center_id") in selected_center_ids)
+        ]
+
+        # Financial history: preserve exact parent transactions + entries for selected wallets
+        all_entries = _fetch_sqlite_rows(con, "ledger_entries")
+        candidate_tx_ids: Set[str] = {
+            e["transaction_id"] for e in all_entries if e["wallet_id"] in selected_wallet_ids
+        }
+        all_txs = _fetch_sqlite_rows(con, "ledger_transactions")
+        # Only include transactions whose every ledger_entry references a migrated wallet
+        bad_tx_ids: Set[str] = {
+            e["transaction_id"] for e in all_entries
+            if e["transaction_id"] in candidate_tx_ids and e["wallet_id"] not in selected_wallet_ids
+        }
+        selected_txs = [
+            t for t in all_txs
+            if t["id"] in candidate_tx_ids and t["id"] not in bad_tx_ids
+        ]
+        selected_tx_ids: Set[str] = {t["id"] for t in selected_txs}
+        selected_entries = [
+            e for e in all_entries
+            if e["transaction_id"] in selected_tx_ids and e["wallet_id"] in selected_wallet_ids
+        ]
+
+        selected_topups = [
+            o for o in _fetch_sqlite_rows(con, "cashfree_topup_orders")
+            if o["user_id"] in selected_user_ids and o["wallet_id"] in selected_wallet_ids
+        ]
+        selected_topup_order_ids: Set[str] = {o["order_id"] for o in selected_topups}
+        selected_attempts = [
+            a for a in _fetch_sqlite_rows(con, "demo_payment_attempts")
+            if a["order_id"] in selected_topup_order_ids and a["user_id"] in selected_user_ids
+        ]
+
+        selected_payments = [
+            p for p in _fetch_sqlite_rows(con, "payment_sessions")
+            if p["store_id"] in selected_store_ids
+            and p["device_id"] in selected_device_ids
+            and p["merchant_user_id"] in selected_user_ids
+            and (p.get("customer_user_id") is None or p.get("customer_user_id") in selected_user_ids)
+        ]
+        selected_payment_ids: Set[str] = {p["id"] for p in selected_payments}
+        selected_receipts = [
+            r for r in _fetch_sqlite_rows(con, "receipts")
+            if r["payment_session_id"] in selected_payment_ids
+        ]
+        selected_payment_audits = [
+            pa for pa in _fetch_sqlite_rows(con, "payment_audit_logs")
+            if pa["payment_session_id"] in selected_payment_ids and pa["actor_id"] in selected_user_ids
+        ]
+
+        # Biometrics (strictly verified & re-encrypted only if --include-biometrics)
+        selected_templates: List[Dict[str, Any]] = []
+        selected_enrollments: List[Dict[str, Any]] = []
+        selected_samples: List[Dict[str, Any]] = []
+        selected_consents: List[Dict[str, Any]] = []
+        biometrics_verified = False
+
+        if include_biometrics:
+            assert src_cipher is not None and dst_cipher is not None
+            raw_templates = [
+                t for t in _fetch_sqlite_rows(con, "biometric_templates")
+                if t["user_id"] in selected_user_ids
+            ]
+            for tmpl in raw_templates:
+                re_enc = _validate_and_reencrypt_biometric_b64(
+                    encrypted_b64=tmpl["template_data"],
+                    model_version=tmpl.get("model_version", ""),
+                    preprocessing_version=tmpl.get("preprocessing_version", ""),
+                    source_cipher=src_cipher,
+                    target_cipher=dst_cipher,
+                    same_key=same_biometric_key,
+                )
+                copy_t = dict(tmpl)
+                copy_t["template_data"] = re_enc
+                selected_templates.append(copy_t)
+
+            selected_enrollments = [
+                e for e in _fetch_sqlite_rows(con, "enrollments")
+                if e["user_id"] in selected_user_ids
+            ]
+            selected_enrollment_ids: Set[str] = {e["id"] for e in selected_enrollments}
+            raw_samples = [
+                s for s in _fetch_sqlite_rows(con, "biometric_samples")
+                if s["user_id"] in selected_user_ids and s["enrollment_id"] in selected_enrollment_ids
+            ]
+            for smp in raw_samples:
+                re_enc_s = _validate_and_reencrypt_biometric_b64(
+                    encrypted_b64=smp["encrypted_embedding"],
+                    model_version=smp.get("model_version", ""),
+                    preprocessing_version=smp.get("processing_version", ""),
+                    source_cipher=src_cipher,
+                    target_cipher=dst_cipher,
+                    same_key=same_biometric_key,
+                )
+                copy_s = dict(smp)
+                copy_s["encrypted_embedding"] = re_enc_s
+                selected_samples.append(copy_s)
+
+            selected_consents = [
+                c for c in _fetch_sqlite_rows(con, "biometric_consent_records")
+                if c["user_id"] in selected_user_ids
+            ]
+            biometrics_verified = True
+    finally:
+        con.close()
+
+    plan: List[Tuple[str, Any, List[Dict[str, Any]]]] = [
+        ("users", User, selected_users),
+        ("wallets", Wallet, selected_wallets),
+        ("stores", Store, selected_stores),
+        ("devices", Device, selected_devices),
+        ("agent_profiles", AgentProfile, selected_agents),
+        ("registration_centers", RegistrationCenter, selected_centers),
+        ("registration_appointments", RegistrationAppointment, selected_appointments),
+        ("biometric_templates", BiometricTemplate, selected_templates),
+        ("enrollments", Enrollment, selected_enrollments),
+        ("biometric_samples", BiometricSample, selected_samples),
+        ("biometric_consent_records", BiometricConsentRecord, selected_consents),
+        ("ledger_transactions", LedgerTransaction, selected_txs),
+        ("ledger_entries", LedgerEntry, selected_entries),
+        ("payment_sessions", PaymentSession, selected_payments),
+        ("receipts", Receipt, selected_receipts),
+        ("payment_audit_logs", PaymentAuditLog, selected_payment_audits),
+        ("cashfree_topup_orders", CashfreeTopupOrder, selected_topups),
+        ("demo_payment_attempts", DemoPaymentAttempt, selected_attempts),
+    ]
+
+    inserted_manifest: Dict[str, List[str]] = {}
+    skipped_existing: Dict[str, List[str]] = {}
+
+    engine = create_engine(sync_url)
+    try:
+        with Session(engine) as db:
+            existing_user_ids: Set[str] = set(db.scalars(select(User.id)).all())
+            existing_user_emails: Set[str] = {
+                str(e).strip().lower() for e in db.scalars(select(User.email)).all()
+            }
+            existing_wallet_ids: Set[str] = set(db.scalars(select(Wallet.id)).all())
+            existing_wallet_users: Set[str] = set(db.scalars(select(Wallet.user_id)).all())
+
+            # Track IDs that already exist or will be inserted so child FKs stay safe
+            known_user_ids = set(existing_user_ids)
+            known_wallet_ids = set(existing_wallet_ids)
+
+            for table_name, model, rows in plan:
+                existing_pks: Set[str] = set(db.scalars(select(model.id)).all())
+                to_insert_ids: List[str] = []
+                skipped_ids: List[str] = []
+
+                extra_unique_keys: Set[str] = set()
+                if table_name == "ledger_transactions":
+                    extra_unique_keys = set(db.scalars(select(LedgerTransaction.idempotency_key)).all())
+                elif table_name == "receipts":
+                    extra_unique_keys = set(db.scalars(select(Receipt.receipt_number)).all())
+                elif table_name == "cashfree_topup_orders":
+                    extra_unique_keys = set(db.scalars(select(CashfreeTopupOrder.order_id)).all())
+                elif table_name == "demo_payment_attempts":
+                    extra_unique_keys = set(db.scalars(select(DemoPaymentAttempt.fictional_reference)).all())
+                elif table_name == "agent_profiles":
+                    extra_unique_keys = set(db.scalars(select(AgentProfile.agent_code)).all())
+
+                for row in rows:
+                    pk = row["id"]
+                    if pk in existing_pks:
+                        skipped_ids.append(pk)
+                        continue
+                    if table_name == "users":
+                        email_l = str(row.get("email", "")).strip().lower()
+                        if email_l in existing_user_emails:
+                            skipped_ids.append(pk)
+                            continue
+                        existing_user_emails.add(email_l)
+                        known_user_ids.add(pk)
+                    elif table_name == "wallets":
+                        if row["user_id"] in existing_wallet_users or row["user_id"] not in known_user_ids:
+                            skipped_ids.append(pk)
+                            continue
+                        existing_wallet_users.add(row["user_id"])
+                        known_wallet_ids.add(pk)
+                    elif table_name == "ledger_transactions":
+                        if row.get("idempotency_key") in extra_unique_keys:
+                            skipped_ids.append(pk)
+                            continue
+                        extra_unique_keys.add(row["idempotency_key"])
+                    elif table_name == "ledger_entries":
+                        if row["wallet_id"] not in known_wallet_ids:
+                            skipped_ids.append(pk)
+                            continue
+                    elif table_name == "receipts":
+                        if row.get("receipt_number") in extra_unique_keys:
+                            skipped_ids.append(pk)
+                            continue
+                        extra_unique_keys.add(row["receipt_number"])
+                    elif table_name == "cashfree_topup_orders":
+                        if row.get("order_id") in extra_unique_keys or row["wallet_id"] not in known_wallet_ids:
+                            skipped_ids.append(pk)
+                            continue
+                        extra_unique_keys.add(row["order_id"])
+                    elif table_name == "demo_payment_attempts":
+                        if row.get("fictional_reference") in extra_unique_keys:
+                            skipped_ids.append(pk)
+                            continue
+                        extra_unique_keys.add(row["fictional_reference"])
+                    elif table_name == "agent_profiles":
+                        if row.get("agent_code") in extra_unique_keys or row["user_id"] not in known_user_ids:
+                            skipped_ids.append(pk)
+                            continue
+                        extra_unique_keys.add(row["agent_code"])
+
+                    existing_pks.add(pk)
+                    to_insert_ids.append(pk)
+
+                    if apply:
+                        coerced = _coerce_row_for_model(model, row)
+                        db.add(model(**coerced))
+
+                if to_insert_ids:
+                    inserted_manifest[table_name] = to_insert_ids
+                if skipped_ids:
+                    skipped_existing[table_name] = skipped_ids
+
+            if apply:
+                db.commit()
+            else:
+                db.rollback()
+    finally:
+        engine.dispose()
+
+    summary = {
+        "mode": "APPLY" if apply else "DRY_RUN",
+        "source_db": str(src_path),
+        "target": redact_database_url(sync_url),
+        "include_biometrics": include_biometrics,
+        "biometrics_verified": biometrics_verified,
+        "selected_accounts": [
+            {"id": u["id"], "email": u["email"], "role": u["role"]} for u in selected_users
+        ],
+        "planned_or_inserted": inserted_manifest,
+        "skipped_existing": skipped_existing,
+    }
+
+    if apply and manifest_out:
+        manifest_payload = {
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "source_db": str(src_path),
+            "target": redact_database_url(sync_url),
+            "inserted": inserted_manifest,
+        }
+        Path(manifest_out).write_text(json.dumps(manifest_payload, indent=2), encoding="utf-8")
+        summary["manifest_file"] = manifest_out
+
+    return summary
+
+
+def rollback_migration(target_url: str, manifest_path: str) -> Dict[str, int]:
+    """
+    Reverse an applied migration cleanly by deleting ONLY primary keys recorded in manifest.
+    Never touches pre-existing rows or resets tables.
+    """
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    inserted: Dict[str, List[str]] = manifest.get("inserted", {})
+    sync_url = build_sync_database_url(target_url)
+    deleted_counts: Dict[str, int] = {}
+
+    engine = create_engine(sync_url)
+    try:
+        with Session(engine) as db:
+            for table_name, model in ROLLBACK_MODEL_ORDER:
+                ids = inserted.get(table_name) or []
+                if not ids:
+                    continue
+                res = db.execute(delete(model).where(model.id.in_(ids)))
+                deleted_counts[table_name] = int(res.rowcount or 0)
+            db.commit()
+    finally:
+        engine.dispose()
+
+    return deleted_counts
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Audit and safely migrate FacePay local accounts to PostgreSQL/Supabase.")
+    parser.add_argument("--source-db", default="facepay.db", help="Path to local SQLite database (default: facepay.db)")
+    parser.add_argument("--target-url", default="", help="Target PostgreSQL URL (prefer TARGET_DATABASE_URL env var)")
+    parser.add_argument("--emails", default=",".join(DEFAULT_APPROVED_EMAILS), help="Comma-separated approved emails to migrate")
+    parser.add_argument("--include-all-users", action="store_true", help="Include every user row present in source SQLite users table")
+    parser.add_argument("--include-biometrics", action="store_true", help="Verify and re-encrypt compatible FacePay biometric templates/samples")
+    parser.add_argument("--source-biometric-key", default="", help="Source BIOMETRIC_ENCRYPTION_KEY (prefer env SOURCE_BIOMETRIC_ENCRYPTION_KEY)")
+    parser.add_argument("--target-biometric-key", default="", help="Target BIOMETRIC_ENCRYPTION_KEY (prefer env TARGET_BIOMETRIC_ENCRYPTION_KEY)")
+    parser.add_argument("--inspect-target", action="store_true", help="Inspect target database users and migration state cleanly")
+    parser.add_argument("--apply", action="store_true", help="Apply writes to target DB (default is safe dry-run)")
+    parser.add_argument("--manifest-out", default="migration_manifest.json", help="Rollback manifest output path when --apply is set")
+    parser.add_argument("--rollback", action="store_true", help="Rollback inserted IDs listed in --manifest")
+    parser.add_argument("--manifest", default="", help="Manifest JSON file to roll back")
+    args = parser.parse_args(argv)
+
+    target_url = args.target_url.strip() or os.getenv("TARGET_DATABASE_URL", "").strip() or os.getenv("DATABASE_URL", "").strip()
+    if not target_url:
+        print("Error: Provide target PostgreSQL URL via TARGET_DATABASE_URL or DATABASE_URL environment variable.")
+        return 2
+
+    if args.inspect_target:
+        report = inspect_target_database(target_url)
+        print(json.dumps(report, indent=2))
+        return 0
+
+    if args.rollback:
+        if not args.manifest:
+            print("Error: --rollback requires --manifest <path>")
+            return 2
+        counts = rollback_migration(target_url, args.manifest)
+        print(json.dumps({"rolled_back": counts}, indent=2))
+        return 0
+
+    emails = [e.strip() for e in args.emails.split(",") if e.strip()]
+    src_bio_key = args.source_biometric_key or os.getenv("SOURCE_BIOMETRIC_ENCRYPTION_KEY", "")
+    dst_bio_key = args.target_biometric_key or os.getenv("TARGET_BIOMETRIC_ENCRYPTION_KEY", "")
+
+    if args.include_biometrics and not (dst_bio_key or os.getenv("BIOMETRIC_ENCRYPTION_KEY")):
+        if os.isatty(0):
+            dst_bio_key = getpass.getpass("Target Railway BIOMETRIC_ENCRYPTION_KEY: ")
+
+    summary = migrate_local_sqlite(
+        source_db_path=args.source_db,
+        target_url=target_url,
+        approved_emails=emails,
+        include_all_users=args.include_all_users,
+        include_biometrics=args.include_biometrics,
+        source_biometric_key=src_bio_key or None,
+        target_biometric_key=dst_bio_key or None,
+        apply=args.apply,
+        manifest_out=args.manifest_out if args.apply else None,
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

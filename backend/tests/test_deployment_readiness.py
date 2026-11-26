@@ -65,13 +65,21 @@ def test_supabase_url_normalization_async_and_sync():
     assert build_sync_database_url("sqlite+aiosqlite:///./facepay.db") == "sqlite:///./facepay.db"
 
 
-def test_production_safety_and_demo_wallet_defaults():
+def test_production_safety_and_demo_wallet_defaults(monkeypatch):
+    from backend.app.core.config import Settings
+
     assert settings.REAL_MONEY_PAYMENTS_ENABLED is False
     assert settings.BIOMETRIC_PAYMENT_ENABLED is False
     assert settings.AUTOMATIC_WALLET_SETTLEMENT_ENABLED is False
     assert settings.REMOTE_AUTO_ACTIVATE_ELIGIBILITY is False
     assert settings.CASHFREE_ENV == "sandbox"
     assert settings.FACEPAY_DEMO_MODE is True
+
+    monkeypatch.setenv("FACEPAY_ENV", "production")
+    monkeypatch.delenv("SEED_DEMO_ACCOUNTS", raising=False)
+    prod_settings = Settings()
+    assert prod_settings.SEED_DEMO_ACCOUNTS is False
+    assert prod_settings.COOKIE_SECURE is True
 
 
 @pytest.mark.anyio
