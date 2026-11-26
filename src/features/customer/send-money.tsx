@@ -36,8 +36,12 @@ export function SendMoneyFeature({ me }: { me?: Person | null }) {
       router.refresh();
       setTimeout(() => setSuccess(null), 5000);
     },
-    onError: (err: any) => {
-      setErrorMsg(err?.message || "Failed to transfer money. Check recipient email and balance.");
+    onError: (err: unknown) => {
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : "Failed to transfer money. Check recipient email and balance.",
+      );
       setSuccess(null);
     },
   });

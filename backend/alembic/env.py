@@ -5,6 +5,7 @@ from alembic import context
 
 from backend.app.core.config import settings
 from backend.app.db.models import Base  # noqa: F401 - imports all SQLAlchemy models
+from backend.app.db.session import build_sync_database_url
 
 config = context.config
 
@@ -16,11 +17,7 @@ target_metadata = Base.metadata
 
 def get_sync_database_url() -> str:
     url = os.getenv("DATABASE_URL", settings.DATABASE_URL)
-    if url.startswith("postgresql+asyncpg://"):
-        return url.replace("postgresql+asyncpg://", "postgresql+psycopg2://", 1)
-    if url.startswith("sqlite+aiosqlite://"):
-        return url.replace("sqlite+aiosqlite://", "sqlite://", 1)
-    return url
+    return build_sync_database_url(url)
 
 
 def run_migrations_offline() -> None:

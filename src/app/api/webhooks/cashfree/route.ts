@@ -1,13 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
+import { getBackendBaseUrl } from "@/lib/api/backend-url";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 30;
 
 /**
  * Forward untouched raw request bytes and Cashfree signature headers directly to FastAPI
  * so HMAC-SHA256 verification evaluates the exact payload signed by Cashfree.
  */
 export async function POST(req: NextRequest) {
-  const fastapiBase = process.env.FASTAPI_BASE_URL?.replace(/\/$/, "");
+  const fastapiBase = getBackendBaseUrl();
   if (!fastapiBase) {
     return NextResponse.json(
       { message: "FastAPI connection has not been configured." },

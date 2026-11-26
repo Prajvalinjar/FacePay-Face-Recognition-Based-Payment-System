@@ -3,7 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from backend.app.core.config import settings
 from backend.app.core.security import hash_password
-from backend.app.db.session import engine, AsyncSessionLocal
+from backend.app.db.session import engine, AsyncSessionLocal, redact_database_url
 from backend.app.db.base import Base
 from backend.app.db.models import (
     User, Store, Device, Wallet, BiometricTemplate, Enrollment,
@@ -123,16 +123,21 @@ def ensure_sqlite_columns(sync_conn) -> None:
 
 
 async def init_db():
-    print(f"Initializing database using {settings.DATABASE_URL}...")
+    print(f"Initializing database using {redact_database_url(settings.DATABASE_URL)}...")
 
     # Create all tables
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(ensure_sqlite_columns)
-    print("✓ All tables created successfully.")
+    print("✓ Schema initialization check completed.")
 
     async with AsyncSessionLocal() as session:
         await migrate_demo_accounts_to_facepay(session)
+
+        if not settings.SEED_DEMO_ACCOUNTS:
+            await session.commit()
+            print("✓ Demo account seeding skipped (SEED_DEMO_ACCOUNTS=false).")
+            return
 
         result = await session.execute(select(User).where(User.email.in_(["admin@facepay.local", "admin@palmpass.local"])))
         if result.scalar_one_or_none():
@@ -141,107 +146,128 @@ async def init_db():
             print("✓ Database already seeded.")
             return
 
-        print("Seeding initial accounts, stores, wallets (₹0.00 default), centers, and agents...")
+        print("Seeding missing initial demo accounts, stores, wallets (₹0.00 default), centers, and agents...")
 
-        # 1. Admin
-        admin = User(
-            id="USR-ADMIN-01",
-            name="Priya Nair",
-            email="admin@facepay.local",
-            phone="+91 98765 43210",
-            password_hash=hash_password("admin123"),
-            role="admin",
-            status="active",
-            workspace="FacePay Platform HQ"
+        # 1. Admin (idempotent per-record insertion; never overwrites existing production rows)
+        admin_res = await session.execute(
+            select(User).where((User.id == "USR-ADMIN-01") | (func.lower(User.email).in_(["admin@facepay.local", "admin@palmpass.local"])))
         )
-        session.add(admin)
+        if not admin_res.scalar_one_or_none():
+            admin = User(
+                id="USR-ADMIN-01",
+                name="Priya Nair",
+                email="admin@facepay.local",
+                phone="+91 98765 43210",
+                password_hash=hash_password("admin123"),
+                role="admin",
+                status="active",
+                workspace="FacePay Platform HQ"
+            )
+            session.add(admin)
 
         # 2. Store Owner / Merchant
-        store_owner = User(
-            id="USR-STORE-01",
-            name="Rajesh Verma",
-            email="store@facepay.local",
-            phone="+91 98765 11111",
-            password_hash=hash_password("store123"),
-            role="store",
-            status="active",
-            workspace="D-Mart - Store 001"
+        store_owner_res = await session.execute(
+            select(User).where((User.id == "USR-STORE-01") | (func.lower(User.email).in_(["store@facepay.local", "store@palmpass.local"])))
         )
-        session.add(store_owner)
-        await session.flush()
+        store_owner = store_owner_res.scalar_one_or_none()
+        if not store_owner:
+            store_owner = User(
+                id="USR-STORE-01",
+                name="Rajesh Verma",
+                email="store@facepay.local",
+                phone="+91 98765 11111",
+                password_hash=hash_password("store123"),
+                role="store",
+                status="active",
+                workspace="D-Mart - Store 001"
+            )
+            session.add(store_owner)
+            await session.flush()
 
         # Merchant Store
-        store = Store(
-            id="STR-101",
-            name="D-Mart - Store 001",
-            owner_id=store_owner.id,
-            address="Outer Ring Road, Bellandur, Bengaluru",
-            status="Active"
-        )
-        session.add(store)
-        await session.flush()
+        store = await session.get(Store, "STR-101")
+        if not store:
+            store = Store(
+                id="STR-101",
+                name="D-Mart - Store 001",
+                owner_id=store_owner.id,
+                address="Outer Ring Road, Bellandur, Bengaluru",
+                status="Active"
+            )
+            session.add(store)
+            await session.flush()
 
         # Merchant Devices
-        device1 = Device(
-            id="DEV-101",
-            store_id=store.id,
-            name="FACEPAY TERMINAL #001 (Counter 1 - Main)",
-            device_type="browser-rgb",
-            hardware_id="HW-POS-001",
-            status="Active",
-            ready=True,
-            message="Online and ready for face scan"
-        )
-        device2 = Device(
-            id="DEV-102",
-            store_id=store.id,
-            name="Face Scanner Beta (Express Counter)",
-            device_type="webcam-hd",
-            hardware_id="HW-FACE-002",
-            status="Active",
-            ready=True,
-            message="Face camera calibrated and ready"
-        )
-        session.add_all([device1, device2])
+        if not await session.get(Device, "DEV-101"):
+            session.add(Device(
+                id="DEV-101",
+                store_id=store.id,
+                name="FACEPAY TERMINAL #001 (Counter 1 - Main)",
+                device_type="browser-rgb",
+                hardware_id="HW-POS-001",
+                status="Active",
+                ready=True,
+                message="Online and ready for face scan"
+            ))
+        if not await session.get(Device, "DEV-102"):
+            session.add(Device(
+                id="DEV-102",
+                store_id=store.id,
+                name="Face Scanner Beta (Express Counter)",
+                device_type="webcam-hd",
+                hardware_id="HW-FACE-002",
+                status="Active",
+                ready=True,
+                message="Face camera calibrated and ready"
+            ))
 
         # Merchant Wallet (₹0.00 default — no automatic pre-credit)
-        merchant_wallet = Wallet(
-            id="WLT-MERCHANT-01",
-            user_id=store_owner.id,
-            balance_paise=0,
-            wallet_type="merchant",
-            status="active",
-            daily_limit_paise=10000000
-        )
-        session.add(merchant_wallet)
+        if not await session.get(Wallet, "WLT-MERCHANT-01"):
+            mw_res = await session.execute(select(Wallet).where(Wallet.user_id == store_owner.id))
+            if not mw_res.scalar_one_or_none():
+                session.add(Wallet(
+                    id="WLT-MERCHANT-01",
+                    user_id=store_owner.id,
+                    balance_paise=0,
+                    wallet_type="merchant",
+                    status="active",
+                    daily_limit_paise=10000000
+                ))
 
         # 3. Demo Customer User (starts at ₹0.00; requires explicit demo top-up)
-        user = User(
-            id="USR-USER-01",
-            name="Demo Customer",
-            email="user@facepay.local",
-            phone="+91 98765 22222",
-            password_hash=hash_password("user123"),
-            role="user",
-            status="active",
-            workspace="Personal"
+        user_res = await session.execute(
+            select(User).where((User.id == "USR-USER-01") | (func.lower(User.email).in_(["user@facepay.local", "user@palmpass.local"])))
         )
-        session.add(user)
-        await session.flush()
+        user = user_res.scalar_one_or_none()
+        if not user:
+            user = User(
+                id="USR-USER-01",
+                name="Demo Customer",
+                email="user@facepay.local",
+                phone="+91 98765 22222",
+                password_hash=hash_password("user123"),
+                role="user",
+                status="active",
+                workspace="Personal"
+            )
+            session.add(user)
+            await session.flush()
 
-        user_wallet = Wallet(
-            id="WLT-USER-01",
-            user_id=user.id,
-            balance_paise=0,
-            wallet_type="customer",
-            status="active",
-            daily_limit_paise=2500000
-        )
-        session.add(user_wallet)
+        if not await session.get(Wallet, "WLT-USER-01"):
+            uw_res = await session.execute(select(Wallet).where(Wallet.user_id == user.id))
+            if not uw_res.scalar_one_or_none():
+                session.add(Wallet(
+                    id="WLT-USER-01",
+                    user_id=user.id,
+                    balance_paise=0,
+                    wallet_type="customer",
+                    status="active",
+                    daily_limit_paise=2500000
+                ))
 
         await seed_centers_and_agent(session)
         await session.commit()
-        print("✓ Initial accounts, stores, wallets (₹0.00), centers, and agents seeded successfully.")
+        print("✓ Initial accounts, stores, wallets (₹0.00), centers, and agents verified.")
 
 
 async def seed_centers_and_agent(session: AsyncSession):

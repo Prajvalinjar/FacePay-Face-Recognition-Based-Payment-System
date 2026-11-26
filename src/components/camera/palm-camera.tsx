@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   Camera,
   ScanFace,
@@ -178,7 +178,15 @@ export function PalmCamera({
   const [flashActive, setFlashActive] = useState(false);
   const [simulating, setSimulating] = useState(false);
   const [fullscreenMobile, setFullscreenMobile] = useState(false);
-  const [insecureContext, setInsecureContext] = useState(false);
+  const insecureContext = useSyncExternalStore(
+    () => () => {},
+    () => {
+      const host = window.location.hostname;
+      const isLocal = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+      return !window.isSecureContext && !isLocal;
+    },
+    () => false,
+  );
 
   const lastCaptureTime = useRef(0);
   const isCapturingFrame = useRef(false);
@@ -203,16 +211,6 @@ export function PalmCamera({
     setPalmInFrame(false);
     stableTicks.current = 0;
   }, [release]);
-
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      const host = window.location.hostname;
-      const isLocal = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
-      if (!window.isSecureContext && !isLocal) {
-        setInsecureContext(true);
-      }
-    }
-  }, []);
 
   // Ensure camera hardware tracks stop immediately when leaving page, hiding tab, or locking phone
   useEffect(() => {
@@ -268,7 +266,8 @@ export function PalmCamera({
   // Stop tracks automatically once target frames reached
   useEffect(() => {
     if (purpose !== "payment" && currentCount >= targetFrames && live) {
-      stop();
+      const timer = window.setTimeout(stop, 0);
+      return () => window.clearTimeout(timer);
     }
   }, [currentCount, targetFrames, purpose, live, stop]);
 

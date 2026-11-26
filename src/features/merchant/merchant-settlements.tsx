@@ -32,8 +32,12 @@ export function MerchantSettlementsFeature({ refundMode = false }: { refundMode?
       void queryClient.invalidateQueries({ queryKey: ["merchantAnalytics"] });
       setTimeout(() => setRefundSuccess(null), 5000);
     },
-    onError: (err: any) => {
-      setRefundError(err?.message || "Refund failed. Payment may already be refunded.");
+    onError: (err: unknown) => {
+      setRefundError(
+        err instanceof Error && err.message
+          ? err.message
+          : "Refund failed. Payment may already be refunded.",
+      );
       setRefundSuccess(null);
     },
   });
@@ -61,7 +65,7 @@ export function MerchantSettlementsFeature({ refundMode = false }: { refundMode?
       {/* Overview Cards */}
       <div className="grid-3">
         <div className="card" style={{ padding: "1.5rem" }}>
-          <div style={{ fontSize: "0.8rem", color: "var(--muted)", marginBottom: "0.35rem" }}>Today's Gross Sales</div>
+          <div style={{ fontSize: "0.8rem", color: "var(--muted)", marginBottom: "0.35rem" }}>Today&apos;s Gross Sales</div>
           <div style={{ fontSize: "1.85rem", fontWeight: 800, color: "#059669" }}>
             ₹{grossSales.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
           </div>
@@ -127,7 +131,7 @@ export function MerchantSettlementsFeature({ refundMode = false }: { refundMode?
               style={{ width: "100%", padding: "0.6rem 0.75rem", borderRadius: "0.5rem", border: "1px solid var(--line)", fontSize: "0.9rem" }}
             >
               <option value="">-- Choose transaction --</option>
-              {txs.map((t: any) => (
+              {txs.map((t) => (
                 <option key={t.id} value={t.session_id || t.id}>
                   PP-TXN-{t.session_id ? t.session_id.slice(0, 6).toUpperCase() : t.id.slice(0, 6).toUpperCase()} - ₹{t.amount_rupees} ({t.customer_name})
                 </option>

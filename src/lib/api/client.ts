@@ -234,30 +234,30 @@ export const api = {
       note,
     }),
   merchantTransactions: () =>
-    request<any[]>("merchant/transactions"),
+    request<import("@/types").MerchantTransactionRecord[]>("merchant/transactions"),
   merchantAnalytics: () =>
-    request<any>("merchant/analytics"),
+    request<import("@/types").MerchantAnalytics>("merchant/analytics"),
   refundPayment: (payment_session_id: string, reason?: string) =>
-    request<any>("merchant/refunds", "POST", {
+    request<import("@/types").RefundResult>("merchant/refunds", "POST", {
       payment_session_id,
       reason,
     }),
   registrationCenters: () =>
-    request<any[]>("registration/centers"),
+    request<import("@/types").RegistrationCenter[]>("registration/centers"),
   myAppointments: () =>
-    request<any[]>("registration/appointments/me"),
-  bookAppointment: (body: any) =>
-    request<any>("registration/appointments", "POST", body),
+    request<import("@/types").RegistrationAppointment[]>("registration/appointments/me"),
+  bookAppointment: (body: import("@/types").BookAppointmentInput) =>
+    request<import("@/types").RegistrationAppointment>("registration/appointments", "POST", body),
   agentOverview: () =>
-    request<any>("agent/overview"),
+    request<import("@/types").AgentOverview>("agent/overview"),
   agentAssignments: () =>
-    request<any[]>("agent/assignments"),
-  updateAssignment: (id: string, body: any) =>
-    request<any>(`agent/assignments/${encodeURIComponent(id)}`, "PATCH", body),
+    request<import("@/types").RegistrationAppointment[]>("agent/assignments"),
+  updateAssignment: (id: string, body: { status: string; notes?: string }) =>
+    request<import("@/types").RegistrationAppointment>(`agent/assignments/${encodeURIComponent(id)}`, "PATCH", body),
   adminOverview: () =>
-    request<any>("admin/overview"),
+    request<import("@/types").AdminOverview>("admin/overview"),
   adminTransactions: () =>
-    request<any[]>("admin/transactions"),
+    request<import("@/types").MerchantTransactionRecord[]>("admin/transactions"),
   sendVerification: (channel: "email" | "phone") =>
     request<{ sent: boolean; channel: string; destination_masked: string; expires_in_seconds: number; dev_otp_preview?: string | null }>(
       "auth/send-verification",
@@ -279,11 +279,11 @@ export const api = {
     full_name_confirmed: string;
     attestation_accepted: boolean;
   }) => request<Person>("auth/identity-verify", "POST", body),
-  biometricStatus: () => request<any>("biometrics/status"),
-  deleteBiometricData: () => request<any>("biometrics/my-data", "DELETE"),
-  adminReviews: () => request<any[]>("admin/reviews"),
+  biometricStatus: () => request<import("@/types").BiometricStatusResponse>("biometrics/status"),
+  deleteBiometricData: () => request<import("@/types").BiometricDeleteResponse>("biometrics/my-data", "DELETE"),
+  adminReviews: () => request<import("@/types").AdminReviewItem[]>("admin/reviews"),
   decideReview: (templateId: string, decision: "approve" | "reject", notes?: string) =>
-    request<any>(`admin/reviews/${encodeURIComponent(templateId)}/decision`, "POST", {
+    request<import("@/types").AdminReviewDecisionResult>(`admin/reviews/${encodeURIComponent(templateId)}/decision`, "POST", {
       decision,
       notes,
     }),

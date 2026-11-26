@@ -369,7 +369,7 @@ export function RegistrationFeature() {
           <div className="card" style={{ marginTop: "1.75rem", padding: "1.5rem", borderRadius: "1rem" }}>
             <h3 style={{ fontSize: "1rem", fontWeight: 700, marginBottom: "1rem" }}>My Scheduled Appointments</h3>
             <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem" }}>
-              {myAppointments.map((a: any) => (
+              {myAppointments.map((a) => (
                 <div
                   key={a.id}
                   style={{

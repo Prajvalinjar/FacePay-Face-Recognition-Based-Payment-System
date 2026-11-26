@@ -3,7 +3,11 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
-from backend.app.core.config import settings
+from backend.app.core.config import (
+    DEFAULT_DEV_BIOMETRIC_KEY,
+    DEFAULT_DEV_SECRET_KEY,
+    settings,
+)
 from backend.app.api.v1.router import api_router
 from backend.app.db.session import AsyncSessionLocal
 from backend.app.ml.adapter import ml_adapter
@@ -15,9 +19,18 @@ async def lifespan(app: FastAPI):
     scrfd_ok = ml_adapter.detector.is_available()
     arcface_ok = ml_adapter.recognizer.is_available()
     pad_ok = ml_adapter.pad.is_available()
+    if settings.ENV == "production":
+        if settings.SECRET_KEY == DEFAULT_DEV_SECRET_KEY or len(settings.SECRET_KEY) < 32:
+            print("[FACEPAY-SECURITY-WARNING] Production mode active without strong SECRET_KEY (>=32 chars).")
+        if settings.BIOMETRIC_ENCRYPTION_KEY == DEFAULT_DEV_BIOMETRIC_KEY or len(settings.BIOMETRIC_ENCRYPTION_KEY) < 32:
+            print("[FACEPAY-SECURITY-WARNING] Production mode active without unique BIOMETRIC_ENCRYPTION_KEY.")
+        if settings.AUTOMATIC_WALLET_SETTLEMENT_ENABLED:
+            print("[FACEPAY-SECURITY-WARNING] AUTOMATIC_WALLET_SETTLEMENT_ENABLED=true is active; explicit PIN confirmation bypasses recommended guard.")
     print(
         f"[FACEPAY-STARTUP] env={settings.ENV} scrfd={scrfd_ok} arcface={arcface_ok} "
-        f"minifasnet_pad={pad_ok} auto_settlement={settings.AUTOMATIC_WALLET_SETTLEMENT_ENABLED}"
+        f"minifasnet_pad={pad_ok} demo_mode={settings.FACEPAY_DEMO_MODE} "
+        f"real_money={settings.REAL_MONEY_PAYMENTS_ENABLED} "
+        f"auto_settlement={settings.AUTOMATIC_WALLET_SETTLEMENT_ENABLED}"
     )
     yield
 
@@ -29,10 +42,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS middleware (configured from ALLOWED_ORIGINS env var)
+# CORS middleware (configured from ALLOWED_ORIGINS / ALLOWED_ORIGIN_REGEX env vars)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.ALLOWED_ORIGINS,
+    allow_origin_regex=settings.ALLOWED_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Requested-With"],

@@ -3,6 +3,9 @@ node_modules/
 .data/
 .env*
 !.env.example
+!.env.frontend.example
+!.env.*.example
+!backend/.env.example
 playwright-report/
 test-results/
 *.tsbuildinfo

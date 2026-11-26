@@ -35,11 +35,11 @@ export async function callService(call: Call): Promise<Reply> {
       422,
       "Simulated captures and outcomes are disabled in integrated mode.",
     );
-  if (!process.env.FASTAPI_BASE_URL)
+  const { getBackendBaseUrl } = await import("@/lib/api/backend-url");
+  const fastapiBase = getBackendBaseUrl();
+  if (!fastapiBase)
     throw new ApiError(503, "FastAPI connection has not been configured.");
-  const url = new URL(
-    process.env.FASTAPI_BASE_URL.replace(/\/$/, "") + "/" + call.path,
-  );
+  const url = new URL(fastapiBase + "/" + call.path);
   url.search = call.params.toString();
   const headers = new Headers({ Accept: "application/json" });
   if (call.token)
@@ -53,16 +53,15 @@ export async function callService(call: Call): Promise<Reply> {
       body: call.body === undefined ? undefined : JSON.stringify(call.body),
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(25000),
     });
   } catch (error) {
-    console.error(
-      `[FACEPAY-ROUTER ERROR] Failed connecting to FastAPI at ${process.env.FASTAPI_BASE_URL || "http://127.0.0.1:8000"}:`,
-      error,
-    );
+    console.error(`[FACEPAY-ROUTER ERROR] Failed connecting to FastAPI at ${fastapiBase}:`, error);
     throw new ApiError(
       error instanceof Error && error.name === "TimeoutError" ? 504 : 502,
-      `FastAPI inference backend is unreachable at ${process.env.FASTAPI_BASE_URL || "http://127.0.0.1:8000"}. Real ML mode active; refusing to fall back silently to mock mode.`,
+      process.env.NODE_ENV === "production"
+        ? "Biometric backend service is temporarily unavailable. Please retry."
+        : `FastAPI inference backend is unreachable at ${fastapiBase}. Real ML mode active; refusing to fall back silently to mock mode.`,
     );
   }
   const data =

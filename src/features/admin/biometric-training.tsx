@@ -76,7 +76,7 @@ export function BiometricTrainingFeature() {
                 </tr>
               </thead>
               <tbody>
-                {reviews.map((r: any) => (
+                {reviews.map((r) => (
                   <tr key={r.template_id} style={{ borderBottom: "1px solid var(--line)" }}>
                     <td style={{ padding: "0.75rem 0.65rem" }}>
                       <strong>{r.user_name}</strong>

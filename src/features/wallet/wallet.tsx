@@ -149,10 +149,10 @@ export function WalletFeature({
         });
       }
     },
-    onError: (err: any) => {
+    onError: (err: unknown) => {
       setCfReturnBanner({
         kind: "fail",
-        message: err?.message || "Unable to verify Cashfree Sandbox payment status.",
+        message: err instanceof Error && err.message ? err.message : "Unable to verify Cashfree Sandbox payment status.",
       });
     },
   });
@@ -295,8 +295,8 @@ export function WalletFeature({
       setSelectedMethod("demo_upi");
       setModalStage("summary_method");
       void queryClient.invalidateQueries({ queryKey: ["gatewayOrders"] });
-    } catch (err: any) {
-      setGatewayError(err?.message || "Unable to create demo payment order.");
+    } catch (err: unknown) {
+      setGatewayError(err instanceof Error && err.message ? err.message : "Unable to create demo payment order.");
     } finally {
       setGatewayBusy(false);
     }
@@ -317,8 +317,8 @@ export function WalletFeature({
       setActiveAttempt(updated.latest_attempt || null);
       setModalStage("demo_auth");
       void queryClient.invalidateQueries({ queryKey: ["gatewayOrders"] });
-    } catch (err: any) {
-      setGatewayError(err?.message || "Unable to prepare demo authorization.");
+    } catch (err: unknown) {
+      setGatewayError(err instanceof Error && err.message ? err.message : "Unable to prepare demo authorization.");
     } finally {
       setGatewayBusy(false);
     }
@@ -379,9 +379,10 @@ export function WalletFeature({
         setResultKind("failed");
         setModalStage("demo_result");
       }
-    } catch (err: any) {
-      setGatewayError(err?.message || "Payment confirmation encountered a server error.");
-      setOutcomeNote(err?.message || "Simulated payment could not complete.");
+    } catch (err: unknown) {
+      const msg = err instanceof Error && err.message ? err.message : "";
+      setGatewayError(msg || "Payment confirmation encountered a server error.");
+      setOutcomeNote(msg || "Simulated payment could not complete.");
       setResultKind("failed");
       setModalStage("demo_result");
     } finally {
@@ -401,8 +402,8 @@ export function WalletFeature({
       setResultKind("cancelled");
       setModalStage("demo_result");
       invalidateWalletQueries();
-    } catch (err: any) {
-      setGatewayError(err?.message || "Unable to cancel demo order.");
+    } catch (err: unknown) {
+      setGatewayError(err instanceof Error && err.message ? err.message : "Unable to cancel demo order.");
     } finally {
       setGatewayBusy(false);
     }
@@ -420,8 +421,8 @@ export function WalletFeature({
       setActiveAttempt(retried.latest_attempt || null);
       setModalStage("demo_auth");
       void queryClient.invalidateQueries({ queryKey: ["gatewayOrders"] });
-    } catch (err: any) {
-      setGatewayError(err?.message || "Unable to start retry attempt.");
+    } catch (err: unknown) {
+      setGatewayError(err instanceof Error && err.message ? err.message : "Unable to start retry attempt.");
     } finally {
       setGatewayBusy(false);
     }
@@ -447,8 +448,8 @@ export function WalletFeature({
         setOutcomeNote("Still awaiting simulated bank confirmation. Zero wallet credit posted.");
         setResultKind("timeout");
       }
-    } catch (err: any) {
-      setGatewayError(err?.message || "Unable to refresh order status.");
+    } catch (err: unknown) {
+      setGatewayError(err instanceof Error && err.message ? err.message : "Unable to refresh order status.");
     } finally {
       setGatewayBusy(false);
     }

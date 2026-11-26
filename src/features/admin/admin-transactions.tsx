@@ -13,7 +13,7 @@ export function AdminTransactionsFeature() {
   });
 
   const txs = txQuery.data || [];
-  const filtered = txs.filter((t: any) =>
+  const filtered = txs.filter((t) =>
     (t.customer_name || "").toLowerCase().includes(search.toLowerCase()) ||
     (t.store_name || "").toLowerCase().includes(search.toLowerCase()) ||
     (t.session_id || "").toLowerCase().includes(search.toLowerCase())
@@ -72,7 +72,7 @@ export function AdminTransactionsFeature() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((t: any) => (
+                {filtered.map((t) => (
                   <tr key={t.id} style={{ borderBottom: "1px solid var(--line)" }}>
                     <td style={{ padding: "1rem" }}>
                       <div style={{ fontFamily: "monospace", fontSize: "0.8rem" }}>PP-TXN-{t.session_id ? t.session_id.slice(0, 8).toUpperCase() : t.id.slice(0, 8).toUpperCase()}</div>

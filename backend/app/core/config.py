@@ -3,32 +3,48 @@ from typing import List, Optional
 import os
 
 
-def _parse_origins(raw: Optional[str]) -> List[str]:
+def _parse_origins(raw: Optional[str], frontend_url: str = "") -> List[str]:
     default = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "http://localhost:8000",
         "http://127.0.0.1:8000",
     ]
-    if not raw:
-        return default
-    parts = [p.strip().rstrip("/") for p in raw.split(",") if p.strip()]
-    return parts or default
+    if raw:
+        parts = [p.strip().rstrip("/") for p in raw.split(",") if p.strip()]
+        origins = parts or default
+    else:
+        origins = default
+    if frontend_url and frontend_url not in origins:
+        origins = [*origins, frontend_url]
+    return origins
+
+
+DEFAULT_DEV_SECRET_KEY = "facepay-dev-secret-key-replace-in-production"
+DEFAULT_DEV_BIOMETRIC_KEY = "palmpass-aes256-master-key-2026-v2"
 
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "FacePay API"
     VERSION: str = "3.1.0"
     API_V1_PREFIX: str = "/api/v1"
-    ENV: str = os.getenv("FACEPAY_ENV", "development")
+    ENV: str = os.getenv("FACEPAY_ENV", "development").strip().lower()
 
     # Security & Secrets
-    SECRET_KEY: str = os.getenv("SECRET_KEY", "facepay-dev-secret-key-replace-in-production")
-    BIOMETRIC_ENCRYPTION_KEY: str = os.getenv("BIOMETRIC_ENCRYPTION_KEY", "palmpass-aes256-master-key-2026-v2")
+    SECRET_KEY: str = os.getenv("SECRET_KEY", DEFAULT_DEV_SECRET_KEY)
+    BIOMETRIC_ENCRYPTION_KEY: str = os.getenv("BIOMETRIC_ENCRYPTION_KEY", DEFAULT_DEV_BIOMETRIC_KEY)
     ALGORITHM: str = "HS256"
     SESSION_COOKIE_NAME: str = "facepay_session"
     SESSION_MAX_AGE_SECONDS: int = int(os.getenv("SESSION_MAX_AGE_SECONDS", "86400"))  # 24 hours
-    COOKIE_SECURE: bool = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+    COOKIE_SECURE: bool = (
+        os.getenv(
+            "COOKIE_SECURE",
+            "true" if os.getenv("FACEPAY_ENV", "development").strip().lower() == "production" else "false",
+        ).strip().lower()
+        == "true"
+    )
+    SESSION_COOKIE_SAMESITE: str = os.getenv("SESSION_COOKIE_SAMESITE", "lax").strip().lower()
+    SEED_DEMO_ACCOUNTS: bool = os.getenv("SEED_DEMO_ACCOUNTS", "true").strip().lower() == "true"
 
     # Database (Supports postgresql+asyncpg://... and sqlite+aiosqlite://...)
     DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./facepay.db")
@@ -62,33 +78,36 @@ class Settings(BaseSettings):
     CUSTOMER_DAILY_LIMIT_PAISE: int = 2500000  # ₹25,000.00 per day
     PAYMENT_AUTH_TIMEOUT_SECONDS: int = 120
 
-    # CORS
-    ALLOWED_ORIGINS: List[str] = _parse_origins(os.getenv("ALLOWED_ORIGINS"))
+    # Frontend & CORS
+    FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:3000").strip().rstrip("/")
+    ALLOWED_ORIGINS: List[str] = _parse_origins(
+        os.getenv("ALLOWED_ORIGINS"),
+        os.getenv("FRONTEND_URL", "").strip().rstrip("/"),
+    )
+    ALLOWED_ORIGIN_REGEX: Optional[str] = os.getenv("ALLOWED_ORIGIN_REGEX") or None
 
     # Payment Provider Abstraction (demo_simulator | cashfree_sandbox)
+    # Simulated-wallet demo mode stays active while real-money processing remains strictly disabled.
+    REAL_MONEY_PAYMENTS_ENABLED: bool = False
     PAYMENT_PROVIDER_MODE: str = os.getenv(
         "FACEPAY_PAYMENT_PROVIDER",
         os.getenv("PAYMENT_PROVIDER_MODE", "demo_simulator"),
     )
     FACEPAY_PAYMENT_PROVIDER: str = PAYMENT_PROVIDER_MODE
     FACEPAY_DEMO_MODE: bool = (
-        os.getenv(
-            "FACEPAY_DEMO_MODE",
-            "false" if os.getenv("FACEPAY_ENV", "development").strip().lower() == "production" else "true",
-        ).strip().lower()
-        == "true"
+        os.getenv("FACEPAY_DEMO_MODE", "true").strip().lower() == "true"
     )
     GATEWAY_ORDER_EXPIRY_MINUTES: int = int(os.getenv("GATEWAY_ORDER_EXPIRY_MINUTES", "15"))
 
-    # Cashfree Payment Gateway (SANDBOX / TEST MODE ONLY — Optional for future use)
-    CASHFREE_ENV: str = os.getenv("CASHFREE_ENV", "sandbox")
+    # Cashfree Payment Gateway (SANDBOX / TEST MODE ONLY — Real-money production disabled)
+    CASHFREE_ENV: str = "sandbox" if os.getenv("CASHFREE_ENV", "sandbox").strip().lower() != "sandbox" else os.getenv("CASHFREE_ENV", "sandbox").strip().lower()
     CASHFREE_BASE_URL: str = os.getenv("CASHFREE_BASE_URL", "https://sandbox.cashfree.com/pg")
     CASHFREE_APP_ID: str = os.getenv("CASHFREE_APP_ID", "")
     CASHFREE_SECRET_KEY: str = os.getenv("CASHFREE_SECRET_KEY", "")
     CASHFREE_API_VERSION: str = os.getenv("CASHFREE_API_VERSION", "2025-01-01")
     CASHFREE_RETURN_URL: str = os.getenv(
         "CASHFREE_RETURN_URL",
-        "http://localhost:3000/user/wallet?cashfree_order_id={order_id}",
+        f"{os.getenv('FRONTEND_URL', 'http://localhost:3000').strip().rstrip('/')}/user/wallet?cashfree_order_id={{order_id}}",
     )
     CASHFREE_WEBHOOK_URL: str = os.getenv("CASHFREE_WEBHOOK_URL", "")
 

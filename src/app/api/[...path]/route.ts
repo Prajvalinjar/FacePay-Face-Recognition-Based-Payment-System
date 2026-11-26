@@ -5,6 +5,7 @@ import { ApiError } from "@/lib/api/errors";
 import { createFixtures } from "@/mocks/fixtures";
 import { overview } from "@/mocks/metrics";
 export const dynamic = "force-dynamic";
+export const maxDuration = 30;
 const allowed =
   /^(auth\/(login|register|logout|session|reset|forgot|demo|send-verification|verify-contact|consent|identity-verify)|scanners(\/[a-zA-Z0-9-]+\/capture)?|dashboard|profile|settings|preview\/dashboard|records\/(users|owners|stores|devices|identifications|enrollments|audit|templates)(\/[a-zA-Z0-9-]+)?|enrollment\/(start|capture|batch|cancel|status\/[a-zA-Z0-9-]+)|biometrics\/(status|my-data)|identification|wallet(\/(topups|transactions|transfers|gateway\/(config|orders(\/[a-zA-Z0-9_-]+(\/(attempt|authorize|confirm|retry|outcome))?)?)|cashfree\/(config|orders(\/[a-zA-Z0-9_-]+\/verify)?)))?|merchant(\/(payments(\/[a-zA-Z0-9-]+(\/(scan|authorize))?)?|transactions|analytics|refunds))?|registration\/(centers|appointments(\/[a-zA-Z0-9-]+|\/me)?)|agent\/(overview|assignments(\/[a-zA-Z0-9-]+)?)|admin\/(overview|transactions|security-events|reviews(\/[a-zA-Z0-9-]+\/decision)?)|events)$/;
 async function handle(
@@ -62,16 +63,21 @@ async function handle(
       status: reply.status || 200,
       headers: { "Cache-Control": "no-store" },
     });
-    if (reply.session !== undefined)
+    if (reply.session !== undefined) {
+      const forwardedProto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+      const isHttps = req.nextUrl.protocol === "https:" || forwardedProto === "https";
+      const secureCookie =
+        process.env.COOKIE_SECURE !== undefined
+          ? process.env.COOKIE_SECURE === "true"
+          : isHttps;
       res.cookies.set(cookieName, reply.session || "", {
         httpOnly: true,
         sameSite: "lax",
-        secure:
-          req.nextUrl.protocol === "https:" ||
-          (!mockMode() && process.env.NODE_ENV === "production"),
+        secure: secureCookie,
         path: "/",
         ...(reply.session ? {} : { maxAge: 0 }),
       });
+    }
     return res;
   } catch (e) {
     const status =

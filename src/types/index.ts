@@ -320,3 +320,161 @@ export interface GatewayOutcomeResponse {
 }
 
 type DemoAttemptAlias = DemoPaymentAttempt;
+
+export interface MerchantTransactionRecord {
+  id: string;
+  session_id?: string | null;
+  store_name?: string | null;
+  customer_name?: string | null;
+  customer_email?: string | null;
+  device_id?: string | null;
+  terminal_id?: string | null;
+  receipt_number?: string | null;
+  amount_paise?: number;
+  amount_rupees: number;
+  status?: string;
+  created_at: string;
+}
+
+export interface MerchantAnalytics {
+  today_sales_rupees: number;
+  total_transactions: number;
+  successful_transactions: number;
+  failed_transactions: number;
+  average_txn_rupees: number;
+  terminal_node?: {
+    device_id?: string;
+    esp32_controller?: string;
+    tof_sensor?: string;
+    camera_stream?: string;
+    firmware?: string;
+    health_pct?: number;
+  };
+}
+
+export interface RefundResult {
+  amount_rupees: number;
+  status?: string;
+  message?: string;
+}
+
+export interface RegistrationCenter {
+  id: string;
+  name: string;
+  address: string;
+  city: string;
+  hub_group?: string;
+  distance_km?: number;
+  available_slots?: number;
+  status?: string;
+}
+
+export interface RegistrationAppointment {
+  id: string;
+  customer_id?: string;
+  customer_name?: string;
+  customer_phone?: string;
+  complete_address: string;
+  preferred_date: string;
+  preferred_time: string;
+  appointment_type?: string;
+  agent_id?: string | null;
+  agent_name?: string;
+  status: string;
+  notes?: string | null;
+  created_at?: string;
+}
+
+export interface BookAppointmentInput {
+  complete_address: string;
+  preferred_date: string;
+  preferred_time: string;
+  appointment_type?: string;
+  notes?: string;
+}
+
+export interface AgentOverview {
+  name: string;
+  agent_code: string;
+  certification: string;
+  hub: string;
+  scanner_id: string;
+  scanner_name: string;
+  battery_pct: number;
+  status: string;
+  todays_visits: number;
+  pending_requests: number;
+  active_assignments: number;
+  completed_registrations: number;
+}
+
+export interface AdminHourlyVolumePoint {
+  hour: string;
+  volume: number;
+}
+
+export interface AdminGeoCluster {
+  city: string;
+  nodes: number;
+  volume: string;
+  sync: string;
+}
+
+export interface AdminOverview {
+  total_registered_users?: number;
+  total_users?: number;
+  active_merchants?: number;
+  transactions_today?: number;
+  transactions_volume_rupees?: number;
+  volume_today_rupees?: number;
+  biometric_match_rate_pct?: number;
+  active_pos_devices?: number;
+  hourly_volume?: AdminHourlyVolumePoint[];
+  geographic_density?: AdminGeoCluster[];
+}
+
+export interface BiometricStatusResponse {
+  has_active_biometric?: boolean;
+  has_template?: boolean;
+  status?: string | null;
+  canonical_status?: string | null;
+  label?: string | null;
+  display_label?: string | null;
+  masked_id?: string | null;
+  version?: string | number | null;
+  review_reason?: string | null;
+  retention_days?: number;
+  payment_eligible?: boolean;
+  email_verified?: boolean;
+  phone_verified?: boolean;
+  identity_verified?: boolean;
+  enrolled_samples?: number;
+  liveness_score?: number | null;
+  capture_channel?: string | null;
+  enrolled_at?: string | null;
+  retention_expires_at?: string | null;
+  model_version?: string | null;
+  sample_count?: number;
+}
+
+export interface BiometricDeleteResponse {
+  deleted?: boolean;
+  message?: string;
+}
+
+export interface AdminReviewItem {
+  template_id: string;
+  user_name: string;
+  user_email: string;
+  capture_channel: string;
+  identity_verification_level: string;
+  liveness_score?: number | null;
+  review_reason?: string | null;
+  status?: string;
+}
+
+export interface AdminReviewDecisionResult {
+  template_id: string;
+  status: string;
+  message?: string;
+}

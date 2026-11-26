@@ -1,15 +1,26 @@
 import { NextRequest } from "next/server";
+import { getBackendBaseUrl } from "@/lib/api/backend-url";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(req: NextRequest) {
   try {
-    const fastapiBase = (process.env.FASTAPI_BASE_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
+    const fastapiBase = getBackendBaseUrl();
+    if (!fastapiBase) {
+      return new Response('data: {"event": "unconfigured"}\n\n', {
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache, no-transform",
+        },
+      });
+    }
     const res = await fetch(`${fastapiBase}/events`, {
       headers: {
         Accept: "text/event-stream",
         "Cache-Control": "no-cache",
       },
+      signal: req.signal,
     });
 
     if (!res.ok || !res.body) {
@@ -29,7 +40,7 @@ export async function GET(req: NextRequest) {
         Connection: "keep-alive",
       },
     });
-  } catch (err) {
+  } catch {
     return new Response('data: {"event": "error"}\n\n', {
       headers: {
         "Content-Type": "text/event-stream",

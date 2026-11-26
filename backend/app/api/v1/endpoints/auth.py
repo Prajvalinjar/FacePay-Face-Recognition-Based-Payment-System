@@ -361,7 +361,10 @@ async def logout(
 
     response.delete_cookie(
         key=settings.SESSION_COOKIE_NAME,
-        path="/"
+        path="/",
+        httponly=True,
+        samesite=settings.SESSION_COOKIE_SAMESITE,
+        secure=settings.COOKIE_SECURE,
     )
     return {}
 

@@ -187,7 +187,7 @@ export function AdminOverviewFeature() {
                   tick={{ fontSize: 11, fill: "var(--muted)" }}
                 />
                 <Tooltip
-                  formatter={(val: any) => [`₹${Number(val).toLocaleString("en-IN")}`, "Volume"]}
+                  formatter={(val) => [`₹${Number(val ?? 0).toLocaleString("en-IN")}`, "Volume"]}
                   contentStyle={{ background: "var(--panel, #fff)", borderRadius: 8, borderColor: "var(--line)" }}
                 />
                 <Area
@@ -211,7 +211,7 @@ export function AdminOverviewFeature() {
           </p>
 
           <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
-            {data.geographic_density.map((cluster: any) => (
+            {(data.geographic_density ?? []).map((cluster) => (
               <div
                 key={cluster.city}
                 style={{

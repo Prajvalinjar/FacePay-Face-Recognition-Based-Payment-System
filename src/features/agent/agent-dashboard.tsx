@@ -175,7 +175,7 @@ export function AgentDashboardFeature() {
               </tr>
             </thead>
             <tbody>
-              {assignments.map((item: any) => (
+              {assignments.map((item) => (
                 <tr key={item.id} style={{ borderBottom: "1px solid var(--line)" }}>
                   <td style={{ padding: "0.85rem 0.75rem" }}>
                     <div style={{ fontWeight: 600 }}>{item.customer_name}</div>

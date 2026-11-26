@@ -13,7 +13,7 @@ export function MerchantTransactionsFeature() {
   });
 
   const txs = txQuery.data || [];
-  const filtered = txs.filter((t: any) =>
+  const filtered = txs.filter((t) =>
     (t.customer_name || "").toLowerCase().includes(search.toLowerCase()) ||
     (t.session_id || "").toLowerCase().includes(search.toLowerCase())
   );
@@ -71,7 +71,7 @@ export function MerchantTransactionsFeature() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((t: any) => (
+                {filtered.map((t) => (
                   <tr key={t.id} style={{ borderBottom: "1px solid var(--line)" }}>
                     <td style={{ padding: "1rem" }}>
                       <div style={{ fontFamily: "monospace", fontSize: "0.8rem", fontWeight: 600 }}>

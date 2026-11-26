@@ -12,8 +12,11 @@ from backend.app.api.v1.endpoints.admin import router as admin_router
 from backend.app.api.v1.endpoints.events import router as events_router
 from backend.app.api.v1.endpoints.cashfree import router as cashfree_router
 from backend.app.api.v1.endpoints.gateway import router as gateway_router
+from backend.app.api.v1.endpoints.health import router as health_router
 
 api_router = APIRouter()
+
+api_router.include_router(health_router)
 
 api_router.include_router(auth_router)
 api_router.include_router(enrollment_router)
