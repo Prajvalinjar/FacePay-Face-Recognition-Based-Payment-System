@@ -190,8 +190,12 @@ async def _settle_cashfree_order(
     order.order_status = "PAID"
     order.credited = True
     order.ledger_transaction_id = tx.id
+    order.receipt_number = order.receipt_number or f"CF-RCP-{order.order_id[-8:]}"
     order.verified_via = verified_via
     order.paid_at = now
+    order.completed_at = now
+    if not order.dummy_instrument:
+        order.dummy_instrument = f"Cashfree Sandbox ({order.payment_method or 'Checkout'})"
 
     db.add(
         Notification(

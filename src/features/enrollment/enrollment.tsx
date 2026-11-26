@@ -590,33 +590,45 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
                 <h2>
                   {status?.status === "completed" || uiState === "COMPLETED" || uiState === "PENDING_REVIEW"
                     ? status?.template_status === "ReviewRequired" || uiState === "PENDING_REVIEW"
-                      ? "Submitted for Supervised Review"
-                      : "Biometric Enrollment Completed"
+                      ? "Enrollment successful — Verification pending"
+                      : "Face identity active"
                     : status?.status === "expired"
                       ? "Enrollment Session Expired"
                       : "Enrollment Failed"}
                 </h2>
                 <p>
-                  {status?.message ||
-                    (status?.status === "completed"
-                      ? "Your facial biometric template has been securely created and AES-256 encrypted."
-                      : "The biometric engine could not validate the submitted frames.")}
+                  {status?.template_status === "ReviewRequired" || uiState === "PENDING_REVIEW"
+                    ? status?.message ||
+                      "Face enrollment submitted successfully. Your biometric identity is awaiting verification before it can be used for merchant payments."
+                    : status?.message ||
+                      (status?.status === "completed"
+                        ? "Your facial biometric template has been securely created and AES-256 encrypted."
+                        : "The biometric engine could not validate the submitted frames.")}
                 </p>
                 {(status?.status === "completed" || uiState === "COMPLETED" || uiState === "PENDING_REVIEW") && (
                   <div
                     style={{
-                      padding: "0.75rem 1rem",
-                      borderRadius: "0.5rem",
+                      padding: "0.85rem 1rem",
+                      borderRadius: "0.55rem",
                       background: status?.payment_eligible ? "rgba(16, 185, 129, 0.1)" : "#fffbeb",
                       border: status?.payment_eligible ? "1px solid #10b981" : "1px solid #fde68a",
                       color: status?.payment_eligible ? "#065f46" : "#92400e",
                       fontSize: "0.85rem",
+                      display: "grid",
+                      gap: "0.35rem",
                     }}
                   >
-                    <strong>Retail Payment Eligibility:</strong>{" "}
-                    {status?.payment_eligible
-                      ? "Active — you can pay phone-free at FacePay merchant terminals."
-                      : "Pending Supervised Approval — remote browser enrollments require admin/agent review before retail checkout activation."}
+                    <div>
+                      <strong>Retail Payment Eligibility:</strong>{" "}
+                      {status?.payment_eligible
+                        ? "Active — you can pay phone-free at FacePay merchant terminals."
+                        : "Disabled Until Admin Approval — remote mobile/browser enrollments undergo supervised verification (identity proofing + liveness + duplicate check) before retail payments activate."}
+                    </div>
+                    {!status?.payment_eligible && (
+                      <div style={{ fontSize: "0.8rem" }}>
+                        Ordinary wallet features (Add Money, Send Money, and Transaction History) remain available immediately while your biometric verification is reviewed.
+                      </div>
+                    )}
                   </div>
                 )}
                 <div className="actions">

@@ -1,31 +1,8 @@
 "use client";
-import { useState } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ShieldCheck, CheckCircle2, XCircle, Clock } from "lucide-react";
-import { api } from "@/lib/api/client";
-import { PageTitle, Loading, Failure } from "@/components/ui/common";
-import { Button } from "@/components/ui/button";
+import { PageTitle } from "@/components/ui/common";
+import { EnrollmentReviewQueue } from "./enrollment-reviews";
 
 export function BiometricTrainingFeature() {
-  const qc = useQueryClient();
-  const [actionMsg, setActionMsg] = useState<string | null>(null);
-
-  const reviewsQuery = useQuery({
-    queryKey: ["adminReviews"],
-    queryFn: () => api.adminReviews(),
-  });
-
-  const decideMutation = useMutation({
-    mutationFn: ({ id, decision }: { id: string; decision: "approve" | "reject" }) =>
-      api.decideReview(id, decision, decision === "approve" ? "Verified by admin review" : "Rejected by admin review"),
-    onSuccess: (res) => {
-      setActionMsg(`Template ${res.template_id.slice(0, 8)} marked ${res.status}.`);
-      void qc.invalidateQueries({ queryKey: ["adminReviews"] });
-    },
-  });
-
-  const reviews = reviewsQuery.data || [];
-
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }}>
       <PageTitle
@@ -35,87 +12,7 @@ export function BiometricTrainingFeature() {
       />
 
       {/* Supervised Review Queue */}
-      <div className="card" style={{ padding: "1.5rem" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", marginBottom: "1rem" }}>
-          <div>
-            <h2 style={{ fontSize: "1.1rem", fontWeight: 700, display: "flex", alignItems: "center", gap: "0.5rem" }}>
-              <Clock size={18} style={{ color: "#d97706" }} />
-              Remote Enrollment &amp; Duplicate Review Queue
-            </h2>
-            <p style={{ fontSize: "0.84rem", color: "var(--muted)", marginTop: "0.2rem" }}>
-              Remote mobile enrollments and flagged duplicates require manual approval before retail checkout eligibility activates.
-            </p>
-          </div>
-          <span className="pill">{reviews.length} Pending</span>
-        </div>
-
-        {actionMsg && (
-          <div className="notice success" style={{ marginBottom: "1rem" }}>
-            <CheckCircle2 size={16} />
-            <span>{actionMsg}</span>
-          </div>
-        )}
-        {decideMutation.error && <Failure error={decideMutation.error} />}
-
-        {reviewsQuery.isLoading ? (
-          <Loading label="Loading review queue…" />
-        ) : reviews.length === 0 ? (
-          <div style={{ padding: "1.5rem", textAlign: "center", color: "var(--muted)", background: "var(--hover)", borderRadius: "0.5rem", fontSize: "0.86rem" }}>
-            No remote enrollments or duplicate templates currently awaiting supervised review.
-          </div>
-        ) : (
-          <div className="table-scroll">
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.85rem" }}>
-              <thead>
-                <tr style={{ borderBottom: "1px solid var(--line)", textAlign: "left", color: "var(--muted)" }}>
-                  <th style={{ padding: "0.65rem" }}>User</th>
-                  <th style={{ padding: "0.65rem" }}>Channel / ID Level</th>
-                  <th style={{ padding: "0.65rem" }}>Liveness</th>
-                  <th style={{ padding: "0.65rem" }}>Reason</th>
-                  <th style={{ padding: "0.65rem", textAlign: "right" }}>Decision</th>
-                </tr>
-              </thead>
-              <tbody>
-                {reviews.map((r) => (
-                  <tr key={r.template_id} style={{ borderBottom: "1px solid var(--line)" }}>
-                    <td style={{ padding: "0.75rem 0.65rem" }}>
-                      <strong>{r.user_name}</strong>
-                      <div style={{ fontSize: "0.75rem", color: "var(--muted)" }}>{r.user_email}</div>
-                    </td>
-                    <td style={{ padding: "0.75rem 0.65rem" }}>
-                      <div>{r.capture_channel}</div>
-                      <div style={{ fontSize: "0.75rem", color: "var(--muted)" }}>{r.identity_verification_level}</div>
-                    </td>
-                    <td style={{ padding: "0.75rem 0.65rem", fontFamily: "monospace" }}>
-                      {r.liveness_score != null ? `${Math.round(r.liveness_score * 100)}%` : "N/A"}
-                    </td>
-                    <td style={{ padding: "0.75rem 0.65rem", maxWidth: "280px" }}>{r.review_reason || "Remote self-enrollment"}</td>
-                    <td style={{ padding: "0.75rem 0.65rem", textAlign: "right" }}>
-                      <div style={{ display: "inline-flex", gap: "0.4rem", flexWrap: "wrap", justifyContent: "flex-end" }}>
-                        <Button
-                          size="sm"
-                          disabled={decideMutation.isPending}
-                          onClick={() => decideMutation.mutate({ id: r.template_id, decision: "approve" })}
-                        >
-                          <ShieldCheck size={14} /> Approve
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={decideMutation.isPending}
-                          onClick={() => decideMutation.mutate({ id: r.template_id, decision: "reject" })}
-                        >
-                          <XCircle size={14} /> Reject
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+      <EnrollmentReviewQueue />
 
       {/* Model Pipelines Status Card */}
       <div className="grid-3">

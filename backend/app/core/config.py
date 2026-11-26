@@ -105,8 +105,20 @@ class Settings(BaseSettings):
     ALLOWED_ORIGIN_REGEX: Optional[str] = os.getenv("ALLOWED_ORIGIN_REGEX") or None
 
     # Payment Provider Abstraction (demo_simulator | cashfree_sandbox)
-    # Simulated-wallet demo mode stays active while real-money processing remains strictly disabled.
+    # Separated PAYMENT_MODE (development | sandbox | production) avoids conflating
+    # HTTP/deployment runtime (FACEPAY_ENV) with payment gateway configuration.
+    # Real-money processing remains strictly disabled in this academic prototype.
     REAL_MONEY_PAYMENTS_ENABLED: bool = False
+    PAYMENT_MODE: str = Field(
+        default_factory=lambda: (
+            os.getenv(
+                "PAYMENT_MODE",
+                "sandbox"
+                if os.getenv("FACEPAY_ENV", "development").strip().lower() == "production"
+                else "development",
+            ).strip().lower()
+        )
+    )
     PAYMENT_PROVIDER_MODE: str = os.getenv(
         "FACEPAY_PAYMENT_PROVIDER",
         os.getenv("PAYMENT_PROVIDER_MODE", "demo_simulator"),
@@ -122,6 +134,7 @@ class Settings(BaseSettings):
     CASHFREE_BASE_URL: str = os.getenv("CASHFREE_BASE_URL", "https://sandbox.cashfree.com/pg")
     CASHFREE_APP_ID: str = os.getenv("CASHFREE_APP_ID", "")
     CASHFREE_SECRET_KEY: str = os.getenv("CASHFREE_SECRET_KEY", "")
+    CASHFREE_WEBHOOK_SECRET: str = os.getenv("CASHFREE_WEBHOOK_SECRET", "")
     CASHFREE_API_VERSION: str = os.getenv("CASHFREE_API_VERSION", "2025-01-01")
     CASHFREE_RETURN_URL: str = os.getenv(
         "CASHFREE_RETURN_URL",

@@ -13,7 +13,15 @@ import type { CashfreeOrderStatusItem, GatewayReceipt } from "@/types";
 import { Button } from "@/components/ui/button";
 import { formatInr } from "./PaymentSummary";
 
-function displayPaymentMethod(method?: string | null, instrument?: string | null): string {
+function displayPaymentMethod(
+  method?: string | null,
+  instrument?: string | null,
+  providerMode?: string | null,
+): string {
+  if (providerMode === "cashfree_sandbox" || (instrument && instrument.toLowerCase().includes("cashfree"))) {
+    const cleanMethod = method && !method.startsWith("demo_") ? method.toUpperCase() : "";
+    return cleanMethod ? `Cashfree Sandbox · ${cleanMethod}` : "Cashfree Sandbox";
+  }
   const base =
     method === "demo_card" || method === "Demo Debit / Credit Card"
       ? "Debit / Credit Card"
@@ -52,7 +60,7 @@ export function PaymentResult({
   onRefreshStatus: () => void;
 }) {
   if (outcome === "success" && receipt) {
-    const cleanMethod = displayPaymentMethod(receipt.payment_method, receipt.dummy_instrument);
+    const cleanMethod = displayPaymentMethod(receipt.payment_method, receipt.dummy_instrument, receipt.provider_mode);
     return (
       <div data-testid="payment-result-success" style={{ display: "grid", gap: "1rem" }}>
         <div style={{ textAlign: "center", padding: "0.25rem 0", display: "grid", gap: "0.4rem" }}>
@@ -232,14 +240,27 @@ export function PaymentResult({
           </div>
         </div>
 
-        <Button
-          type="button"
-          data-testid="return-wallet-cancelled-btn"
-          onClick={onGoToWallet}
-          style={{ width: "100%", minHeight: "46px", background: "#0f172a", color: "#ffffff", fontWeight: 700 }}
-        >
-          Go to Wallet
-        </Button>
+        <div className="grid-2" style={{ gap: "0.5rem" }}>
+          <Button
+            type="button"
+            data-testid="retry-payment-btn"
+            disabled={busy}
+            onClick={onRetry}
+            style={{ minHeight: "46px", background: "#7c3aed", color: "#ffffff", fontWeight: 700 }}
+          >
+            <ArrowLeft size={15} />
+            {busy ? "Retrying..." : "Retry Payment"}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            data-testid="return-wallet-cancelled-btn"
+            onClick={onGoToWallet}
+            style={{ minHeight: "46px" }}
+          >
+            Go to Wallet
+          </Button>
+        </div>
       </div>
     );
   }

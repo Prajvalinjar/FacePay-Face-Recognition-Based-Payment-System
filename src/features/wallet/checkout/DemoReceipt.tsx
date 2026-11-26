@@ -4,7 +4,15 @@ import type { GatewayReceipt } from "@/types";
 import { Button } from "@/components/ui/button";
 import { formatInr } from "./PaymentSummary";
 
-function cleanMethodLabel(method?: string | null, instrument?: string | null): string {
+function cleanMethodLabel(
+  method?: string | null,
+  instrument?: string | null,
+  providerMode?: string | null,
+): string {
+  if (providerMode === "cashfree_sandbox" || (instrument && instrument.toLowerCase().includes("cashfree"))) {
+    const cleanMethod = method && !method.startsWith("demo_") ? method.toUpperCase() : "";
+    return cleanMethod ? `Cashfree Sandbox · ${cleanMethod}` : "Cashfree Sandbox";
+  }
   const base =
     method === "demo_card" || method === "Demo Debit / Credit Card"
       ? "Debit / Credit Card"
@@ -81,7 +89,7 @@ export function DemoReceipt({
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem" }}>
           <span style={{ color: "#64748b" }}>Payment Method</span>
-          <strong>{cleanMethodLabel(receipt.payment_method, receipt.dummy_instrument)}</strong>
+          <strong>{cleanMethodLabel(receipt.payment_method, receipt.dummy_instrument, receipt.provider_mode)}</strong>
         </div>
         {receipt.customer_name && (
           <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem" }}>

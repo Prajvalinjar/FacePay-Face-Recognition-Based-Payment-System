@@ -39,9 +39,55 @@ import {
 } from "./checkout";
 
 const QUICK_AMOUNTS = [100, 250, 500, 1000, 2000, 5000];
+const CF_PENDING_KEY = "facepay_pending_cashfree_order";
+
+interface PendingCashfreeStorage {
+  orderId: string;
+  amountRupees: number;
+  startedAt: number;
+}
+
+function readPendingCashfree(): PendingCashfreeStorage | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(CF_PENDING_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingCashfreeStorage>;
+    if (
+      typeof parsed.orderId === "string" &&
+      typeof parsed.amountRupees === "number" &&
+      typeof parsed.startedAt === "number" &&
+      Date.now() - parsed.startedAt < 30 * 60 * 1000
+    ) {
+      return parsed as PendingCashfreeStorage;
+    }
+  } catch {
+    // ignore storage failures
+  }
+  return null;
+}
+
+function savePendingCashfree(entry: PendingCashfreeStorage) {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(CF_PENDING_KEY, JSON.stringify(entry));
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function clearPendingCashfree() {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(CF_PENDING_KEY);
+  } catch {
+    // ignore storage failures
+  }
+}
 
 type ModalStage =
   | "configure"
+  | "cf_verifying"
   | "summary_method"
   | "demo_auth"
   | "demo_processing"
@@ -53,7 +99,7 @@ const CHECKOUT_STEPS = ["Method", "Authorize", "Processing", "Complete"];
 function stageToStepIndex(stage: ModalStage, resultKind: string): number {
   if (stage === "summary_method") return 0;
   if (stage === "demo_auth") return 1;
-  if (stage === "demo_processing") return 2;
+  if (stage === "demo_processing" || stage === "cf_verifying") return 2;
   if (stage === "demo_result" || stage === "demo_receipt") {
     return resultKind === "timeout" ? 2 : 3;
   }
@@ -73,14 +119,17 @@ export function WalletFeature({
 }) {
   const router = useRouter();
   const queryClient = useQueryClient();
-  const [selectedAmount, setSelectedAmount] = useState<number>(1000);
+  const [pendingCf, setPendingCf] = useState<PendingCashfreeStorage | null>(() => readPendingCashfree());
+  const [selectedAmount, setSelectedAmount] = useState<number>(() => pendingCf?.amountRupees || 1000);
   const [customAmount, setCustomAmount] = useState<string>("");
   const [useCustom, setUseCustom] = useState(false);
 
   // Provider abstraction ("demo_simulator" default; "cashfree_sandbox" only when configured)
-  const [selectedProvider, setSelectedProvider] = useState<"demo_simulator" | "cashfree_sandbox">("demo_simulator");
+  const [providerChoice, setProviderChoice] = useState<"demo_simulator" | "cashfree_sandbox" | null>(
+    cashfreeOrderId ? "cashfree_sandbox" : null,
+  );
   const [selectedMethod, setSelectedMethod] = useState<DemoPaymentMethodId>("demo_upi");
-  const [modalStage, setModalStage] = useState<ModalStage>("configure");
+  const [modalStage, setModalStage] = useState<ModalStage>(cashfreeOrderId ? "cf_verifying" : "configure");
   const [activeOrder, setActiveOrder] = useState<CashfreeOrderStatusItem | null>(null);
   const [activeAttempt, setActiveAttempt] = useState<DemoPaymentAttempt | null>(null);
   const [demoReceipt, setDemoReceipt] = useState<GatewayReceipt | null>(null);
@@ -91,7 +140,7 @@ export function WalletFeature({
   const [filter, setFilter] = useState<"all" | "credit" | "debit" | "payment" | "topup" | "transfer">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedTx, setSelectedTx] = useState<Transaction | null>(null);
-  const [isTopUpOpen, setIsTopUpOpen] = useState(defaultOpenTopUp);
+  const [isTopUpOpen, setIsTopUpOpen] = useState(defaultOpenTopUp || Boolean(cashfreeOrderId));
   const [gatewayBusy, setGatewayBusy] = useState(false);
   const [gatewayError, setGatewayError] = useState<string | null>(null);
   const [cfReturnBanner, setCfReturnBanner] = useState<{ kind: "success" | "fail"; message: string } | null>(null);
@@ -130,30 +179,90 @@ export function WalletFeature({
     staleTime: 0,
   });
 
+  function applyCashfreeVerifyResponse(res: import("@/types").CashfreeVerifyResult) {
+    setActiveOrder(res.order);
+    setSelectedAmount(res.order.amount_rupees);
+    setProviderChoice("cashfree_sandbox");
+    void queryClient.invalidateQueries({ queryKey: ["wallet"] });
+    void queryClient.invalidateQueries({ queryKey: ["walletHistory"] });
+    void queryClient.invalidateQueries({ queryKey: ["gatewayOrders"] });
+    void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+    router.refresh();
+
+    if (res.credited_now || res.order.credited) {
+      clearPendingCashfree();
+      setPendingCf(null);
+      setCustomAmount("");
+      setUseCustom(false);
+      setDemoReceipt({
+        receipt_number: res.order.receipt_number || res.order.cf_payment_id || res.order.order_id,
+        order_id: res.order.order_id,
+        transaction_reference: res.order.cf_payment_id || res.order.order_id,
+        fictional_upi_reference: res.order.bank_reference,
+        ledger_transaction_id: res.order.ledger_transaction_id || res.order.order_id,
+        payment_method: res.order.payment_method || "cashfree_sandbox",
+        dummy_instrument: res.order.dummy_instrument || "Cashfree Sandbox",
+        amount_paise: res.order.amount_paise,
+        amount_rupees: res.order.amount_rupees,
+        currency: "INR",
+        provider_mode: "cashfree_sandbox",
+        customer_name: me?.name,
+        wallet_balance_rupees: res.balance_rupees,
+        paid_at: res.order.paid_at || new Date().toISOString(),
+        disclaimer: "CASHFREE SANDBOX — NO REAL MONEY",
+      });
+      setOutcomeNote(null);
+      setResultKind("success");
+      setModalStage("demo_result");
+      setCfReturnBanner({
+        kind: "success",
+        message: `Cashfree Sandbox payment confirmed (${res.order.order_id}). ₹${res.order.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2 })} credited to your simulated wallet.`,
+      });
+      return;
+    }
+
+    const st = (res.order.order_status || "").toUpperCase();
+    if (st === "USER_DROPPED" || st === "CANCELLED") {
+      clearPendingCashfree();
+      setPendingCf(null);
+      setOutcomeNote("Cashfree Sandbox checkout was cancelled before completion. Your chosen amount is saved if you want to retry.");
+      setResultKind("cancelled");
+      setModalStage("demo_result");
+      setCfReturnBanner({
+        kind: "fail",
+        message: `Order ${res.order.order_id} was cancelled (${st}). No funds were credited.`,
+      });
+    } else if (st === "ACTIVE" || st === "PENDING" || st === "PROCESSING") {
+      setOutcomeNote("Cashfree Sandbox payment is still awaiting confirmation. No funds have been credited yet.");
+      setResultKind("timeout");
+      setModalStage("demo_result");
+      setCfReturnBanner({
+        kind: "fail",
+        message: `Order ${res.order.order_id} is still pending confirmation (${st}). Tap Refresh Status to check again.`,
+      });
+    } else {
+      clearPendingCashfree();
+      setPendingCf(null);
+      setOutcomeNote(res.order.gateway_message || res.order.failure_reason || `Cashfree Sandbox payment did not complete (${st}).`);
+      setResultKind("failed");
+      setModalStage("demo_result");
+      setCfReturnBanner({
+        kind: "fail",
+        message: `Order ${res.order.order_id} status is ${st}. No funds were credited.`,
+      });
+    }
+  }
+
   const verifyOrderMutation = useMutation({
     mutationFn: (orderId: string) => api.verifyCashfreeOrder(orderId),
     onSuccess: (res) => {
-      void queryClient.invalidateQueries({ queryKey: ["wallet"] });
-      void queryClient.invalidateQueries({ queryKey: ["walletHistory"] });
-      void queryClient.invalidateQueries({ queryKey: ["gatewayOrders"] });
-      router.refresh();
-      if (res.credited_now || res.order.credited) {
-        setCfReturnBanner({
-          kind: "success",
-          message: `Cashfree Sandbox payment confirmed (${res.order.order_id}). ₹${res.order.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2 })} credited to your simulated wallet.`,
-        });
-      } else {
-        setCfReturnBanner({
-          kind: "fail",
-          message: `Order ${res.order.order_id} status is ${res.order.order_status}. No funds were credited.`,
-        });
-      }
+      applyCashfreeVerifyResponse(res);
     },
     onError: (err: unknown) => {
-      setCfReturnBanner({
-        kind: "fail",
-        message: err instanceof Error && err.message ? err.message : "Unable to verify Cashfree Sandbox payment status.",
-      });
+      const msg = err instanceof Error && err.message ? err.message : "Unable to verify Cashfree Sandbox payment status.";
+      setGatewayError(msg);
+      setModalStage("configure");
+      setCfReturnBanner({ kind: "fail", message: msg });
     },
   });
 
@@ -171,6 +280,12 @@ export function WalletFeature({
 
   const gwConfig = gwConfigQuery.data;
   const cashfreeConfigured = gwConfig?.cashfree_configured ?? false;
+  const demoSimulatorAvailable = gwConfig?.demo_simulator_available ?? true;
+  const selectedProvider: "demo_simulator" | "cashfree_sandbox" =
+    providerChoice ??
+    (gwConfig?.active_provider_mode === "cashfree_sandbox" && cashfreeConfigured
+      ? "cashfree_sandbox"
+      : "demo_simulator");
   const activeAmount = useCustom ? Number(customAmount) || 0 : selectedAmount;
 
   function openAddMoneyModal() {
@@ -181,7 +296,7 @@ export function WalletFeature({
     setActiveAttempt(null);
     setSelectedMethod("demo_upi");
     setModalStage("configure");
-    setSelectedProvider(
+    setProviderChoice(
       gwConfig?.active_provider_mode === "cashfree_sandbox" && cashfreeConfigured
         ? "cashfree_sandbox"
         : "demo_simulator"
@@ -223,7 +338,8 @@ export function WalletFeature({
   }
 
   async function handleContinueToPayment() {
-    if (activeAmount <= 0 || gatewayBusy) return;
+    if (activeAmount < 1 || activeAmount > 10000 || gatewayBusy) return;
+    setSelectedAmount(activeAmount);
     setGatewayError(null);
     setOutcomeNote(null);
     setGatewayBusy(true);
@@ -234,7 +350,9 @@ export function WalletFeature({
 
       if (selectedProvider === "cashfree_sandbox") {
         if (!cashfreeConfigured) {
-          setGatewayError("Cashfree Sandbox Not Configured. Select FacePay Demo Simulator explicitly.");
+          setGatewayError(
+            "Cashfree Sandbox Not Configured on backend (CASHFREE_APP_ID / CASHFREE_SECRET_KEY). Select FacePay Checkout explicitly.",
+          );
           setGatewayBusy(false);
           return;
         }
@@ -244,43 +362,42 @@ export function WalletFeature({
           provider_mode: "cashfree_sandbox",
           return_origin: origin,
         });
+        setActiveOrder(created.order);
+        const pendingRecord = {
+          orderId: created.order.order_id,
+          amountRupees: activeAmount,
+          startedAt: Date.now(),
+        };
+        savePendingCashfree(pendingRecord);
+        setPendingCf(pendingRecord);
         void queryClient.invalidateQueries({ queryKey: ["gatewayOrders"] });
 
         const { load } = await import("@cashfreepayments/cashfree-js");
-        const cashfree = await load({ mode: "sandbox" });
+        const cashfree = await load({ mode: gwConfig?.cashfree_sdk_mode || "sandbox" });
+        const isMobileBrowser =
+          typeof window !== "undefined" &&
+          (window.innerWidth <= 768 || /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent));
+
         const result = await cashfree.checkout({
           paymentSessionId: created.payment_session_id || "",
-          redirectTarget: "_modal",
+          redirectTarget: isMobileBrowser ? "_self" : "_modal",
         });
 
+        setModalStage("cf_verifying");
         const verified = await api.verifyCashfreeOrder(created.order.order_id);
-        invalidateWalletQueries();
-
-        if (verified.credited_now || verified.order.credited) {
-          setActiveOrder(verified.order);
-          setDemoReceipt({
-            receipt_number: verified.order.cf_payment_id || verified.order.order_id,
-            order_id: verified.order.order_id,
-            transaction_reference: verified.order.cf_payment_id || verified.order.order_id,
-            ledger_transaction_id: verified.order.ledger_transaction_id || verified.order.order_id,
-            payment_method: verified.order.payment_method || "cashfree_sandbox",
-            dummy_instrument: "Cashfree Sandbox Gateway",
-            amount_paise: verified.order.amount_paise,
-            amount_rupees: verified.order.amount_rupees,
-            currency: "INR",
-            provider_mode: "cashfree_sandbox",
-            customer_name: me?.name,
-            wallet_balance_rupees: verified.balance_rupees,
-            paid_at: verified.order.paid_at || new Date().toISOString(),
-            disclaimer: "CASHFREE SANDBOX — NO REAL MONEY",
-          });
-          setModalStage("demo_receipt");
-          setCustomAmount("");
-        } else {
-          setGatewayError(
-            `Cashfree Sandbox payment did not complete (${verified.order.order_status}). ${result?.error?.message || "Zero funds were credited."}`
+        applyCashfreeVerifyResponse(verified);
+        if (!verified.credited_now && !verified.order.credited && result?.error?.message) {
+          setOutcomeNote(
+            `${result.error.message} (${verified.order.order_status}). No funds were credited.`,
           );
         }
+        return;
+      }
+
+      if (!demoSimulatorAvailable) {
+        setGatewayError(
+          `Demo checkout is disabled in current server payment mode (${gwConfig?.payment_mode || "production"}).`,
+        );
         return;
       }
 
@@ -296,7 +413,7 @@ export function WalletFeature({
       setModalStage("summary_method");
       void queryClient.invalidateQueries({ queryKey: ["gatewayOrders"] });
     } catch (err: unknown) {
-      setGatewayError(err instanceof Error && err.message ? err.message : "Unable to create demo payment order.");
+      setGatewayError(err instanceof Error && err.message ? err.message : "Unable to start payment order.");
     } finally {
       setGatewayBusy(false);
     }
@@ -412,6 +529,13 @@ export function WalletFeature({
   async function handleRetryOrder() {
     if (!activeOrder || gatewayBusy) return;
     setGatewayError(null);
+    if (activeOrder.provider_mode === "cashfree_sandbox") {
+      setProviderChoice("cashfree_sandbox");
+      setSelectedAmount(activeOrder.amount_rupees);
+      setUseCustom(false);
+      setModalStage("configure");
+      return;
+    }
     setGatewayBusy(true);
     try {
       const retried = await api.retryGatewayOrder(activeOrder.order_id, {
@@ -433,6 +557,11 @@ export function WalletFeature({
     setGatewayError(null);
     setGatewayBusy(true);
     try {
+      if (activeOrder.provider_mode === "cashfree_sandbox") {
+        const verified = await api.verifyCashfreeOrder(activeOrder.order_id);
+        applyCashfreeVerifyResponse(verified);
+        return;
+      }
       const live = await api.gatewayOrderStatus(activeOrder.order_id);
       setActiveOrder(live.order);
       setActiveAttempt(live.latest_attempt || null);
@@ -542,6 +671,49 @@ export function WalletFeature({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "1.75rem" }}>
+      {pendingCf && !cashfreeOrderId && !isTopUpOpen && mode === "wallet" && (
+        <div
+          data-testid="pending-cashfree-recovery"
+          className="notice"
+          style={{
+            background: "#f5f3ff",
+            border: "1px solid #c4b5fd",
+            color: "#4c1d95",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: "0.75rem",
+          }}
+        >
+          <div style={{ display: "grid", gap: "0.15rem", fontSize: "0.84rem" }}>
+            <strong>Unfinished Cashfree Sandbox Top-Up (₹{pendingCf.amountRupees.toLocaleString("en-IN")})</strong>
+            <span>Order <span className="mono">{pendingCf.orderId}</span> was opened earlier. Verify status or dismiss.</span>
+          </div>
+          <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+            <Button
+              size="sm"
+              disabled={verifyOrderMutation.isPending}
+              onClick={() => {
+                setModalStage("cf_verifying");
+                setIsTopUpOpen(true);
+                verifyOrderMutation.mutate(pendingCf.orderId);
+              }}
+            >
+              Verify Status
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                clearPendingCashfree();
+                setPendingCf(null);
+              }}
+            >
+              Dismiss
+            </Button>
+          </div>
+        </div>
+      )}
+
       {cfReturnBanner && (
         <div
           className={cfReturnBanner.kind === "success" ? "notice success" : "notice fail"}
@@ -1075,321 +1247,336 @@ export function WalletFeature({
         </div>
       )}
 
-      {/* Modal: Multi-Step Add Money & Realistic Demo Payment Gateway Checkout */}
+      {/* Modal / Responsive Android Bottom Sheet: Multi-Step Add Money & Cashfree / Demo Checkout */}
       {isTopUpOpen && (
         <div
           data-testid="demo-checkout-backdrop"
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(15, 23, 42, 0.65)",
-            backdropFilter: "blur(5px)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 900,
-            padding: "max(0.65rem, env(safe-area-inset-top)) max(0.65rem, env(safe-area-inset-right)) max(0.65rem, env(safe-area-inset-bottom)) max(0.65rem, env(safe-area-inset-left))",
-            overflowX: "hidden",
-          }}
-          onClick={() => !gatewayBusy && modalStage === "configure" && setIsTopUpOpen(false)}
+          className="add-money-backdrop"
+          onClick={() => !gatewayBusy && !verifyOrderMutation.isPending && modalStage === "configure" && setIsTopUpOpen(false)}
         >
           <div
             ref={modalRef}
-            className="card"
+            className="add-money-sheet"
             data-testid="demo-checkout-modal"
-            style={{
-              maxWidth: "560px",
-              width: "100%",
-              padding: "clamp(1rem, 3vw, 1.5rem)",
-              background: "#ffffff",
-              color: "#0f172a",
-              borderRadius: "1.1rem",
-              boxShadow: "0 24px 48px -12px rgba(15, 23, 42, 0.35)",
-              maxHeight: "95dvh",
-              overflowY: "auto",
-              overflowX: "hidden",
-              minWidth: 0,
-            }}
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Header Bar matching FacePay styling */}
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.7rem", gap: "0.5rem" }}>
+            {/* Sticky Header Bar */}
+            <div className="add-money-sheet-header">
               <div style={{ display: "flex", alignItems: "center", gap: "0.55rem", minWidth: 0 }}>
                 <Brand />
               </div>
               <button
                 type="button"
                 aria-label="Close top-up modal"
-                disabled={gatewayBusy}
+                disabled={gatewayBusy || verifyOrderMutation.isPending}
                 onClick={() => setIsTopUpOpen(false)}
                 style={{
-                  minWidth: "40px",
-                  minHeight: "40px",
+                  minWidth: "44px",
+                  minHeight: "44px",
                   display: "grid",
                   placeItems: "center",
-                  borderRadius: "0.5rem",
-                  color: "#64748b",
+                  borderRadius: "0.6rem",
+                  color: "#475569",
+                  background: "#f8fafc",
+                  border: "1px solid #e2e8f0",
+                  cursor: gatewayBusy || verifyOrderMutation.isPending ? "not-allowed" : "pointer",
                 }}
               >
                 <X size={20} />
               </button>
             </div>
 
-            {/* Persistent Compact Simulation Notice across ALL Checkout Screens */}
-            <div
-              data-testid="simulation-gateway-banner"
-              style={{
-                padding: "0.42rem 0.75rem",
-                background: "#f8fafc",
-                border: "1px solid #cbd5e1",
-                borderRadius: "9999px",
-                color: "#475569",
-                fontSize: "0.74rem",
-                fontWeight: 600,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                gap: "0.4rem",
-                marginBottom: "0.85rem",
-              }}
-            >
-              <Info size={14} style={{ flexShrink: 0, color: "#64748b" }} />
-              <span>
-                {selectedProvider === "cashfree_sandbox" && cashfreeConfigured
-                  ? "CASHFREE SANDBOX — NO REAL MONEY"
-                  : "Simulation Mode · No real money transferred"}
-              </span>
-            </div>
-
-            {/* Progress Stepper on Multi-Step Checkout Stages */}
-            {modalStage !== "configure" && (
+            <div className="add-money-sheet-body">
+              {/* Persistent Compact Simulation Notice across ALL Checkout Screens */}
               <div
-                aria-label="Checkout Progress"
+                data-testid="simulation-gateway-banner"
                 style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
-                  gap: "0.35rem",
-                  marginBottom: "1rem",
+                  padding: "0.42rem 0.75rem",
+                  background: "#f8fafc",
+                  border: "1px solid #cbd5e1",
+                  borderRadius: "9999px",
+                  color: "#475569",
+                  fontSize: "0.74rem",
+                  fontWeight: 600,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: "0.4rem",
+                  marginBottom: "0.85rem",
                 }}
               >
-                {CHECKOUT_STEPS.map((stepName, idx) => {
-                  const cur = stageToStepIndex(modalStage, resultKind);
-                  const active = idx === cur;
-                  const done = idx < cur;
-                  return (
-                    <div
-                      key={stepName}
+                <Info size={14} style={{ flexShrink: 0, color: "#64748b" }} />
+                <span>
+                  {selectedProvider === "cashfree_sandbox" && cashfreeConfigured
+                    ? "CASHFREE SANDBOX — NO REAL MONEY"
+                    : "Simulation Mode · No real money transferred"}
+                </span>
+              </div>
+
+              {/* Progress Stepper on Multi-Step Checkout Stages */}
+              {modalStage !== "configure" && (
+                <div
+                  aria-label="Checkout Progress"
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+                    gap: "0.35rem",
+                    marginBottom: "1rem",
+                  }}
+                >
+                  {CHECKOUT_STEPS.map((stepName, idx) => {
+                    const cur = stageToStepIndex(modalStage, resultKind);
+                    const active = idx === cur;
+                    const done = idx < cur;
+                    return (
+                      <div
+                        key={stepName}
+                        style={{
+                          display: "grid",
+                          gap: "0.2rem",
+                          textAlign: "center",
+                        }}
+                      >
+                        <div
+                          style={{
+                            height: "4px",
+                            borderRadius: "9999px",
+                            background: done ? "#10b981" : active ? "#7c3aed" : "#e2e8f0",
+                            transition: "background 0.2s ease",
+                          }}
+                        />
+                        <span
+                          style={{
+                            fontSize: "0.68rem",
+                            fontWeight: active || done ? 700 : 500,
+                            color: done ? "#15803d" : active ? "#5b21b6" : "#64748b",
+                          }}
+                        >
+                          {idx + 1}. {stepName}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {gatewayError && (
+                <div
+                  role="alert"
+                  data-testid="gateway-error-banner"
+                  style={{
+                    padding: "0.75rem 0.95rem",
+                    background: "#fef2f2",
+                    border: "1px solid #fecaca",
+                    borderRadius: "0.65rem",
+                    color: "#991b1b",
+                    fontSize: "0.82rem",
+                    marginBottom: "0.9rem",
+                  }}
+                >
+                  {gatewayError}
+                </div>
+              )}
+
+              {/* STAGE: VERIFYING CASHFREE SANDBOX RETURN */}
+              {modalStage === "cf_verifying" && (
+                <div data-testid="cashfree-verifying-stage" style={{ display: "grid", gap: "1rem", textAlign: "center", padding: "1.25rem 0.5rem" }}>
+                  <Loading label="Verifying Cashfree Sandbox order status with backend…" />
+                  <p style={{ fontSize: "0.84rem", color: "#64748b", margin: 0 }}>
+                    Validating payment confirmation for ₹{selectedAmount.toLocaleString("en-IN")}. Your wallet is only credited after backend verification succeeds.
+                  </p>
+                </div>
+              )}
+
+              {/* STAGE 0: STEP 1 — ADD MONEY */}
+              {modalStage === "configure" && (
+                <>
+                  <h3 style={{ fontSize: "1.22rem", fontWeight: 800, color: "#0f172a", margin: "0 0 0.25rem" }}>
+                    Add Money
+                  </h3>
+                  <p style={{ fontSize: "0.85rem", color: "#64748b", margin: "0 0 1rem" }}>
+                    Choose an amount to add to your wallet.
+                  </p>
+
+                  {/* Unified Desktop & Mobile Payment Provider Selector */}
+                  {cashfreeConfigured && (
+                    <div style={{ marginBottom: "0.95rem" }}>
+                      <label style={{ fontSize: "0.72rem", fontWeight: 700, color: "#64748b", textTransform: "uppercase", display: "block", marginBottom: "0.4rem" }}>
+                        Payment Gateway
+                      </label>
+                      <div className="grid-2" style={{ gap: "0.5rem" }}>
+                        {demoSimulatorAvailable && (
+                          <button
+                            type="button"
+                            data-testid="provider-btn-demo"
+                            onClick={() => {
+                              setProviderChoice("demo_simulator");
+                              setGatewayError(null);
+                            }}
+                            style={{
+                              padding: "0.65rem 0.75rem",
+                              minHeight: "52px",
+                              borderRadius: "0.7rem",
+                              border: selectedProvider === "demo_simulator" ? "2px solid #7c3aed" : "1px solid #cbd5e1",
+                              background: selectedProvider === "demo_simulator" ? "rgba(124, 58, 237, 0.08)" : "#ffffff",
+                              color: selectedProvider === "demo_simulator" ? "#5b21b6" : "#0f172a",
+                              fontWeight: 700,
+                              fontSize: "0.82rem",
+                              textAlign: "left",
+                            }}
+                          >
+                            <div>FacePay Checkout</div>
+                            <div style={{ fontSize: "0.7rem", fontWeight: 500, opacity: 0.8 }}>UPI &amp; Instant Simulator</div>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          data-testid="provider-btn-cashfree"
+                          onClick={() => {
+                            setProviderChoice("cashfree_sandbox");
+                            setGatewayError(null);
+                          }}
+                          style={{
+                            padding: "0.65rem 0.75rem",
+                            minHeight: "52px",
+                            borderRadius: "0.7rem",
+                            border: selectedProvider === "cashfree_sandbox" ? "2px solid #7c3aed" : "1px solid #cbd5e1",
+                            background: selectedProvider === "cashfree_sandbox" ? "rgba(124, 58, 237, 0.08)" : "#ffffff",
+                            color: selectedProvider === "cashfree_sandbox" ? "#5b21b6" : "#0f172a",
+                            fontWeight: 700,
+                            fontSize: "0.82rem",
+                            textAlign: "left",
+                          }}
+                        >
+                          <div>Cashfree Sandbox</div>
+                          <div style={{ fontSize: "0.7rem", fontWeight: 600 }}>Official Sandbox SDK</div>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Selectable Amount Presets */}
+                  <div style={{ marginBottom: "0.85rem" }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: "0.55rem" }}>
+                      {QUICK_AMOUNTS.map((amt) => {
+                        const active = !useCustom && selectedAmount === amt;
+                        return (
+                          <button
+                            key={amt}
+                            type="button"
+                            data-testid={`amount-chip-${amt}`}
+                            onClick={() => {
+                              setSelectedAmount(amt);
+                              setUseCustom(false);
+                              setGatewayError(null);
+                            }}
+                            style={{
+                              minHeight: "48px",
+                              padding: "0.65rem 0.45rem",
+                              border: active ? "2px solid #7c3aed" : "1px solid #e2e8f0",
+                              background: active ? "rgba(124, 58, 237, 0.08)" : "#f8fafc",
+                              color: active ? "#4c1d95" : "#0f172a",
+                              fontWeight: 700,
+                              borderRadius: "0.7rem",
+                              fontSize: "0.94rem",
+                              boxShadow: active ? "0 4px 12px -4px rgba(124, 58, 237, 0.22)" : "none",
+                              transition: "all 0.15s ease",
+                            }}
+                          >
+                            ₹{amt.toLocaleString("en-IN")}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Custom Amount Input (Android numeric keypad + smooth scroll on focus) */}
+                  <div style={{ marginBottom: "0.95rem" }}>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      aria-label="Custom top-up amount"
+                      placeholder="Or enter custom amount (₹1 – ₹10,000)"
+                      value={customAmount}
+                      onFocus={(e) => {
+                        if (typeof e.currentTarget.scrollIntoView === "function") {
+                          e.currentTarget.scrollIntoView({ behavior: "smooth", block: "center" });
+                        }
+                      }}
+                      onChange={(e) => {
+                        const clean = e.target.value.replace(/[^0-9]/g, "");
+                        setCustomAmount(clean);
+                        setUseCustom(true);
+                        if (clean) setSelectedAmount(Number(clean));
+                        setGatewayError(null);
+                      }}
                       style={{
-                        display: "grid",
-                        gap: "0.2rem",
+                        width: "100%",
+                        minHeight: "48px",
+                        padding: "0.7rem 0.9rem",
+                        borderRadius: "0.7rem",
+                        border: useCustom ? "2px solid #7c3aed" : "1px solid #cbd5e1",
+                        background: "#ffffff",
+                        color: "#0f172a",
+                        fontSize: "1rem",
+                      }}
+                    />
+                    {useCustom && activeAmount > 10000 && (
+                      <div style={{ fontSize: "0.76rem", color: "#dc2626", marginTop: "0.3rem", fontWeight: 600 }}>
+                        Maximum single top-up allowed is ₹10,000.
+                      </div>
+                    )}
+                  </div>
+
+                  <Button
+                    type="button"
+                    data-testid="continue-to-checkout-btn"
+                    onClick={handleContinueToPayment}
+                    disabled={gatewayBusy || activeAmount < 1 || activeAmount > 10000}
+                    style={{
+                      width: "100%",
+                      minHeight: "50px",
+                      background: "#7c3aed",
+                      color: "#ffffff",
+                      fontWeight: 700,
+                      fontSize: "1rem",
+                      boxShadow: "0 6px 16px -4px rgba(124, 58, 237, 0.35)",
+                    }}
+                  >
+                    {gatewayBusy
+                      ? selectedProvider === "cashfree_sandbox"
+                        ? "Opening Cashfree Sandbox…"
+                        : "Starting Checkout…"
+                      : selectedProvider === "cashfree_sandbox" && cashfreeConfigured
+                        ? `Pay via Cashfree Sandbox · ₹${activeAmount.toLocaleString("en-IN")}`
+                        : `Continue · ₹${activeAmount.toLocaleString("en-IN")}`}
+                  </Button>
+
+                  {/* Compact non-intrusive provider status footer when Cashfree is unavailable */}
+                  {!cashfreeConfigured && (
+                    <div
+                      data-testid="cashfree-provider-info"
+                      style={{
+                        marginTop: "0.85rem",
+                        padding: "0.55rem 0.75rem",
+                        borderRadius: "0.6rem",
+                        background: "#f8fafc",
+                        border: "1px solid #e2e8f0",
+                        fontSize: "0.72rem",
+                        color: "#64748b",
                         textAlign: "center",
                       }}
                     >
-                      <div
-                        style={{
-                          height: "4px",
-                          borderRadius: "9999px",
-                          background: done ? "#10b981" : active ? "#7c3aed" : "#e2e8f0",
-                          transition: "background 0.2s ease",
-                        }}
-                      />
-                      <span
-                        style={{
-                          fontSize: "0.68rem",
-                          fontWeight: active || done ? 700 : 500,
-                          color: done ? "#15803d" : active ? "#5b21b6" : "#64748b",
-                        }}
-                      >
-                        {idx + 1}. {stepName}
-                      </span>
+                      Active Provider: <strong style={{ color: "#334155" }}>FacePay Checkout</strong> ·{" "}
+                      {gwConfigQuery.isLoading
+                        ? "Checking gateway..."
+                        : gwConfig?.cashfree_status_message || "Cashfree Sandbox Not Configured"}
                     </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {gatewayError && (
-              <div
-                role="alert"
-                style={{
-                  padding: "0.75rem 0.95rem",
-                  background: "#fef2f2",
-                  border: "1px solid #fecaca",
-                  borderRadius: "0.55rem",
-                  color: "#991b1b",
-                  fontSize: "0.82rem",
-                  marginBottom: "0.9rem",
-                }}
-              >
-                {gatewayError}
-              </div>
-            )}
-
-            {/* STAGE 0: STEP 1 — ADD MONEY */}
-            {modalStage === "configure" && (
-              <>
-                <h3 style={{ fontSize: "1.22rem", fontWeight: 800, color: "#0f172a", margin: "0 0 0.25rem" }}>
-                  Add Money
-                </h3>
-                <p style={{ fontSize: "0.85rem", color: "#64748b", margin: "0 0 1.05rem" }}>
-                  Choose an amount to add to your wallet.
-                </p>
-
-                {/* Only display dual provider cards when Cashfree Sandbox keys are actually configured */}
-                {cashfreeConfigured && (
-                  <div style={{ marginBottom: "0.95rem" }}>
-                    <label style={{ fontSize: "0.72rem", fontWeight: 700, color: "#64748b", textTransform: "uppercase", display: "block", marginBottom: "0.4rem" }}>
-                      Payment Gateway
-                    </label>
-                    <div className="grid-2" style={{ gap: "0.5rem" }}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedProvider("demo_simulator");
-                          setGatewayError(null);
-                        }}
-                        style={{
-                          padding: "0.65rem 0.75rem",
-                          minHeight: "50px",
-                          borderRadius: "0.65rem",
-                          border: selectedProvider === "demo_simulator" ? "2px solid #7c3aed" : "1px solid #cbd5e1",
-                          background: selectedProvider === "demo_simulator" ? "rgba(124, 58, 237, 0.08)" : "#ffffff",
-                          color: selectedProvider === "demo_simulator" ? "#5b21b6" : "#0f172a",
-                          fontWeight: 700,
-                          fontSize: "0.8rem",
-                          textAlign: "left",
-                        }}
-                      >
-                        <div>FacePay Checkout</div>
-                        <div style={{ fontSize: "0.7rem", fontWeight: 500, opacity: 0.8 }}>UPI &amp; Local Simulation</div>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedProvider("cashfree_sandbox");
-                          setGatewayError(null);
-                        }}
-                        style={{
-                          padding: "0.65rem 0.75rem",
-                          minHeight: "50px",
-                          borderRadius: "0.65rem",
-                          border: selectedProvider === "cashfree_sandbox" ? "2px solid #7c3aed" : "1px solid #cbd5e1",
-                          background: selectedProvider === "cashfree_sandbox" ? "rgba(124, 58, 237, 0.08)" : "#ffffff",
-                          color: selectedProvider === "cashfree_sandbox" ? "#5b21b6" : "#0f172a",
-                          fontWeight: 700,
-                          fontSize: "0.8rem",
-                          textAlign: "left",
-                        }}
-                      >
-                        <div>Cashfree Sandbox</div>
-                        <div style={{ fontSize: "0.7rem", fontWeight: 600 }}>Sandbox Keys Active</div>
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Selectable Amount Presets */}
-                <div style={{ marginBottom: "0.85rem" }}>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: "0.55rem" }}>
-                    {QUICK_AMOUNTS.map((amt) => {
-                      const active = !useCustom && selectedAmount === amt;
-                      return (
-                        <button
-                          key={amt}
-                          type="button"
-                          data-testid={`amount-chip-${amt}`}
-                          onClick={() => {
-                            setSelectedAmount(amt);
-                            setUseCustom(false);
-                          }}
-                          style={{
-                            minHeight: "48px",
-                            padding: "0.65rem 0.5rem",
-                            border: active ? "2px solid #7c3aed" : "1px solid #e2e8f0",
-                            background: active ? "rgba(124, 58, 237, 0.08)" : "#f8fafc",
-                            color: active ? "#4c1d95" : "#0f172a",
-                            fontWeight: 700,
-                            borderRadius: "0.7rem",
-                            fontSize: "0.94rem",
-                            boxShadow: active ? "0 4px 12px -4px rgba(124, 58, 237, 0.22)" : "none",
-                            transition: "all 0.15s ease",
-                          }}
-                        >
-                          ₹{amt.toLocaleString("en-IN")}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Custom Amount Input */}
-                <div style={{ marginBottom: "1rem" }}>
-                  <input
-                    type="number"
-                    inputMode="numeric"
-                    min="1"
-                    max="10000"
-                    placeholder="Or enter custom amount (₹1 – ₹10,000)"
-                    value={customAmount}
-                    onChange={(e) => {
-                      setCustomAmount(e.target.value);
-                      setUseCustom(true);
-                    }}
-                    style={{
-                      width: "100%",
-                      minHeight: "46px",
-                      padding: "0.7rem 0.9rem",
-                      borderRadius: "0.7rem",
-                      border: useCustom ? "2px solid #7c3aed" : "1px solid #cbd5e1",
-                      background: "#ffffff",
-                      color: "#0f172a",
-                      fontSize: "0.96rem",
-                    }}
-                  />
-                </div>
-
-                <Button
-                  type="button"
-                  data-testid="continue-to-checkout-btn"
-                  onClick={handleContinueToPayment}
-                  disabled={gatewayBusy || activeAmount <= 0}
-                  style={{
-                    width: "100%",
-                    minHeight: "48px",
-                    background: "#7c3aed",
-                    color: "#ffffff",
-                    fontWeight: 700,
-                    fontSize: "0.96rem",
-                    boxShadow: "0 6px 16px -4px rgba(124, 58, 237, 0.35)",
-                  }}
-                >
-                  {gatewayBusy
-                    ? "Starting Checkout..."
-                    : `Continue · ₹${activeAmount.toLocaleString("en-IN")}`}
-                </Button>
-
-                {/* Compact non-intrusive provider status footer when Cashfree is unavailable */}
-                {!cashfreeConfigured && (
-                  <div
-                    data-testid="cashfree-provider-info"
-                    style={{
-                      marginTop: "0.85rem",
-                      padding: "0.55rem 0.75rem",
-                      borderRadius: "0.6rem",
-                      background: "#f8fafc",
-                      border: "1px solid #e2e8f0",
-                      fontSize: "0.72rem",
-                      color: "#64748b",
-                      textAlign: "center",
-                    }}
-                  >
-                    Active Provider: <strong style={{ color: "#334155" }}>FacePay Checkout</strong> ·{" "}
-                    {gwConfigQuery.isLoading ? "Checking gateway..." : "Cashfree Sandbox Not Configured"}
-                  </div>
-                )}
-              </>
-            )}
+                  )}
+                </>
+              )}
 
             {/* SCREEN 1 & 2: PAYMENT SUMMARY + METHOD SELECTOR (UPI DEFAULT) + DEMO UPI FLOW */}
             {modalStage === "summary_method" && activeOrder && (
@@ -1505,6 +1692,7 @@ export function WalletFeature({
                 }}
               />
             )}
+            </div>
           </div>
         </div>
       )}

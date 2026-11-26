@@ -183,7 +183,12 @@ def verify_webhook_signature(
     computed = Base64(HMAC_SHA256(secret_key, x-webhook-timestamp + raw_body))
     """
     assert_sandbox_only()
-    secret = (secret_key or settings.CASHFREE_SECRET_KEY or "").strip()
+    secret = (
+        secret_key
+        or settings.CASHFREE_WEBHOOK_SECRET
+        or settings.CASHFREE_SECRET_KEY
+        or ""
+    ).strip()
     if not secret or not timestamp or not signature or not raw_body:
         return False
 

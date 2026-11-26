@@ -295,8 +295,15 @@ export const api = {
   }) => request<Person>("auth/identity-verify", "POST", body),
   biometricStatus: () => request<import("@/types").BiometricStatusResponse>("biometrics/status"),
   deleteBiometricData: () => request<import("@/types").BiometricDeleteResponse>("biometrics/my-data", "DELETE"),
-  adminReviews: () => request<import("@/types").AdminReviewItem[]>("admin/reviews"),
-  decideReview: (templateId: string, decision: "approve" | "reject", notes?: string) =>
+  adminReviews: (statusFilter: "pending" | "all" = "pending") =>
+    request<import("@/types").AdminReviewItem[]>(
+      `admin/reviews?status_filter=${encodeURIComponent(statusFilter)}`,
+    ),
+  decideReview: (
+    templateId: string,
+    decision: import("@/types").AdminReviewDecisionAction,
+    notes?: string,
+  ) =>
     request<import("@/types").AdminReviewDecisionResult>(`admin/reviews/${encodeURIComponent(templateId)}/decision`, "POST", {
       decision,
       notes,

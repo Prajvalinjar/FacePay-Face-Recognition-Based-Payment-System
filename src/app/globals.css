@@ -2297,3 +2297,64 @@ body {
     display: none;
   }
 }
+
+/* Responsive Add Money Modal (Desktop) / Bottom Sheet (Android & Mobile) */
+.add-money-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.65);
+  backdrop-filter: blur(5px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 950;
+  padding: max(0.75rem, env(safe-area-inset-top)) max(0.75rem, env(safe-area-inset-right)) max(0.75rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
+  overflow-x: hidden;
+}
+
+.add-money-sheet {
+  max-width: 560px;
+  width: 100%;
+  background: #ffffff;
+  color: #0f172a;
+  border-radius: 1.15rem;
+  box-shadow: 0 24px 48px -12px rgba(15, 23, 42, 0.35);
+  max-height: 92dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.add-money-sheet-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.9rem clamp(1rem, 3vw, 1.45rem) 0.55rem;
+  border-bottom: 1px solid #f1f5f9;
+  background: #ffffff;
+  flex-shrink: 0;
+}
+
+.add-money-sheet-body {
+  padding: 0.85rem clamp(1rem, 3vw, 1.45rem) max(1.1rem, env(safe-area-inset-bottom));
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  flex: 1 1 auto;
+}
+
+@media (max-width: 640px) {
+  .add-money-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+  .add-money-sheet {
+    max-width: 100%;
+    width: 100%;
+    border-radius: 1.25rem 1.25rem 0 0;
+    max-height: 94dvh;
+  }
+}

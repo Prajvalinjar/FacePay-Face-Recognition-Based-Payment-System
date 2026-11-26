@@ -21,11 +21,12 @@ import { Loading, Failure } from "@/components/ui/common";
 const BIO_LABELS: Record<string, string> = {
   NOT_ENROLLED: "Enroll Your Face",
   ENROLLMENT_IN_PROGRESS: "Enrollment in Progress",
-  PENDING_REVIEW: "Face Enrollment Under Review",
-  ACTIVE: "Face Enrollment Active",
-  REJECTED: "Enrollment Requires Attention",
+  PENDING_REVIEW: "Enrollment successful — Verification pending",
+  ACTIVE: "Face identity active",
+  REJECTED: "Enrollment rejected",
+  REVOKED: "Enrollment revoked",
   SUSPENDED: "Biometric Access Suspended",
-  RE_ENROLLMENT_REQUIRED: "Update Face Enrollment",
+  RE_ENROLLMENT_REQUIRED: "Re-enrollment required",
 };
 
 export function CustomerOverview({ me }: { me?: Person | null }) {
@@ -46,6 +47,8 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
   const bioQuery = useQuery({
     queryKey: ["biometricStatus", me?.id],
     queryFn: () => api.biometricStatus(),
+    refetchInterval: 5000,
+    refetchOnWindowFocus: true,
     staleTime: 0,
   });
 
@@ -92,7 +95,7 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
 
   const bioDotColor = isBioActive
     ? "#10b981"
-    : bioCanonical === "REJECTED" || bioCanonical === "SUSPENDED"
+    : bioCanonical === "REJECTED" || bioCanonical === "REVOKED" || bioCanonical === "SUSPENDED"
       ? "#ef4444"
       : "#fbbf24";
 
@@ -101,8 +104,8 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
       ? "Manage Face Enrollment"
       : bioCanonical === "PENDING_REVIEW" || bioCanonical === "ENROLLMENT_IN_PROGRESS"
         ? "View Enrollment Status"
-        : bioCanonical === "RE_ENROLLMENT_REQUIRED"
-          ? "Update Face Enrollment"
+        : bioCanonical === "RE_ENROLLMENT_REQUIRED" || bioCanonical === "REJECTED" || bioCanonical === "REVOKED"
+          ? "Re-enroll Face"
           : "Enroll Your Face";
 
   return (
@@ -202,6 +205,85 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
           </div>
         </div>
       </div>
+
+      {/* Live Backend Enrollment & Checkout Eligibility Banner */}
+      {!bioQuery.isLoading && bioCanonical !== "NOT_ENROLLED" && (
+        <div
+          data-testid="overview-biometric-policy-banner"
+          data-canonical-status={bioCanonical}
+          className="card"
+          style={{
+            padding: "1.05rem 1.25rem",
+            background:
+              bioCanonical === "ACTIVE"
+                ? "#f0fdf4"
+                : bioCanonical === "REJECTED" || bioCanonical === "REVOKED" || bioCanonical === "SUSPENDED"
+                  ? "#fef2f2"
+                  : "#fffbeb",
+            border:
+              bioCanonical === "ACTIVE"
+                ? "1px solid #86efac"
+                : bioCanonical === "REJECTED" || bioCanonical === "REVOKED" || bioCanonical === "SUSPENDED"
+                  ? "1px solid #fecaca"
+                  : "1px solid #fde68a",
+            color:
+              bioCanonical === "ACTIVE"
+                ? "#14532d"
+                : bioCanonical === "REJECTED" || bioCanonical === "REVOKED" || bioCanonical === "SUSPENDED"
+                  ? "#7f1d1d"
+                  : "#78350f",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: "0.75rem",
+          }}
+        >
+          <div style={{ display: "grid", gap: "0.25rem", maxWidth: "740px" }}>
+            <strong style={{ fontSize: "0.95rem" }}>
+              {bioCanonical === "ACTIVE"
+                ? "Face identity active"
+                : bioCanonical === "PENDING_REVIEW"
+                  ? "Enrollment successful — Verification pending"
+                  : bioCanonical === "RE_ENROLLMENT_REQUIRED"
+                    ? "Re-enrollment required"
+                    : bioCanonical === "REVOKED"
+                      ? "Enrollment revoked"
+                      : bioCanonical === "REJECTED"
+                        ? "Enrollment rejected"
+                        : bioLabel}
+            </strong>
+            <span style={{ fontSize: "0.83rem", lineHeight: 1.5 }}>
+              {bioCanonical === "ACTIVE"
+                ? `Linked biometric identity ${bio?.masked_id || ""} is verified. Biometric retail checkout is authorized alongside standard wallet features.`
+                : bioCanonical === "PENDING_REVIEW"
+                  ? "Face enrollment submitted successfully. Remote mobile/browser captures require administrator approval (confirming identity proofing, MiniFASNet anti-spoofing, and duplicate check) before merchant payments are unlocked. Wallet top-ups, transfers, and ledger history remain available."
+                  : bio?.review_reason ||
+                    "Your wallet balance and transaction history remain intact. Please complete a fresh live capture to activate FacePay merchant checkout."}
+            </span>
+          </div>
+          <Link
+            href={bioCanonical === "PENDING_REVIEW" || bioCanonical === "ACTIVE" ? "/user/biometric-id" : "/user/enroll"}
+            style={{
+              padding: "0.55rem 0.95rem",
+              borderRadius: "0.55rem",
+              background: "#ffffff",
+              color: "#0f172a",
+              border: "1px solid rgba(15, 23, 42, 0.15)",
+              fontWeight: 700,
+              fontSize: "0.82rem",
+              textDecoration: "none",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {bioCanonical === "ACTIVE"
+              ? "View Face Identity"
+              : bioCanonical === "PENDING_REVIEW"
+                ? "View Verification Details"
+                : "Re-enroll Face"}
+          </Link>
+        </div>
+      )}
 
       {/* 4 Stat Cards */}
       <div className="grid-4">

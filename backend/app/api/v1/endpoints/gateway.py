@@ -86,9 +86,11 @@ DEMO_METHODS = [
 
 
 def is_demo_gateway_enabled() -> bool:
+    pmode = (settings.PAYMENT_MODE or "development").strip().lower()
     return (
-        settings.ENV.strip().lower() != "production"
+        pmode in ("development", "sandbox")
         and bool(settings.FACEPAY_DEMO_MODE)
+        and not bool(settings.REAL_MONEY_PAYMENTS_ENABLED)
     )
 
 
@@ -96,7 +98,7 @@ def assert_demo_gateway_enabled() -> None:
     if not is_demo_gateway_enabled():
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Demo payment simulation endpoints are disabled in production/live configuration.",
+            detail="Demo payment simulation endpoints are disabled in this payment environment configuration.",
         )
 
 
@@ -529,31 +531,41 @@ async def _apply_non_success(
 @router.get("/config", response_model=GatewayConfigResponse)
 async def get_gateway_config(current_user: User = Depends(get_current_user)):
     """
-    Expose active payment provider configuration and supported simulation methods.
-    Default method is strictly 'demo_upi'. Never exposes external secrets.
+    Expose active server-side payment environment, provider configuration, and supported methods.
+    Never derives payment mode from client NODE_ENV and never exposes external secrets.
     """
+    payment_mode = (settings.PAYMENT_MODE or "development").strip().lower()
+    if payment_mode not in ("development", "sandbox", "production"):
+        payment_mode = "sandbox"
+
     cashfree_ok = cashfree_service.is_cashfree_sandbox_configured()
     demo_ok = is_demo_gateway_enabled()
     configured_default = (settings.PAYMENT_PROVIDER_MODE or "demo_simulator").strip().lower()
     if configured_default not in ("demo_simulator", "cashfree_sandbox"):
         configured_default = "demo_simulator"
 
-    active_mode = (
-        "cashfree_sandbox"
-        if (configured_default == "cashfree_sandbox" and cashfree_ok)
-        else "demo_simulator"
-    )
+    if configured_default == "cashfree_sandbox" and cashfree_ok:
+        active_mode = "cashfree_sandbox"
+    elif demo_ok:
+        active_mode = "demo_simulator"
+    elif cashfree_ok:
+        active_mode = "cashfree_sandbox"
+    else:
+        active_mode = "demo_simulator"
+
     cf_msg = (
         "Cashfree Sandbox Configured (Test Mode Only)"
         if cashfree_ok
         else "Cashfree Sandbox Not Configured"
     )
     return GatewayConfigResponse(
+        payment_mode=payment_mode,  # type: ignore[arg-type]
         default_provider_mode=configured_default,  # type: ignore[arg-type]
         active_provider_mode=active_mode,  # type: ignore[arg-type]
         demo_mode_enabled=demo_ok,
         cashfree_configured=cashfree_ok,
         cashfree_env="sandbox",
+        cashfree_sdk_mode="sandbox",
         cashfree_status_message=cf_msg,
         demo_simulator_available=demo_ok,
         default_method="demo_upi",

@@ -136,11 +136,13 @@ class DemoPaymentMethodOption(BaseModel):
 
 
 class GatewayConfigResponse(BaseModel):
+    payment_mode: Literal["development", "sandbox", "production"] = "development"
     default_provider_mode: Literal["demo_simulator", "cashfree_sandbox"] = "demo_simulator"
     active_provider_mode: Literal["demo_simulator", "cashfree_sandbox"] = "demo_simulator"
     demo_mode_enabled: bool = True
     cashfree_configured: bool
     cashfree_env: Literal["sandbox"] = "sandbox"
+    cashfree_sdk_mode: Literal["sandbox"] = "sandbox"
     cashfree_status_message: str
     demo_simulator_available: bool = True
     default_method: DemoMethodId = "demo_upi"

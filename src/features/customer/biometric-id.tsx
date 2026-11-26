@@ -18,6 +18,8 @@ export function BiometricIdFeature({ me }: { me: Person | null }) {
   const statusQuery = useQuery({
     queryKey: ["biometricStatus", me?.id],
     queryFn: () => api.biometricStatus(),
+    refetchInterval: 5000,
+    refetchOnWindowFocus: true,
     staleTime: 0,
   });
 
@@ -38,21 +40,26 @@ export function BiometricIdFeature({ me }: { me: Person | null }) {
   const displayLabel: string =
     bio?.display_label ||
     (canonicalStatus === "ACTIVE"
-      ? "Face Enrollment Active"
+      ? "Face identity active"
       : canonicalStatus === "PENDING_REVIEW"
-        ? "Face Enrollment Under Review"
+        ? "Enrollment successful — Verification pending"
         : canonicalStatus === "REJECTED"
-          ? "Enrollment Requires Attention"
-          : canonicalStatus === "SUSPENDED"
-            ? "Biometric Access Suspended"
-            : canonicalStatus === "RE_ENROLLMENT_REQUIRED"
-              ? "Update Face Enrollment"
-              : canonicalStatus === "ENROLLMENT_IN_PROGRESS"
-                ? "Enrollment in Progress"
-                : "Enroll Your Face");
+          ? "Enrollment rejected"
+          : canonicalStatus === "REVOKED"
+            ? "Enrollment revoked"
+            : canonicalStatus === "SUSPENDED"
+              ? "Biometric Access Suspended"
+              : canonicalStatus === "RE_ENROLLMENT_REQUIRED"
+                ? "Re-enrollment required"
+                : canonicalStatus === "ENROLLMENT_IN_PROGRESS"
+                  ? "Enrollment in Progress"
+                  : "Enroll Your Face");
 
   const isActive = canonicalStatus === "ACTIVE";
-  const isErrorState = canonicalStatus === "REJECTED" || canonicalStatus === "SUSPENDED";
+  const isErrorState =
+    canonicalStatus === "REJECTED" ||
+    canonicalStatus === "REVOKED" ||
+    canonicalStatus === "SUSPENDED";
   const maskedId = bio?.masked_id || "NOT-ENROLLED";
   const paymentEligible = Boolean((bio?.payment_eligible ?? me?.payment_eligible) && isActive);
 
@@ -162,18 +169,30 @@ export function BiometricIdFeature({ me }: { me: Person | null }) {
           </div>
         </div>
 
-        {bio?.review_reason && (canonicalStatus === "PENDING_REVIEW" || canonicalStatus === "REJECTED") && (
+        {bio?.review_reason &&
+          (canonicalStatus === "PENDING_REVIEW" ||
+            canonicalStatus === "REJECTED" ||
+            canonicalStatus === "REVOKED" ||
+            canonicalStatus === "RE_ENROLLMENT_REQUIRED") && (
           <div
             style={{
               padding: "0.9rem 1rem",
               borderRadius: "0.75rem",
-              background: canonicalStatus === "REJECTED" ? "#fef2f2" : "#fffbeb",
-              border: canonicalStatus === "REJECTED" ? "1px solid #fecaca" : "1px solid #fde68a",
-              color: canonicalStatus === "REJECTED" ? "#991b1b" : "#92400e",
+              background: isErrorState ? "#fef2f2" : "#fffbeb",
+              border: isErrorState ? "1px solid #fecaca" : "1px solid #fde68a",
+              color: isErrorState ? "#991b1b" : "#92400e",
               fontSize: "0.85rem",
             }}
           >
-            <strong>{canonicalStatus === "REJECTED" ? "Attention Required:" : "Supervised Verification Pending:"}</strong>{" "}
+            <strong>
+              {canonicalStatus === "REJECTED"
+                ? "Enrollment Rejected:"
+                : canonicalStatus === "REVOKED"
+                  ? "Biometric Revoked:"
+                  : canonicalStatus === "RE_ENROLLMENT_REQUIRED"
+                    ? "Re-enrollment Required:"
+                    : "Verification Pending:"}
+            </strong>{" "}
             {bio.review_reason}
           </div>
         )}

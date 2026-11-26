@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from backend.app.db.session import get_db
 from backend.app.core.deps import get_current_user, require_role
+from backend.app.core.events import event_bus
 from backend.app.db.models.user import User
 from backend.app.db.models.store import Store, Device
 from backend.app.db.models.payment import PaymentSession, Receipt
@@ -14,6 +15,7 @@ from backend.app.db.models.ledger import LedgerTransaction, LedgerEntry
 from backend.app.db.models.identification import IdentificationLog
 from backend.app.db.models.audit import AuditLog, PaymentAuditLog
 from backend.app.db.models.biometric import BiometricTemplate, Enrollment
+from backend.app.db.models.notification import Notification
 
 router = APIRouter(prefix="/admin", tags=["Super Admin Command Center"])
 
@@ -164,38 +166,95 @@ async def list_admin_transactions(
 
 
 class ReviewDecisionRequest(BaseModel):
-    decision: str  # "approve" or "reject"
+    decision: str  # "approve", "reject", "request_reenrollment", or "revoke"
     notes: Optional[str] = None
+
+
+def _map_review_status(raw_status: str) -> str:
+    return {
+        "ReviewRequired": "PENDING_REVIEW",
+        "Active": "ACTIVE",
+        "Rejected": "REJECTED",
+        "Revoked": "REVOKED",
+        "ReEnrollmentRequired": "RE_ENROLLMENT_REQUIRED",
+    }.get(raw_status, raw_status.upper())
 
 
 @router.get("/reviews")
 async def list_pending_biometric_reviews(
-    current_user: User = Depends(require_role(["admin", "agent"])),
+    status_filter: str = "pending",
+    current_user: User = Depends(require_role(["admin"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """List remote self-enrollments & duplicate-flagged biometric templates awaiting supervised review."""
+    """
+    List remote self-enrollments & duplicate-flagged biometric templates for Super Admin Review.
+    Never returns raw biometric template bytes or unencrypted embeddings.
+    """
     stmt = (
-        select(BiometricTemplate, User)
+        select(BiometricTemplate, User, Enrollment)
         .join(User, BiometricTemplate.user_id == User.id)
-        .where(BiometricTemplate.status == "ReviewRequired")
-        .order_by(BiometricTemplate.created_at.desc())
+        .outerjoin(Enrollment, BiometricTemplate.enrollment_id == Enrollment.id)
     )
+    if status_filter != "all":
+        stmt = stmt.where(BiometricTemplate.status == "ReviewRequired")
+    else:
+        stmt = stmt.where(BiometricTemplate.status != "Superseded")
+
+    stmt = stmt.order_by(BiometricTemplate.created_at.desc()).limit(100)
     rows = (await db.execute(stmt)).all()
     items = []
-    for tmpl, u in rows:
+    for tmpl, u, enr in rows:
+        reason_lower = (tmpl.review_reason or "").lower()
+        is_dup_flagged = "similarity" in reason_lower or "duplicate" in reason_lower
+        duplicate_result = (
+            tmpl.review_reason
+            if is_dup_flagged
+            else "Clear — No Cross-Account Duplicate"
+        )
+        security_flags: List[str] = []
+        if (tmpl.capture_channel or "").endswith("_browser"):
+            security_flags.append("REMOTE_SELF_ENROLLMENT")
+        if u.identity_verification_level == "self_id_proofed":
+            security_flags.append("SELF_ID_PROOFED")
+        elif u.identity_verification_level == "admin_approved":
+            security_flags.append("ADMIN_APPROVED")
+        if is_dup_flagged:
+            security_flags.append("DUPLICATE_SIMILARITY_FLAG")
+        if enr and enr.liveness_status != "LIVE":
+            security_flags.append(f"LIVENESS_{enr.liveness_status}")
+        if not u.payment_eligible:
+            security_flags.append("CHECKOUT_LOCKED_PENDING_REVIEW")
+
         items.append({
             "template_id": tmpl.id,
+            "enrollment_id": tmpl.enrollment_id,
+            "masked_id": f"FP-BIO-{tmpl.id[:4].upper()}-{tmpl.id[-4:].upper()}",
             "user_id": u.id,
             "user_name": u.name,
             "user_email": u.email,
             "identity_verification_level": u.identity_verification_level,
+            "identity_document_ref": u.identity_document_last4,
             "email_verified": bool(u.email_verified),
             "phone_verified": bool(u.phone_verified),
             "capture_channel": tmpl.capture_channel,
+            "hand_designation": tmpl.hand_designation,
+            "accepted_samples": enr.accepted_samples if enr else None,
+            "required_samples": enr.required_samples if enr else None,
+            "enrollment_validation_status": "PASSED_LIVE_CAPTURE" if tmpl.status != "Failed" else "FAILED",
+            "liveness_status": enr.liveness_status if enr else ("LIVE" if (tmpl.liveness_score or 0) >= 0.65 else "INCONCLUSIVE"),
             "liveness_score": tmpl.liveness_score,
+            "min_liveness_score": enr.min_liveness_score if enr else tmpl.liveness_score,
+            "duplicate_detection_result": duplicate_result,
+            "security_flags": security_flags,
+            "review_status": _map_review_status(tmpl.status),
+            "raw_status": tmpl.status,
+            "status": tmpl.status,
             "review_reason": tmpl.review_reason,
+            "payment_eligible": bool(u.payment_eligible) and tmpl.status == "Active",
             "model_version": tmpl.model_version,
             "version": tmpl.version,
+            "reviewed_by": tmpl.reviewed_by,
+            "reviewed_at": tmpl.reviewed_at.isoformat() if tmpl.reviewed_at else None,
             "created_at": tmpl.created_at.isoformat(),
         })
     return items
@@ -205,49 +264,113 @@ async def list_pending_biometric_reviews(
 async def decide_biometric_review(
     template_id: str,
     req: ReviewDecisionRequest,
-    current_user: User = Depends(require_role(["admin", "agent"])),
+    current_user: User = Depends(require_role(["admin"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """Approve or reject a biometric template queued for supervised review."""
-    if req.decision not in ("approve", "reject"):
-        raise HTTPException(status_code=400, detail="Decision must be 'approve' or 'reject'.")
+    """Approve, reject, revoke, or request re-enrollment for a customer biometric template."""
+    allowed_decisions = ("approve", "reject", "request_reenrollment", "revoke")
+    if req.decision not in allowed_decisions:
+        raise HTTPException(
+            status_code=400,
+            detail="Decision must be 'approve', 'reject', 'request_reenrollment', or 'revoke'.",
+        )
 
     tmpl = await db.get(BiometricTemplate, template_id)
     if not tmpl:
         raise HTTPException(status_code=404, detail="Biometric template not found")
 
     user = await db.get(User, tmpl.user_id)
+    if user and user.status != "active" and req.decision == "approve":
+        raise HTTPException(status_code=400, detail="Cannot approve biometrics for an inactive account.")
+
     now = datetime.now(timezone.utc)
+    note_text = (req.notes or "").strip()
 
     if req.decision == "approve":
         tmpl.status = "Active"
         tmpl.reviewed_by = current_user.id
         tmpl.reviewed_at = now
+        tmpl.review_reason = note_text or "Verified and approved by administrator."
         if user:
             user.payment_eligible = True
             if user.identity_verification_level in ("none", "self_id_proofed"):
                 user.identity_verification_level = "admin_approved"
                 user.identity_verified = True
         action = "biometric.review_approved"
-    else:
+        notif_title = "Face Identity Active"
+        notif_msg = "Your FacePay enrollment has been approved. Biometric retail checkout is now active."
+        canonical_result = "ACTIVE"
+    elif req.decision == "request_reenrollment":
+        tmpl.status = "ReEnrollmentRequired"
+        tmpl.reviewed_by = current_user.id
+        tmpl.reviewed_at = now
+        tmpl.review_reason = note_text or "Administrator requested a fresh front-camera capture under clearer lighting."
+        if user:
+            user.payment_eligible = False
+        action = "biometric.reenrollment_requested"
+        notif_title = "Re-enrollment Required"
+        notif_msg = f"Administrator requested a new face capture: {tmpl.review_reason}"
+        canonical_result = "RE_ENROLLMENT_REQUIRED"
+    elif req.decision == "revoke":
         tmpl.status = "Revoked"
         tmpl.reviewed_by = current_user.id
         tmpl.reviewed_at = now
-        tmpl.review_reason = req.notes or tmpl.review_reason or "Rejected by reviewer"
+        tmpl.review_reason = note_text or "Biometric template revoked by administrator."
+        if user:
+            user.payment_eligible = False
+        action = "biometric.review_revoked"
+        notif_title = "Biometric Access Revoked"
+        notif_msg = f"Your biometric payment access was revoked: {tmpl.review_reason}"
+        canonical_result = "REVOKED"
+    else:
+        tmpl.status = "Rejected"
+        tmpl.reviewed_by = current_user.id
+        tmpl.reviewed_at = now
+        tmpl.review_reason = note_text or "Rejected during administrator review."
         if user:
             user.payment_eligible = False
         action = "biometric.review_rejected"
+        notif_title = "Enrollment Rejected"
+        notif_msg = f"Your recent face enrollment was rejected: {tmpl.review_reason}"
+        canonical_result = "REJECTED"
 
     db.add(AuditLog(
         actor_id=current_user.id,
         action=action,
         resource_type="biometric_template",
         resource_id=tmpl.id,
-        details={"user_id": tmpl.user_id, "notes": req.notes or "", "decision": req.decision}
+        details={
+            "user_id": tmpl.user_id,
+            "notes": note_text,
+            "decision": req.decision,
+            "resulting_status": tmpl.status,
+            "canonical_status": canonical_result,
+        },
     ))
+    if user:
+        db.add(Notification(
+            user_id=user.id,
+            title=notif_title,
+            message=notif_msg,
+            type="security",
+        ))
     await db.commit()
+
+    await event_bus.publish(
+        "BIOMETRIC_REVIEW_UPDATED",
+        {
+            "user_id": tmpl.user_id,
+            "template_id": tmpl.id,
+            "status": tmpl.status,
+            "canonical_status": canonical_result,
+            "payment_eligible": bool(user.payment_eligible) if user else False,
+        },
+    )
+
     return {
         "template_id": tmpl.id,
         "status": tmpl.status,
+        "canonical_status": canonical_result,
+        "review_reason": tmpl.review_reason,
         "payment_eligible": bool(user.payment_eligible) if user else False,
     }

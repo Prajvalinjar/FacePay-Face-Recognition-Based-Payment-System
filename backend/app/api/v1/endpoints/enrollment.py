@@ -49,9 +49,10 @@ CANONICAL_BIOMETRIC_LABELS: Dict[str, str] = {
     "ENROLLMENT_IN_PROGRESS": "Enrollment in Progress",
     "PENDING_REVIEW": "Face Enrollment Under Review",
     "ACTIVE": "Face Enrollment Active",
-    "REJECTED": "Enrollment Requires Attention",
+    "REJECTED": "Enrollment Rejected",
+    "REVOKED": "Enrollment Revoked",
     "SUSPENDED": "Biometric Access Suspended",
-    "RE_ENROLLMENT_REQUIRED": "Update Face Enrollment",
+    "RE_ENROLLMENT_REQUIRED": "Re-enrollment Required",
 }
 
 
@@ -84,38 +85,61 @@ async def resolve_biometric_state(user: User, db: AsyncSession) -> Dict[str, Any
 
     canonical = "NOT_ENROLLED"
     raw_status = "NotEnrolled"
-    if tmpl:
+    lifecycle_state = "NOT_ENROLLED"
+
+    # Active in-flight session supersedes prior Rejected/Revoked/ReEnrollmentRequired display
+    open_enr_newer = bool(
+        open_enr
+        and (
+            not tmpl
+            or (_ensure_utc(open_enr.created_at) and _ensure_utc(tmpl.created_at) and _ensure_utc(open_enr.created_at) >= _ensure_utc(tmpl.created_at))
+        )
+    )
+
+    if open_enr and open_enr_newer:
+        canonical = "ENROLLMENT_IN_PROGRESS"
+        raw_status = "EnrollmentInProgress"
+        lifecycle_state = "PROCESSING" if open_enr.status == "processing" else "CAPTURING"
+    elif tmpl:
         if user.status == "suspended" or tmpl.status == "Suspended":
             canonical = "SUSPENDED"
             raw_status = "Suspended"
+            lifecycle_state = "REVOKED"
         elif tmpl.status == "Active":
             ret_exp = _ensure_utc(tmpl.retention_expires_at)
             if ret_exp and ret_exp < now:
                 canonical = "RE_ENROLLMENT_REQUIRED"
                 raw_status = "ReEnrollmentRequired"
+                lifecycle_state = "REJECTED"
             else:
                 canonical = "ACTIVE"
                 raw_status = "Active"
+                lifecycle_state = "ACTIVE"
         elif tmpl.status == "ReviewRequired":
             canonical = "PENDING_REVIEW"
             raw_status = "ReviewRequired"
+            lifecycle_state = "PENDING_REVIEW"
+        elif tmpl.status == "ReEnrollmentRequired":
+            canonical = "RE_ENROLLMENT_REQUIRED"
+            raw_status = "ReEnrollmentRequired"
+            lifecycle_state = "REJECTED"
+        elif tmpl.status == "Rejected":
+            canonical = "REJECTED"
+            raw_status = "Rejected"
+            lifecycle_state = "REJECTED"
         elif tmpl.status == "Revoked":
-            if open_enr:
-                canonical = "ENROLLMENT_IN_PROGRESS"
-                raw_status = "EnrollmentInProgress"
-            else:
-                canonical = "REJECTED"
-                raw_status = "Rejected"
-        elif open_enr:
-            canonical = "ENROLLMENT_IN_PROGRESS"
-            raw_status = "EnrollmentInProgress"
+            canonical = "REVOKED"
+            raw_status = "Revoked"
+            lifecycle_state = "REVOKED"
     elif open_enr:
         canonical = "ENROLLMENT_IN_PROGRESS"
         raw_status = "EnrollmentInProgress"
+        lifecycle_state = "PROCESSING" if open_enr.status == "processing" else "CAPTURING"
 
     return {
         "tmpl": tmpl,
         "canonical_status": canonical,
+        "lifecycle_state": lifecycle_state,
         "display_label": CANONICAL_BIOMETRIC_LABELS.get(canonical, "Enroll Your Face"),
         "status": raw_status,
         "has_active": canonical == "ACTIVE",
@@ -610,8 +634,8 @@ async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: A
             }
         ))
         enrollment_msg = (
-            f"Mobile enrollment submitted ({consistent_count} live samples). Template v{{version}} is pending "
-            f"supervised verification before retail FacePay payments are enabled."
+            "Face enrollment submitted successfully. Your biometric identity is awaiting "
+            "verification before it can be used for merchant payments."
         )
 
     job_id = enrollment.id
@@ -919,6 +943,7 @@ async def get_my_biometric_status(
         "masked_id": f"FP-BIO-{tmpl.id[:4].upper()}-{tmpl.id[-4:].upper()}" if tmpl else None,
         "status": state["status"],
         "canonical_status": state["canonical_status"],
+        "lifecycle_state": state.get("lifecycle_state", state["canonical_status"]),
         "display_label": state["display_label"],
         "open_enrollment_id": state["open_enrollment_id"],
         "version": tmpl.version if tmpl else 0,
@@ -926,6 +951,8 @@ async def get_my_biometric_status(
         "capture_channel": tmpl.capture_channel if tmpl else None,
         "liveness_score": tmpl.liveness_score if tmpl else None,
         "review_reason": tmpl.review_reason if tmpl else None,
+        "reviewed_at": tmpl.reviewed_at.isoformat() if (tmpl and tmpl.reviewed_at) else None,
+        "reviewed_by": tmpl.reviewed_by if tmpl else None,
         "retention_days": settings.BIOMETRIC_RETENTION_DAYS,
         "retention_expires_at": tmpl.retention_expires_at.isoformat() if (tmpl and tmpl.retention_expires_at) else None,
         "created_at": tmpl.created_at.isoformat() if tmpl else None,

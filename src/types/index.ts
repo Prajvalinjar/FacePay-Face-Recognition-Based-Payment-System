@@ -264,11 +264,13 @@ export interface DemoPaymentAttempt {
 }
 
 export interface GatewayConfig {
+  payment_mode?: "development" | "sandbox" | "production";
   default_provider_mode: "demo_simulator" | "cashfree_sandbox";
   active_provider_mode: "demo_simulator" | "cashfree_sandbox";
   demo_mode_enabled?: boolean;
   cashfree_configured: boolean;
   cashfree_env: "sandbox";
+  cashfree_sdk_mode?: "sandbox";
   cashfree_status_message: string;
   demo_simulator_available: boolean;
   default_method?: DemoPaymentMethodId;
@@ -434,20 +436,26 @@ export interface AdminOverview {
 }
 
 export interface BiometricStatusResponse {
+  user_id?: string;
   has_active_biometric?: boolean;
   has_template?: boolean;
+  template_id?: string | null;
   status?: string | null;
   canonical_status?: string | null;
+  lifecycle_state?: string | null;
   label?: string | null;
   display_label?: string | null;
   masked_id?: string | null;
   version?: string | number | null;
   review_reason?: string | null;
+  reviewed_at?: string | null;
+  reviewed_by?: string | null;
   retention_days?: number;
   payment_eligible?: boolean;
   email_verified?: boolean;
   phone_verified?: boolean;
   identity_verified?: boolean;
+  identity_verification_level?: string | null;
   enrolled_samples?: number;
   liveness_score?: number | null;
   capture_channel?: string | null;
@@ -462,19 +470,50 @@ export interface BiometricDeleteResponse {
   message?: string;
 }
 
+export type AdminReviewDecisionAction =
+  | "approve"
+  | "reject"
+  | "request_reenrollment"
+  | "revoke";
+
 export interface AdminReviewItem {
   template_id: string;
+  enrollment_id?: string | null;
+  masked_id?: string | null;
+  user_id?: string;
   user_name: string;
   user_email: string;
-  capture_channel: string;
   identity_verification_level: string;
+  identity_document_ref?: string | null;
+  email_verified?: boolean;
+  phone_verified?: boolean;
+  capture_channel: string;
+  hand_designation?: string | null;
+  accepted_samples?: number | null;
+  required_samples?: number | null;
+  enrollment_validation_status?: string | null;
+  liveness_status?: string | null;
   liveness_score?: number | null;
-  review_reason?: string | null;
+  min_liveness_score?: number | null;
+  duplicate_detection_result?: string | null;
+  security_flags?: string[];
+  review_status?: string;
+  raw_status?: string;
   status?: string;
+  review_reason?: string | null;
+  payment_eligible?: boolean;
+  model_version?: string | null;
+  version?: number;
+  reviewed_by?: string | null;
+  reviewed_at?: string | null;
+  created_at?: string;
 }
 
 export interface AdminReviewDecisionResult {
   template_id: string;
   status: string;
+  canonical_status?: string;
+  review_reason?: string | null;
+  payment_eligible?: boolean;
   message?: string;
 }
