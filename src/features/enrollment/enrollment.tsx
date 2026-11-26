@@ -3,14 +3,47 @@ import { useEffect, useState, useCallback, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, ScanFace, ShieldCheck, AlertCircle, Clock } from "lucide-react";
+import { CheckCircle2, ScanFace, ShieldCheck, AlertCircle, Clock, Camera, RefreshCw, XCircle } from "lucide-react";
 import { api } from "@/lib/api/client";
+import { ApiError } from "@/lib/api/errors";
 import type { Job, Capture, Person } from "@/types";
 import { CaptureStation } from "@/components/camera/capture-station";
-import { Review } from "@/components/camera/palm-camera";
+import { Review, requestFrontCameraStream, mapDomCameraError } from "@/components/camera/palm-camera";
 import { OnboardingGate } from "@/features/enrollment/onboarding-gate";
 import { PageTitle, Failure, Loading } from "@/components/ui/common";
 import { Button } from "@/components/ui/button";
+
+export type EnrollmentState =
+  | "IDLE"
+  | "REQUESTING_CAMERA"
+  | "CAMERA_READY"
+  | "STARTING_SESSION"
+  | "CAPTURING"
+  | "PROCESSING"
+  | "PENDING_REVIEW"
+  | "COMPLETED"
+  | "ERROR"
+  | "CANCELLED";
+
+interface EnrollmentErrorState {
+  source: "camera" | "backend";
+  code: string;
+  message: string;
+  requestId?: string;
+}
+
+const STATE_LABELS: Record<EnrollmentState, string> = {
+  IDLE: "Ready",
+  REQUESTING_CAMERA: "Requesting Front Camera",
+  CAMERA_READY: "Camera Ready",
+  STARTING_SESSION: "Creating Enrollment Session",
+  CAPTURING: "Live Capture",
+  PROCESSING: "Verifying & Encrypting",
+  PENDING_REVIEW: "Pending Supervised Review",
+  COMPLETED: "Completed",
+  ERROR: "Attention Required",
+  CANCELLED: "Cancelled",
+};
 
 export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) {
   const router = useRouter();
@@ -22,8 +55,32 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
   const [autoMode, setAutoMode] = useState(true);
   const [feedbackMsg, setFeedbackMsg] = useState<string>("");
   const [personOverride, setPersonOverride] = useState<Person | null>(null);
+  const [uiState, setUiState] = useState<EnrollmentState>("IDLE");
+  const [errorState, setErrorState] = useState<EnrollmentErrorState | null>(null);
+  const [preAcquiredStream, setPreAcquiredStream] = useState<MediaStream | null>(null);
+  const preAcquiredStreamRef = useRef<MediaStream | null>(null);
+  const startRunIdRef = useRef(0);
   const activeJobIdRef = useRef<string | null>(null);
   const cache = useQueryClient();
+
+  const releasePreAcquiredStream = useCallback(() => {
+    const existing = preAcquiredStreamRef.current;
+    if (existing) {
+      existing.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      preAcquiredStreamRef.current = null;
+    }
+    setPreAcquiredStream(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      startRunIdRef.current += 1;
+      releasePreAcquiredStream();
+    };
+  }, [releasePreAcquiredStream]);
 
   const sessionQuery = useQuery({
     queryKey: ["session-enrollment", me?.id],
@@ -63,12 +120,6 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
         handDesignation,
         captureChannel,
       ),
-    onSuccess: (data) => {
-      activeJobIdRef.current = data.id;
-      setJob(data);
-      setFeedbackMsg(data.message || "");
-      void cache.invalidateQueries({ queryKey: ["biometricStatus"] });
-    },
   });
 
   const submit = useMutation({
@@ -81,15 +132,60 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
       if (j.message) {
         setFeedbackMsg(j.message);
       }
+      if (j.status === "processing") {
+        setUiState("PROCESSING");
+      } else if (j.status === "completed") {
+        releasePreAcquiredStream();
+        setUiState(j.template_status === "ReviewRequired" ? "PENDING_REVIEW" : "COMPLETED");
+      } else if (j.status === "failed" || j.status === "expired") {
+        releasePreAcquiredStream();
+        setErrorState({
+          source: "backend",
+          code: j.status === "expired" ? "SESSION_EXPIRED" : "ENROLLMENT_CAPTURE_FAILED",
+          message: j.message || "Enrollment session could not be completed.",
+        });
+        setUiState("ERROR");
+      }
     },
     onError: (err) => {
-      setFeedbackMsg((err as Error).message);
+      const apiErr = err instanceof ApiError ? err : null;
+      const msg = (err as Error).message || "Capture submission failed.";
+      setFeedbackMsg(msg);
+      if (apiErr && (apiErr.status === 401 || apiErr.status === 403 || apiErr.status === 503 || apiErr.status >= 500)) {
+        releasePreAcquiredStream();
+        activeJobIdRef.current = null;
+        setJob(null);
+        setErrorState({
+          source: "backend",
+          code: apiErr.code || "ENROLLMENT_CAPTURE_FAILED",
+          message: msg,
+          requestId: apiErr.requestId,
+        });
+        setUiState("ERROR");
+      }
     },
   });
 
   const poll = useQuery({
     queryKey: ["enrollment-status", job?.id],
-    queryFn: () => api.status(job!.id),
+    queryFn: async () => {
+      const latest = await api.status(job!.id);
+      if (activeJobIdRef.current === latest.id) {
+        if (latest.status === "completed") {
+          releasePreAcquiredStream();
+          setUiState(latest.template_status === "ReviewRequired" ? "PENDING_REVIEW" : "COMPLETED");
+        } else if (latest.status === "failed" || latest.status === "expired") {
+          releasePreAcquiredStream();
+          setErrorState({
+            source: "backend",
+            code: latest.status === "expired" ? "SESSION_EXPIRED" : "ENROLLMENT_CAPTURE_FAILED",
+            message: latest.message || "Biometric enrollment failed.",
+          });
+          setUiState("ERROR");
+        }
+      }
+      return latest;
+    },
     enabled: job?.status === "processing",
     refetchInterval: (q) =>
       q.state.status !== "error" &&
@@ -115,22 +211,111 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
     }
   }, [ended, cache, router]);
 
-  function reset() {
+  function resetToIdle(preserveConsent = false) {
+    startRunIdRef.current += 1;
+    releasePreAcquiredStream();
     activeJobIdRef.current = null;
     setJob(null);
     setSample(null);
-    setConsent(false);
+    if (!preserveConsent) setConsent(false);
     setFeedbackMsg("");
+    setErrorState(null);
+    setUiState("IDLE");
     start.reset();
     submit.reset();
     void cache.invalidateQueries({ queryKey: ["biometricStatus"] });
   }
 
+  function reset() {
+    resetToIdle(false);
+  }
+
   function handleCancel() {
-    if (job?.id) {
-      void api.cancelEnrollment(job.id);
+    startRunIdRef.current += 1;
+    releasePreAcquiredStream();
+    const cancellingJobId = job?.id;
+    activeJobIdRef.current = null;
+    setJob(null);
+    setSample(null);
+    setFeedbackMsg("");
+    setErrorState(null);
+    setUiState("CANCELLED");
+    start.reset();
+    submit.reset();
+    if (cancellingJobId) {
+      void api.cancelEnrollment(cancellingJobId).catch(() => {});
     }
-    reset();
+    void cache.invalidateQueries({ queryKey: ["biometricStatus"] });
+  }
+
+  async function handleStartEnrollment() {
+    if (!consent) return;
+    const runId = ++startRunIdRef.current;
+    setErrorState(null);
+    setFeedbackMsg("");
+    setSample(null);
+    start.reset();
+    submit.reset();
+
+    let acquiredStream: MediaStream | null = null;
+    if (!mock) {
+      setUiState("REQUESTING_CAMERA");
+      try {
+        acquiredStream = await requestFrontCameraStream({ facingMode: "user" });
+        if (runId !== startRunIdRef.current) {
+          acquiredStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        releasePreAcquiredStream();
+        preAcquiredStreamRef.current = acquiredStream;
+        setPreAcquiredStream(acquiredStream);
+        setUiState("CAMERA_READY");
+      } catch (err) {
+        if (runId !== startRunIdRef.current) return;
+        releasePreAcquiredStream();
+        const camErr = mapDomCameraError(err);
+        console.error(`[FACEPAY-ENROLLMENT] Camera error code=${camErr.code}:`, camErr.message);
+        setErrorState({
+          source: "camera",
+          code: camErr.code,
+          message: camErr.message,
+        });
+        setUiState("ERROR");
+        return;
+      }
+    }
+
+    setUiState("STARTING_SESSION");
+    try {
+      const data = await start.mutateAsync();
+      if (runId !== startRunIdRef.current) {
+        releasePreAcquiredStream();
+        void api.cancelEnrollment(data.id).catch(() => {});
+        return;
+      }
+      activeJobIdRef.current = data.id;
+      setJob(data);
+      setFeedbackMsg(data.message || "");
+      setUiState("CAPTURING");
+      void cache.invalidateQueries({ queryKey: ["biometricStatus"] });
+    } catch (err) {
+      if (runId !== startRunIdRef.current) return;
+      releasePreAcquiredStream();
+      const apiErr = err instanceof ApiError ? err : null;
+      const errCode = apiErr?.code || "ENROLLMENT_SESSION_FAILED";
+      const errMsg = (err as Error).message || "Could not start the enrollment session.";
+      console.error(
+        `[FACEPAY-ENROLLMENT] Backend start failed code=${errCode} requestId=${apiErr?.requestId ?? "none"}:`,
+        errMsg,
+      );
+      setErrorState({
+        source: "backend",
+        code: errCode,
+        message: errMsg,
+        requestId: apiErr?.requestId,
+      });
+      setUiState("ERROR");
+    }
   }
 
   const handleCapture = useCallback(
@@ -152,6 +337,19 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
   const percent = job ? Math.min(100, Math.round((job.count / job.required) * 100)) : 0;
   const currentCanonical = bio?.canonical_status || person?.biometric_canonical_status || "NOT_ENROLLED";
   const currentLabel = bio?.display_label || person?.biometric_label || "Enroll Your Face";
+  const isStarting =
+    uiState === "REQUESTING_CAMERA" ||
+    uiState === "CAMERA_READY" ||
+    uiState === "STARTING_SESSION";
+
+  const progressIndex =
+    uiState === "COMPLETED" || uiState === "PENDING_REVIEW" || ended
+      ? 3
+      : uiState === "PROCESSING" || job?.status === "processing"
+        ? 2
+        : uiState === "CAPTURING" || job
+          ? 1
+          : 0;
 
   return (
     <>
@@ -231,8 +429,80 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
         />
       ) : (
         <div className="workflow-grid">
-          <section className="card form-card stack">
-            {!job ? (
+          <section className="card form-card stack" data-enrollment-state={uiState}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+              <span
+                data-testid="enrollment-state-badge"
+                className="pill"
+                style={{ fontSize: "0.75rem" }}
+              >
+                {STATE_LABELS[uiState]}
+              </span>
+            </div>
+
+            {uiState === "ERROR" && errorState ? (
+              <div
+                data-testid="enrollment-error-panel"
+                data-error-source={errorState.source}
+                data-error-code={errorState.code}
+                className="stack"
+                style={{
+                  padding: "1rem",
+                  borderRadius: "0.75rem",
+                  background: "#fef2f2",
+                  border: "1px solid #fecaca",
+                  color: "#7f1d1d",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "0.55rem", fontWeight: 700, fontSize: "1rem" }}>
+                  {errorState.source === "camera" ? <Camera size={20} /> : <AlertCircle size={20} />}
+                  <span>
+                    {errorState.source === "camera" ? "Front Camera Access Error" : "Enrollment Session Error"}
+                  </span>
+                </div>
+                <p style={{ margin: 0, fontSize: "0.92rem", color: "#991b1b" }}>
+                  {errorState.message}
+                </p>
+                <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap", fontSize: "0.78rem", color: "#991b1b", opacity: 0.9 }}>
+                  <span>
+                    Code: <code className="mono">{errorState.code}</code>
+                  </span>
+                  {errorState.requestId && (
+                    <span>
+                      Ref: <code className="mono">{errorState.requestId}</code>
+                    </span>
+                  )}
+                </div>
+                <div className="actions">
+                  <Button
+                    onClick={() => {
+                      if (consent) {
+                        void handleStartEnrollment();
+                      } else {
+                        resetToIdle(true);
+                      }
+                    }}
+                  >
+                    <RefreshCw size={15} />
+                    Try Again
+                  </Button>
+                  <Button variant="outline" onClick={() => resetToIdle(true)}>
+                    Back to Setup
+                  </Button>
+                </div>
+              </div>
+            ) : uiState === "CANCELLED" ? (
+              <div className="stack" style={{ padding: "0.5rem 0" }}>
+                <XCircle className="large-icon" style={{ color: "var(--muted)" }} />
+                <h2>Enrollment Cancelled</h2>
+                <p>
+                  Front camera preview was stopped and your unfinished capture session has been cancelled cleanly.
+                </p>
+                <div className="actions">
+                  <Button onClick={() => resetToIdle(true)}>Start New Enrollment</Button>
+                </div>
+              </div>
+            ) : !job ? (
               <>
                 <ShieldCheck className="large-icon" />
                 <h2>
@@ -259,6 +529,7 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
                   Enrollment guidance profile
                   <select
                     value={handDesignation}
+                    disabled={isStarting}
                     onChange={(e) => setHandDesignation(e.target.value)}
                   >
                     <option value="Frontal">Frontal &amp; Multi-Angle Pose (Recommended)</option>
@@ -269,6 +540,7 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
                   <input
                     type="checkbox"
                     checked={consent}
+                    disabled={isStarting}
                     onChange={(e) => setConsent(e.target.checked)}
                   />
                   I confirm I am presenting my own live face and consent to AES-256 encrypted biometric template creation.
@@ -278,6 +550,7 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
                     Simulated processing outcome
                     <select
                       value={scenario}
+                      disabled={isStarting}
                       onChange={(e) => setScenario(e.target.value)}
                     >
                       <option value="success">Enrollment completed</option>
@@ -285,49 +558,63 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
                     </select>
                   </label>
                 )}
-                <Button
-                  disabled={!consent || start.isPending}
-                  onClick={() => start.mutate()}
-                >
-                  {currentCanonical === "ACTIVE" ? "Update face enrollment" : "Start enrollment"}
-                </Button>
-                {start.error && <Failure error={start.error} />}
+                <div className="actions">
+                  <Button
+                    disabled={!consent || isStarting}
+                    onClick={() => void handleStartEnrollment()}
+                  >
+                    {uiState === "REQUESTING_CAMERA"
+                      ? "Requesting front camera…"
+                      : uiState === "CAMERA_READY"
+                        ? "Camera ready…"
+                        : uiState === "STARTING_SESSION"
+                          ? "Starting enrollment session…"
+                          : currentCanonical === "ACTIVE"
+                            ? "Update face enrollment"
+                            : "Start enrollment"}
+                  </Button>
+                  {isStarting && (
+                    <Button variant="outline" onClick={handleCancel}>
+                      Cancel
+                    </Button>
+                  )}
+                </div>
               </>
-            ) : ended ? (
+            ) : ended || uiState === "COMPLETED" || uiState === "PENDING_REVIEW" ? (
               <>
-                {status.template_status === "ReviewRequired" ? (
+                {status?.template_status === "ReviewRequired" || uiState === "PENDING_REVIEW" ? (
                   <Clock className="large-icon" style={{ color: "#d97706" }} />
                 ) : (
                   <CheckCircle2 className="large-icon" />
                 )}
                 <h2>
-                  {status.status === "completed"
-                    ? status.template_status === "ReviewRequired"
+                  {status?.status === "completed" || uiState === "COMPLETED" || uiState === "PENDING_REVIEW"
+                    ? status?.template_status === "ReviewRequired" || uiState === "PENDING_REVIEW"
                       ? "Submitted for Supervised Review"
                       : "Biometric Enrollment Completed"
-                    : status.status === "expired"
+                    : status?.status === "expired"
                       ? "Enrollment Session Expired"
                       : "Enrollment Failed"}
                 </h2>
                 <p>
-                  {status.message ||
-                    (status.status === "completed"
+                  {status?.message ||
+                    (status?.status === "completed"
                       ? "Your facial biometric template has been securely created and AES-256 encrypted."
                       : "The biometric engine could not validate the submitted frames.")}
                 </p>
-                {status.status === "completed" && (
+                {(status?.status === "completed" || uiState === "COMPLETED" || uiState === "PENDING_REVIEW") && (
                   <div
                     style={{
                       padding: "0.75rem 1rem",
                       borderRadius: "0.5rem",
-                      background: status.payment_eligible ? "rgba(16, 185, 129, 0.1)" : "#fffbeb",
-                      border: status.payment_eligible ? "1px solid #10b981" : "1px solid #fde68a",
-                      color: status.payment_eligible ? "#065f46" : "#92400e",
+                      background: status?.payment_eligible ? "rgba(16, 185, 129, 0.1)" : "#fffbeb",
+                      border: status?.payment_eligible ? "1px solid #10b981" : "1px solid #fde68a",
+                      color: status?.payment_eligible ? "#065f46" : "#92400e",
                       fontSize: "0.85rem",
                     }}
                   >
                     <strong>Retail Payment Eligibility:</strong>{" "}
-                    {status.payment_eligible
+                    {status?.payment_eligible
                       ? "Active — you can pay phone-free at FacePay merchant terminals."
                       : "Pending Supervised Approval — remote browser enrollments require admin/agent review before retail checkout activation."}
                   </div>
@@ -341,7 +628,7 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
                   </Button>
                 </div>
               </>
-            ) : job.status === "processing" ? (
+            ) : job.status === "processing" || uiState === "PROCESSING" ? (
               <>
                 <Loading label="Running MiniFASNet verification and encrypting ArcFace template…" />
                 {poll.isError && (
@@ -431,6 +718,7 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
                     <CaptureStation
                       key={job.id}
                       mock={mock}
+                      initialStream={preAcquiredStream}
                       autoStart={true}
                       autoCapture={autoMode}
                       targetFrames={job.required}
@@ -460,12 +748,7 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
               ].map((s, i) => (
                 <li
                   key={s}
-                  className={
-                    i ===
-                    (ended ? 3 : job?.status === "processing" ? 2 : job ? 1 : 0)
-                      ? "current"
-                      : ""
-                  }
+                  className={i === progressIndex ? "current" : ""}
                 >
                   {s}
                 </li>

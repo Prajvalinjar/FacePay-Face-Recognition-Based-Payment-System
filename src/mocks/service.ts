@@ -38,6 +38,7 @@ export interface Reply {
   data: unknown;
   session?: string | null;
   status?: number;
+  requestId?: string;
 }
 export interface Call {
   path: string;
@@ -45,6 +46,7 @@ export interface Call {
   params: URLSearchParams;
   body: unknown;
   token: string;
+  requestId?: string;
 }
 function audit(s: State, action: string, who: string) {
   s.records.audit.unshift({

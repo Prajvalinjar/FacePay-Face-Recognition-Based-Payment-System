@@ -1,10 +1,14 @@
+import logging
+import traceback
 import uuid
 import secrets
 import hashlib
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional, Tuple, Set
+import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import select, update, delete, func
 from pydantic import BaseModel
 from backend.app.db.session import get_db
@@ -21,7 +25,9 @@ from backend.app.schemas.biometric import (
     Job, EnrollmentStartRequest, EnrollmentCaptureRequest, ScannerItem, Capture
 )
 from backend.app.ml.adapter import ml_adapter
-from backend.app.core.security import encrypt_biometric_template
+from backend.app.core.security import encrypt_biometric_template, decrypt_biometric_template
+
+logger = logging.getLogger("facepay.enrollment")
 
 router = APIRouter(tags=["Enrollment"])
 
@@ -186,12 +192,34 @@ async def start_enrollment(
     Start a short-lived, replay-resistant biometric enrollment session.
     ONE USER = ONE ACTIVE BIOMETRIC IDENTITY.
     """
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id") or f"enr-{uuid.uuid4().hex[:8]}"
     rate_limiter.check("enrollment_start", client_identifier(request, current_user.id), 20, 300)
+
+    if current_user.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "ENROLLMENT_NOT_ALLOWED",
+                "message": f"Account is {current_user.status}. Enrollment is not allowed.",
+            },
+        )
+
+    if current_user.role not in ("user", "agent", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "ENROLLMENT_NOT_ALLOWED",
+                "message": "Your role does not permit biometric enrollment.",
+            },
+        )
 
     if not req.consent:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Informed biometric consent is required to begin enrollment"
+            detail={
+                "code": "ENROLLMENT_NOT_ALLOWED",
+                "message": "Informed biometric consent is required to begin enrollment.",
+            },
         )
 
     # Self-registered customers must complete contact verification, privacy consent & identity proofing first
@@ -199,18 +227,43 @@ async def start_enrollment(
         if not (current_user.email_verified or current_user.phone_verified):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Verify your email or phone number before starting face enrollment."
+                detail={
+                    "code": "USER_PROFILE_INCOMPLETE",
+                    "message": "Verify your email or phone number before starting face enrollment.",
+                },
             )
         if not current_user.privacy_notice_accepted_at:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Review and accept the FacePay biometric privacy notice first."
+                detail={
+                    "code": "USER_PROFILE_INCOMPLETE",
+                    "message": "Review and accept the FacePay biometric privacy notice first.",
+                },
             )
         if not current_user.identity_verified:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Complete identity proofing before starting face enrollment."
+                detail={
+                    "code": "USER_PROFILE_INCOMPLETE",
+                    "message": "Complete identity proofing before starting face enrollment.",
+                },
             )
+
+    if not (ml_adapter.is_model_available() and ml_adapter.pad.is_available()):
+        logger.error(
+            "enrollment.start blocked: ML models unavailable [request_id=%s] user_id=%s rec=%s pad=%s",
+            request_id,
+            current_user.id,
+            ml_adapter.is_model_available(),
+            ml_adapter.pad.is_available(),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "MODEL_UNAVAILABLE",
+                "message": "Facial recognition or anti-spoofing models are temporarily unavailable. Please try again.",
+            },
+        )
 
     job_id = f"ENR-{uuid.uuid4().hex[:10].upper()}"
     challenge_nonce = secrets.token_urlsafe(24)
@@ -222,64 +275,94 @@ async def start_enrollment(
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(seconds=settings.ENROLLMENT_TIMEOUT_SECONDS)
 
-    # Cancel any previous in-flight capturing enrollment sessions for this user
-    await db.execute(
-        update(Enrollment)
-        .where(
-            Enrollment.user_id == current_user.id,
-            Enrollment.status == "capturing"
+    hand_designation = (req.hand_designation or "Frontal").strip()[:20] or "Frontal"
+    raw_channel = req.capture_channel or ("agent_workstation" if current_user.role == "agent" else "mobile_browser")
+    capture_channel = raw_channel.strip()[:40] or "mobile_browser"
+    consent_version = "facepay_biometric_v1.0"[:50]
+    privacy_notice_version = (current_user.privacy_notice_version or "facepay_privacy_v1.0").strip()[:50]
+
+    user_id = current_user.id
+    try:
+        # Cancel any previous in-flight capturing enrollment sessions for this user
+        await db.execute(
+            update(Enrollment)
+            .where(
+                Enrollment.user_id == user_id,
+                Enrollment.status == "capturing"
+            )
+            .values(
+                status="cancelled",
+                message="Superseded by new enrollment session"
+            )
         )
-        .values(
-            status="cancelled",
-            message="Superseded by new enrollment session"
+
+        enrollment = Enrollment(
+            id=job_id,
+            user_id=user_id,
+            required_samples=required,
+            accepted_samples=0,
+            status="capturing",
+            hand_designation=hand_designation,
+            consent_given=True,
+            consent_timestamp=now,
+            consent_version=consent_version,
+            quality_scores=[],
+            challenge_nonce=challenge_nonce,
+            expires_at=expires_at,
+            capture_channel=capture_channel,
         )
-    )
+        db.add(enrollment)
 
-    capture_channel = req.capture_channel or ("agent_workstation" if current_user.role == "agent" else "mobile_browser")
-
-    enrollment = Enrollment(
-        id=job_id,
-        user_id=current_user.id,
-        required_samples=required,
-        accepted_samples=0,
-        status="capturing",
-        hand_designation=req.hand_designation or "Frontal",
-        consent_given=True,
-        consent_timestamp=now,
-        consent_version="facepay_biometric_v1.0",
-        quality_scores=[],
-        challenge_nonce=challenge_nonce,
-        expires_at=expires_at,
-        capture_channel=capture_channel,
-    )
-    db.add(enrollment)
-
-    # Record explicit consent entry if not recently recorded for this session
-    client_ip = request.client.host if request.client else "unknown"
-    ip_hash = hashlib.sha256(f"{settings.SECRET_KEY}:{client_ip}".encode("utf-8")).hexdigest()
-    db.add(BiometricConsentRecord(
-        user_id=current_user.id,
-        consent_given=True,
-        consent_version="facepay_biometric_v1.0",
-        privacy_notice_version=current_user.privacy_notice_version or "facepay_privacy_v1.0",
-        purpose="biometric_enrollment",
-        client_channel=capture_channel,
-        ip_hash=ip_hash,
-        user_agent=(request.headers.get("user-agent") or "")[:255],
-        accepted_at=now,
-    ))
-    db.add(AuditLog(
-        actor_id=current_user.id,
-        action="enrollment.started",
-        resource_type="enrollment",
-        resource_id=job_id,
-        details={"capture_channel": capture_channel, "required_samples": required}
-    ))
-    await db.commit()
+        client_ip = request.client.host if request.client else "unknown"
+        ip_hash = hashlib.sha256(f"{settings.SECRET_KEY}:{client_ip}".encode("utf-8")).hexdigest()
+        db.add(BiometricConsentRecord(
+            user_id=user_id,
+            consent_given=True,
+            consent_version=consent_version,
+            privacy_notice_version=privacy_notice_version,
+            purpose="biometric_enrollment",
+            client_channel=capture_channel,
+            ip_hash=ip_hash,
+            user_agent=(request.headers.get("user-agent") or "")[:255],
+            accepted_at=now,
+        ))
+        db.add(AuditLog(
+            actor_id=user_id,
+            action="enrollment.started",
+            resource_type="enrollment",
+            resource_id=job_id,
+            details={"capture_channel": capture_channel, "required_samples": required, "request_id": request_id}
+        ))
+        await db.commit()
+    except SQLAlchemyError as db_err:
+        await db.rollback()
+        logger.error(
+            "enrollment.start DB failure [request_id=%s] user_id=%s error=%s\n%s",
+            request_id,
+            user_id,
+            str(db_err),
+            traceback.format_exc(),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": "ENROLLMENT_SESSION_FAILED",
+                "message": "Could not start the enrollment session due to a database error. Please retry.",
+            },
+        )
 
     _enrollment_frames[job_id] = []
     _enrollment_liveness[job_id] = []
     _session_fingerprints[job_id] = set()
+
+    logger.info(
+        "enrollment.started [request_id=%s] job_id=%s user_id=%s channel=%s required=%s",
+        request_id,
+        job_id,
+        user_id,
+        capture_channel,
+        required,
+    )
 
     return Job(
         id=job_id,
@@ -391,11 +474,44 @@ async def _process_frame(enrollment: Enrollment, capture: Capture, current_user:
     return True, f"Sample {enrollment.accepted_samples}/{enrollment.required_samples} accepted"
 
 
+async def _hydrate_session_from_db(enrollment: Enrollment, db: AsyncSession) -> None:
+    """Hydrate in-memory enrollment embeddings from encrypted DB samples if memory was reset."""
+    if _enrollment_frames.get(enrollment.id):
+        return
+    if enrollment.accepted_samples <= 0:
+        return
+    res = await db.execute(
+        select(BiometricSample)
+        .where(BiometricSample.enrollment_id == enrollment.id)
+        .order_by(BiometricSample.sample_index.asc())
+    )
+    rows = res.scalars().all()
+    if not rows:
+        return
+    restored_frames: List[Any] = []
+    restored_liveness: List[float] = []
+    for row in rows:
+        try:
+            raw = decrypt_biometric_template(row.encrypted_embedding)
+            dtype = np.float32 if len(raw) == 512 * 4 else np.float64
+            vec = np.frombuffer(raw, dtype=dtype).astype(np.float32).copy()
+            if vec.shape == (512,):
+                restored_frames.append(vec)
+                meta = row.pose_variation_metadata if isinstance(row.pose_variation_metadata, dict) else {}
+                restored_liveness.append(float(meta.get("liveness_score", 1.0)))
+        except Exception as err:
+            logger.warning("Failed hydrating sample %s for enrollment %s: %s", row.id, enrollment.id, err)
+    if restored_frames:
+        _enrollment_frames[enrollment.id] = restored_frames
+        _enrollment_liveness[enrollment.id] = restored_liveness
+
+
 async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: AsyncSession) -> Job:
     """Finalize enrollment: consistency filtering, duplicate check, remote supervised review gate, and AES-256 storage."""
     enrollment.status = "processing"
     await db.commit()
 
+    await _hydrate_session_from_db(enrollment, db)
     frames = _enrollment_frames.get(enrollment.id, [])
     liveness_scores = _enrollment_liveness.get(enrollment.id, [])
     if not frames:
@@ -498,6 +614,12 @@ async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: A
             f"supervised verification before retail FacePay payments are enabled."
         )
 
+    job_id = enrollment.id
+    req_samples = enrollment.required_samples
+    acc_samples = enrollment.accepted_samples
+    liveness_status_val = enrollment.liveness_status
+    is_payment_eligible = bool(current_user.payment_eligible)
+
     try:
         # Supersede ONLY this user's previous templates
         await db.execute(
@@ -521,12 +643,12 @@ async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: A
             template_data=encrypted_ciphertext,
             version=new_version,
             status=template_status,
-            enrollment_id=enrollment.id,
-            hand_designation=enrollment.hand_designation or "Frontal",
+            enrollment_id=job_id,
+            hand_designation=(enrollment.hand_designation or "Frontal")[:20],
             modality="face",
             model_version=ml_adapter.model_version,
             preprocessing_version=ml_adapter.preprocessing_version,
-            capture_channel=enrollment.capture_channel,
+            capture_channel=(enrollment.capture_channel or "mobile_browser")[:40],
             liveness_score=round(avg_liveness, 4),
             review_reason=review_reason,
             retention_expires_at=retention_exp,
@@ -535,8 +657,10 @@ async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: A
 
         if template_status == "Active" and current_user.identity_verification_level in ("seed_verified", "agent_in_person", "admin_approved"):
             current_user.payment_eligible = True
+            is_payment_eligible = True
         elif template_status != "Active":
             current_user.payment_eligible = False
+            is_payment_eligible = False
 
         final_msg = enrollment_msg.format(version=new_version)
         enrollment.status = "completed"
@@ -544,34 +668,34 @@ async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: A
         await db.commit()
     except Exception as e:
         await db.rollback()
-        enrollment.status = "failed"
-        enrollment.message = "TEMPLATE_STORAGE_FAILED: Database transaction error."
-        print(f"[ENROLLMENT-ERROR] job={enrollment.id} stage=template_storage error={str(e)}")
         try:
+            enrollment.status = "failed"
+            enrollment.message = "TEMPLATE_STORAGE_FAILED: Database transaction error."
             await db.commit()
         except Exception:
-            pass
+            await db.rollback()
+        logger.error("[ENROLLMENT-ERROR] job=%s stage=template_storage error=%s", job_id, str(e))
         return Job(
-            id=enrollment.id,
+            id=job_id,
             status="failed",
-            required=enrollment.required_samples,
-            count=enrollment.accepted_samples,
-            message=enrollment.message
+            required=req_samples,
+            count=acc_samples,
+            message="TEMPLATE_STORAGE_FAILED: Database transaction error."
         )
 
-    _session_fingerprints.pop(enrollment.id, None)
-    _enrollment_frames.pop(enrollment.id, None)
-    _enrollment_liveness.pop(enrollment.id, None)
+    _session_fingerprints.pop(job_id, None)
+    _enrollment_frames.pop(job_id, None)
+    _enrollment_liveness.pop(job_id, None)
 
     return Job(
-        id=enrollment.id,
+        id=job_id,
         status="completed",
-        required=enrollment.required_samples,
-        count=enrollment.accepted_samples,
+        required=req_samples,
+        count=acc_samples,
         message="Face identity successfully enrolled!" if template_status == "Active" else final_msg,
         template_status=template_status,
-        payment_eligible=bool(current_user.payment_eligible),
-        liveness_status=enrollment.liveness_status,
+        payment_eligible=is_payment_eligible,
+        liveness_status=liveness_status_val,
     )
 
 
@@ -621,8 +745,23 @@ async def submit_enrollment_capture(
             message=enrollment.message or "Enrollment is no longer active"
         )
 
+    if not (ml_adapter.is_model_available() and ml_adapter.pad.is_available()):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "MODEL_UNAVAILABLE",
+                "message": "Biometric recognition or anti-spoofing models are currently unavailable.",
+            },
+        )
+
+    await _hydrate_session_from_db(enrollment, db)
     ok, msg = await _process_frame(enrollment, req.capture, current_user, db)
     if not ok:
+        if msg.startswith("MODEL_UNAVAILABLE"):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": "MODEL_UNAVAILABLE", "message": msg},
+            )
         return Job(
             id=enrollment.id,
             status="capturing",
@@ -634,7 +773,25 @@ async def submit_enrollment_capture(
     if enrollment.accepted_samples >= enrollment.required_samples:
         return await _finalize_enrollment(enrollment, current_user, db)
     else:
-        await db.commit()
+        request_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id") or "capture"
+        job_id = enrollment.id
+        try:
+            await db.commit()
+        except SQLAlchemyError as db_err:
+            await db.rollback()
+            logger.error(
+                "enrollment.capture DB failure [request_id=%s] job=%s\n%s",
+                request_id,
+                job_id,
+                traceback.format_exc(),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "code": "ENROLLMENT_CAPTURE_FAILED",
+                    "message": f"Failed saving captured biometric frame: {type(db_err).__name__}",
+                },
+            )
         return Job(
             id=enrollment.id,
             status="capturing",

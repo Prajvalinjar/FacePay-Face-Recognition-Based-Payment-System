@@ -142,6 +142,129 @@ export function frameMetrics(
   return { mean, std, sharpness, quality };
 }
 
+export type CameraErrorCode =
+  | "CAMERA_HTTPS_REQUIRED"
+  | "CAMERA_PERMISSION_DENIED"
+  | "CAMERA_NOT_FOUND"
+  | "CAMERA_IN_USE"
+  | "CAMERA_INITIALIZATION_FAILED";
+
+export class CameraAcquisitionError extends Error {
+  constructor(
+    public code: CameraErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "CameraAcquisitionError";
+  }
+}
+
+export function isLocalCameraHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
+}
+
+export function mapDomCameraError(err: unknown): CameraAcquisitionError {
+  if (err instanceof CameraAcquisitionError) return err;
+  const errObj = err as { name?: string; message?: string } | null;
+  const name = errObj?.name ?? "";
+  const message = errObj?.message ?? "";
+
+  if (name === "SecurityError") {
+    return new CameraAcquisitionError(
+      "CAMERA_HTTPS_REQUIRED",
+      "Camera access requires HTTPS. Open FacePay over https:// on your phone and retry.",
+    );
+  }
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+    return new CameraAcquisitionError(
+      "CAMERA_PERMISSION_DENIED",
+      "Camera permission denied. Allow camera access in Safari/Chrome site settings and retry.",
+    );
+  }
+  if (
+    name === "NotFoundError" ||
+    name === "DevicesNotFoundError" ||
+    name === "OverconstrainedError" ||
+    name === "ConstraintNotSatisfiedError"
+  ) {
+    return new CameraAcquisitionError(
+      "CAMERA_NOT_FOUND",
+      "No camera detected. Connect a camera or choose another device.",
+    );
+  }
+  if (name === "NotReadableError" || name === "TrackStartError" || name === "AbortError") {
+    return new CameraAcquisitionError(
+      "CAMERA_IN_USE",
+      "Camera unavailable or in use by another app. Close other camera apps and retry.",
+    );
+  }
+  return new CameraAcquisitionError(
+    "CAMERA_INITIALIZATION_FAILED",
+    message || "Failed to initialize front camera. Please retry.",
+  );
+}
+
+export async function requestFrontCameraStream(options?: {
+  facingMode?: "user" | "environment";
+  deviceId?: string;
+}): Promise<MediaStream> {
+  if (typeof window !== "undefined") {
+    const host = window.location?.hostname ?? "";
+    if (window.isSecureContext === false && !isLocalCameraHost(host)) {
+      throw new CameraAcquisitionError(
+        "CAMERA_HTTPS_REQUIRED",
+        "Camera access requires HTTPS or localhost. Open this FacePay link over https:// on your phone.",
+      );
+    }
+  }
+
+  const mediaDevices = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
+  if (!mediaDevices || typeof mediaDevices.getUserMedia !== "function") {
+    throw new CameraAcquisitionError(
+      "CAMERA_INITIALIZATION_FAILED",
+      "Camera access requires HTTPS or localhost and a supported mobile or desktop browser (iOS Safari / Android Chrome).",
+    );
+  }
+
+  const targetFacing = options?.facingMode ?? "user";
+  const attempts: MediaStreamConstraints[] = options?.deviceId
+    ? [
+        { audio: false, video: { deviceId: { exact: options.deviceId }, width: { ideal: 640 }, height: { ideal: 480 } } },
+        { audio: false, video: { deviceId: { exact: options.deviceId } } },
+        { audio: false, video: true },
+      ]
+    : [
+        { audio: false, video: { facingMode: targetFacing, width: { ideal: 640 }, height: { ideal: 480 } } },
+        { audio: false, video: { facingMode: targetFacing } },
+        { audio: false, video: true },
+      ];
+
+  let lastErr: unknown = null;
+  for (let i = 0; i < attempts.length; i++) {
+    try {
+      const media = await mediaDevices.getUserMedia(attempts[i]);
+      media.getAudioTracks().forEach((t) => t.stop());
+      if (media.getVideoTracks().length === 0) {
+        media.getTracks().forEach((t) => t.stop());
+        throw new CameraAcquisitionError(
+          "CAMERA_NOT_FOUND",
+          "No camera detected. Connect a camera or choose another device.",
+        );
+      }
+      return media;
+    } catch (err) {
+      lastErr = err;
+      const errName = (err as { name?: string } | null)?.name ?? "";
+      const isConstraintError =
+        errName === "OverconstrainedError" || errName === "ConstraintNotSatisfiedError";
+      if (!isConstraintError || i === attempts.length - 1) {
+        throw mapDomCameraError(err);
+      }
+    }
+  }
+  throw mapDomCameraError(lastErr);
+}
+
 export function PalmCamera({
   mock,
   onCapture,
@@ -150,6 +273,8 @@ export function PalmCamera({
   targetFrames = 50,
   currentCount = 0,
   purpose = "enrollment",
+  initialStream = null,
+  onCameraStateChange,
 }: {
   mock: boolean;
   onCapture: (v: Capture) => void;
@@ -158,6 +283,12 @@ export function PalmCamera({
   targetFrames?: number;
   currentCount?: number;
   purpose?: "enrollment" | "payment";
+  initialStream?: MediaStream | null;
+  onCameraStateChange?: (state: {
+    status: "idle" | "requesting" | "ready" | "error";
+    code?: CameraErrorCode;
+    message?: string;
+  }) => void;
 }) {
   const video = useRef<HTMLVideoElement>(null);
   const stream = useRef<MediaStream | null>(null);
@@ -182,8 +313,7 @@ export function PalmCamera({
     () => () => {},
     () => {
       const host = window.location.hostname;
-      const isLocal = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
-      return !window.isSecureContext && !isLocal;
+      return window.isSecureContext === false && !isLocalCameraHost(host);
     },
     () => false,
   );
@@ -251,8 +381,64 @@ export function PalmCamera({
   }, []);
 
   useEffect(() => {
+    if (!initialStream) return;
+    const videoTracks = initialStream.getVideoTracks();
+    const hasLiveTrack = videoTracks.some((t) => t.readyState === "live");
+    if (!hasLiveTrack || stream.current === initialStream) return;
+
+    const ticket = seq.current;
+    stream.current = initialStream;
+    const track = videoTracks[0];
+    track.onended = () => {
+      stop();
+      const interruptedMsg =
+        "Camera disconnected or interrupted by OS. Tap Start camera to resume.";
+      setError(interruptedMsg);
+      onCameraStateChange?.({
+        status: "error",
+        code: "CAMERA_INITIALIZATION_FAILED",
+        message: interruptedMsg,
+      });
+    };
+
+    if (video.current) {
+      video.current.setAttribute("playsinline", "true");
+      video.current.setAttribute("webkit-playsinline", "true");
+      video.current.srcObject = initialStream;
+      void Promise.resolve(video.current.play()).catch((playErr) => {
+        if (ticket !== seq.current) return;
+        const camErr = mapDomCameraError(playErr);
+        setError(camErr.message);
+        onCameraStateChange?.({
+          status: "error",
+          code: camErr.code,
+          message: camErr.message,
+        });
+      });
+    }
+
+    setLive(true);
+    setPending(false);
+    setError("");
+    onCameraStateChange?.({ status: "ready" });
+
+    void navigator.mediaDevices
+      ?.enumerateDevices?.()
+      .then((ds) => {
+        const inputs = ds.filter((d) => d.kind === "videoinput" && Boolean(d.deviceId));
+        setDevices(Array.from(new Map(inputs.map((d) => [d.deviceId, d])).values()));
+      })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialStream]);
+
+  useEffect(() => {
+    const hasLiveInitial = Boolean(
+      initialStream?.getVideoTracks().some((t) => t.readyState === "live"),
+    );
     if (
       autoStart &&
+      !hasLiveInitial &&
       !live &&
       !pending &&
       !stream.current &&
@@ -277,38 +463,12 @@ export function PalmCamera({
     const ticket = seq.current;
     setPending(true);
     setError("");
+    onCameraStateChange?.({ status: "requesting" });
     try {
-      if (!navigator.mediaDevices?.getUserMedia)
-        throw new Error(
-          "Camera access requires HTTPS or localhost and a supported mobile or desktop browser (iOS Safari / Android Chrome).",
-        );
-
-      const primaryConstraints: MediaStreamConstraints = {
-        video: selected
-          ? { deviceId: { exact: selected } }
-          : {
-              facingMode: { ideal: targetFacing },
-              width: { ideal: 720, max: 1280 },
-              height: { ideal: 960, max: 1280 },
-            },
-        audio: false,
-      };
-
-      let media: MediaStream;
-      try {
-        media = await navigator.mediaDevices.getUserMedia(primaryConstraints);
-      } catch (constraintErr) {
-        // Fallback for strict iOS/Android camera constraint combinations
-        const name = (constraintErr as Error).name;
-        if (name === "OverconstrainedError" || name === "ConstraintNotSatisfiedError") {
-          media = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: targetFacing },
-            audio: false,
-          });
-        } else {
-          throw constraintErr;
-        }
-      }
+      const media = await requestFrontCameraStream({
+        facingMode: targetFacing,
+        deviceId: selected || undefined,
+      });
 
       if (ticket !== seq.current) {
         media.getTracks().forEach((t) => t.stop());
@@ -318,9 +478,14 @@ export function PalmCamera({
       const track = media.getVideoTracks()[0];
       track.onended = () => {
         stop();
-        setError(
-          "Camera disconnected or interrupted by OS. Tap Start camera to resume.",
-        );
+        const interruptedMsg =
+          "Camera disconnected or interrupted by OS. Tap Start camera to resume.";
+        setError(interruptedMsg);
+        onCameraStateChange?.({
+          status: "error",
+          code: "CAMERA_INITIALIZATION_FAILED",
+          message: interruptedMsg,
+        });
       };
       if (video.current) {
         video.current.setAttribute("playsinline", "true");
@@ -331,6 +496,7 @@ export function PalmCamera({
       if (ticket !== seq.current) return;
       setLive(true);
       setPending(false);
+      onCameraStateChange?.({ status: "ready" });
       const updatedDevices = (await navigator.mediaDevices.enumerateDevices()).filter(
         (d) => d.kind === "videoinput" && Boolean(d.deviceId),
       );
@@ -338,16 +504,13 @@ export function PalmCamera({
     } catch (e) {
       if (ticket !== seq.current) return;
       stop();
-      const err = e as Error;
-      setError(
-        err.name === "NotAllowedError" || err.name === "PermissionDeniedError"
-          ? "Camera permission denied. Allow camera access in Safari/Chrome site settings and retry."
-          : err.name === "NotFoundError" || err.name === "OverconstrainedError"
-            ? "No camera detected. Connect a camera or choose another device."
-            : err.name === "NotReadableError" || err.name === "TrackStartError"
-              ? "Camera unavailable or in use by another app. Close other camera apps and retry."
-              : err.message,
-      );
+      const camErr = mapDomCameraError(e);
+      setError(camErr.message);
+      onCameraStateChange?.({
+        status: "error",
+        code: camErr.code,
+        message: camErr.message,
+      });
     }
   }
 

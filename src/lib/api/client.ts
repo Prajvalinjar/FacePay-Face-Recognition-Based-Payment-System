@@ -16,12 +16,18 @@ async function request<T>(
   method = "GET",
   body?: unknown,
 ): Promise<T> {
+  const requestId =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? `ui-${crypto.randomUUID().slice(0, 12)}`
+      : `ui-${Date.now().toString(36)}`;
   let res: Response;
   try {
+    const headers: Record<string, string> = { "X-Request-ID": requestId };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
     res = await fetch("/api/" + path, {
       method,
       credentials: "same-origin",
-      headers: body === undefined ? {} : { "Content-Type": "application/json" },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
       signal: AbortSignal.timeout(20000),
@@ -32,10 +38,13 @@ async function request<T>(
       e instanceof Error && e.name === "TimeoutError"
         ? "Request timed out. Please retry."
         : "Network unavailable. Check your connection and try again.",
+      "NETWORK_ERROR",
+      requestId,
     );
   }
+  const respRequestId = res.headers.get("x-request-id") || requestId;
   const data = await res.json().catch(() => {
-    throw new ApiError(502, "Unreadable server response.");
+    throw new ApiError(502, "Unreadable server response.", "INVALID_RESPONSE", respRequestId);
   });
   if (!res.ok) {
     if (
@@ -44,7 +53,12 @@ async function request<T>(
       typeof window !== "undefined"
     )
       window.dispatchEvent(new Event("facepay:expired"));
-    throw new ApiError(res.status, data.message || "Request failed.");
+    throw new ApiError(
+      res.status,
+      data.message || "Request failed.",
+      typeof data.code === "string" ? data.code : undefined,
+      typeof data.request_id === "string" ? data.request_id : respRequestId,
+    );
   }
   return data as T;
 }

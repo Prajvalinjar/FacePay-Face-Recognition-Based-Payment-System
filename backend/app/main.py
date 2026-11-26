@@ -1,8 +1,13 @@
+import logging
+import traceback
+import uuid
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
+
+logger = logging.getLogger("facepay.api")
 from backend.app.core.config import (
     DEFAULT_DEV_BIOMETRIC_KEY,
     DEFAULT_DEV_SECRET_KEY,
@@ -49,13 +54,17 @@ app.add_middleware(
     allow_origin_regex=settings.ALLOWED_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-Requested-With"],
+    allow_headers=["Content-Type", "Authorization", "X-Requested-With", "X-Request-ID"],
+    expose_headers=["X-Request-ID"],
 )
 
 
 @app.middleware("http")
 async def security_headers_middleware(request: Request, call_next):
+    request_id = request.headers.get("x-request-id") or f"req-{uuid.uuid4().hex[:12]}"
+    request.state.request_id = request_id
     response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -64,23 +73,67 @@ async def security_headers_middleware(request: Request, call_next):
     return response
 
 
-# Standard error handler ensuring {"message": "..."} response format
+# Standard error handler ensuring {"code", "message", "request_id"} response format
 @app.exception_handler(HTTPException)
 async def custom_http_exception_handler(request: Request, exc: HTTPException):
-    msg = exc.detail if isinstance(exc.detail, str) else "Request failed"
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id") or f"req-{uuid.uuid4().hex[:12]}"
+    code = None
+    if isinstance(exc.detail, dict):
+        msg = exc.detail.get("message") or "Request failed"
+        code = exc.detail.get("code")
+    elif isinstance(exc.detail, str):
+        msg = exc.detail
+    else:
+        msg = "Request failed"
+
+    if exc.status_code >= 500:
+        logger.error(
+            "HTTPException %s [request_id=%s] %s %s code=%s message=%s",
+            exc.status_code,
+            request_id,
+            request.method,
+            request.url.path,
+            code,
+            msg,
+        )
+    elif exc.status_code >= 400:
+        logger.warning(
+            "HTTPException %s [request_id=%s] %s %s code=%s message=%s",
+            exc.status_code,
+            request_id,
+            request.method,
+            request.url.path,
+            code,
+            msg,
+        )
+
+    headers = dict(getattr(exc, "headers", None) or {})
+    headers["X-Request-ID"] = request_id
+    payload = {"message": msg, "request_id": request_id}
+    if code:
+        payload["code"] = code
     return JSONResponse(
         status_code=exc.status_code,
-        content={"message": msg},
-        headers=getattr(exc, "headers", None) or {},
+        content=payload,
+        headers=headers,
     )
 
 
 @app.exception_handler(Exception)
 async def general_exception_handler(request: Request, exc: Exception):
+    request_id = getattr(request.state, "request_id", None) or request.headers.get("x-request-id") or f"req-{uuid.uuid4().hex[:12]}"
+    logger.error(
+        "Unhandled exception [request_id=%s] %s %s\n%s",
+        request_id,
+        request.method,
+        request.url.path,
+        traceback.format_exc(),
+    )
     detail = "Internal server error" if settings.ENV == "production" else f"Internal server error: {str(exc)}"
     return JSONResponse(
         status_code=500,
-        content={"message": detail}
+        content={"code": "INTERNAL_SERVER_ERROR", "message": detail, "request_id": request_id},
+        headers={"X-Request-ID": request_id},
     )
 
 

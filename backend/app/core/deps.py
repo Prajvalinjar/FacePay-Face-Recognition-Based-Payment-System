@@ -17,7 +17,7 @@ async def get_current_user(
     if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required"
+            detail={"code": "UNAUTHENTICATED", "message": "Authentication required"},
         )
     
     token_hash = hash_session_token(token)
@@ -37,14 +37,14 @@ async def get_current_user(
     if not row:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session expired or invalid"
+            detail={"code": "UNAUTHENTICATED", "message": "Session expired or invalid"},
         )
     
     _, user = row
     if user.status != "active":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Account is {user.status}"
+            detail={"code": "ENROLLMENT_NOT_ALLOWED", "message": f"Account is {user.status}"},
         )
     
     return user

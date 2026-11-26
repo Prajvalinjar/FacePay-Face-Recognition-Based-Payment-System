@@ -1,8 +1,11 @@
+import logging
+import traceback
 import hashlib
 import secrets
 from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Response, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import select, delete, func
 from backend.app.db.session import get_db
 from backend.app.core.config import settings
@@ -23,6 +26,8 @@ from backend.app.schemas.auth import (
     SendVerificationRequest, SendVerificationResponse, VerifyContactRequest,
     ConsentAcceptRequest, IdentityProofRequest,
 )
+
+logger = logging.getLogger("facepay.auth")
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -286,7 +291,12 @@ async def accept_biometric_consent(
         raise HTTPException(status_code=400, detail="Explicit biometric consent is required.")
 
     now = datetime.now(timezone.utc)
-    current_user.privacy_notice_version = req.privacy_notice_version
+    privacy_notice_version = req.privacy_notice_version.strip()[:50] or "facepay_privacy_v1.0"
+    consent_version = req.consent_version.strip()[:50] or "facepay_biometric_v1.0"
+    purpose = req.purpose.strip()[:80] or "mobile_self_enrollment"
+    client_channel = req.client_channel.strip()[:40] or "mobile_browser"
+
+    current_user.privacy_notice_version = privacy_notice_version
     current_user.privacy_notice_accepted_at = now
 
     client_ip = request.client.host if request.client else "unknown"
@@ -296,10 +306,10 @@ async def accept_biometric_consent(
     consent_rec = BiometricConsentRecord(
         user_id=current_user.id,
         consent_given=True,
-        consent_version=req.consent_version,
-        privacy_notice_version=req.privacy_notice_version,
-        purpose=req.purpose,
-        client_channel=req.client_channel,
+        consent_version=consent_version,
+        privacy_notice_version=privacy_notice_version,
+        purpose=purpose,
+        client_channel=client_channel,
         ip_hash=ip_hash,
         user_agent=ua,
         accepted_at=now,
@@ -310,9 +320,18 @@ async def accept_biometric_consent(
         action="biometric.consent_accepted",
         resource_type="biometric_consent_record",
         resource_id=current_user.id,
-        details={"consent_version": req.consent_version, "privacy_notice_version": req.privacy_notice_version, "channel": req.client_channel}
+        details={"consent_version": consent_version, "privacy_notice_version": privacy_notice_version, "channel": client_channel}
     ))
-    await db.commit()
+    user_id = current_user.id
+    try:
+        await db.commit()
+    except SQLAlchemyError:
+        await db.rollback()
+        logger.error("auth.consent DB failure user_id=%s\n%s", user_id, traceback.format_exc())
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "CONSENT_SAVE_FAILED", "message": "Could not save biometric consent record."},
+        )
     return await _build_person_response(current_user, db)
 
 
@@ -332,7 +351,7 @@ async def submit_identity_proofing(
 
     current_user.identity_verified = True
     current_user.identity_verification_level = "self_id_proofed"
-    current_user.identity_document_last4 = f"{req.document_type}:{req.document_last4}"
+    current_user.identity_document_last4 = f"{req.document_type}:{req.document_last4}"[:40]
     if req.full_name_confirmed.strip():
         current_user.name = req.full_name_confirmed.strip()
 
@@ -343,7 +362,16 @@ async def submit_identity_proofing(
         resource_id=current_user.id,
         details={"document_type": req.document_type, "payment_eligible": bool(current_user.payment_eligible)}
     ))
-    await db.commit()
+    user_id = current_user.id
+    try:
+        await db.commit()
+    except SQLAlchemyError:
+        await db.rollback()
+        logger.error("auth.identity-verify DB failure user_id=%s\n%s", user_id, traceback.format_exc())
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "IDENTITY_VERIFICATION_SAVE_FAILED", "message": "Could not save identity proofing status."},
+        )
     return await _build_person_response(current_user, db)
 
 

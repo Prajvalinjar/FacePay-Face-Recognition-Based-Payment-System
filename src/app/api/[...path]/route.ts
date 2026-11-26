@@ -12,8 +12,12 @@ async function handle(
   req: NextRequest,
   ctx: { params: Promise<{ path: string[] }> },
 ) {
+  const requestId =
+    req.headers.get("x-request-id") || `fp-${crypto.randomUUID().slice(0, 12)}`;
+  let resolvedPath = "";
   try {
     const path = (await ctx.params).path.join("/");
+    resolvedPath = path;
     if (!allowed.test(path)) throw new ApiError(404, "Endpoint unavailable.");
     const params = req.nextUrl.searchParams;
     let body: unknown;
@@ -50,7 +54,7 @@ async function handle(
     if (path === "preview/dashboard" && mockMode() && req.method === "GET")
       return NextResponse.json(
         overview(createFixtures(), params.get("days") === "30" ? 30 : 7),
-        { headers: { "Cache-Control": "no-store" } },
+        { headers: { "Cache-Control": "no-store", "X-Request-ID": requestId } },
       );
     const reply = await callService({
       path,
@@ -58,10 +62,12 @@ async function handle(
       method: req.method,
       body,
       token: req.cookies.get(cookieName)?.value || "",
+      requestId,
     });
+    const outRequestId = reply.requestId || requestId;
     const res = NextResponse.json(reply.data, {
       status: reply.status || 200,
-      headers: { "Cache-Control": "no-store" },
+      headers: { "Cache-Control": "no-store", "X-Request-ID": outRequestId },
     });
     if (reply.session !== undefined) {
       const forwardedProto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
@@ -82,15 +88,30 @@ async function handle(
   } catch (e) {
     const status =
       e instanceof ApiError ? e.status : e instanceof ZodError ? 422 : 500;
+    const code = e instanceof ApiError ? e.code : e instanceof ZodError ? "VALIDATION_ERROR" : "INTERNAL_SERVER_ERROR";
+    const errRequestId = e instanceof ApiError && e.requestId ? e.requestId : requestId;
     const message =
       e instanceof ApiError
         ? e.message
         : e instanceof ZodError
           ? e.issues[0]?.message
           : "The service is unavailable. Please retry.";
+    console.error(
+      `[FACEPAY-API] ${req.method} /api/${resolvedPath} -> ${status} code=${code ?? "NONE"} requestId=${errRequestId}: ${message}`,
+    );
     return NextResponse.json(
-      { message },
-      { status, headers: { "Cache-Control": "no-store" } },
+      {
+        message,
+        ...(code ? { code } : {}),
+        request_id: errRequestId,
+      },
+      {
+        status,
+        headers: {
+          "Cache-Control": "no-store",
+          "X-Request-ID": errRequestId,
+        },
+      },
     );
   }
 }

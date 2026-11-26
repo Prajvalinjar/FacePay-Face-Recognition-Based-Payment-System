@@ -3,7 +3,7 @@ import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ScanLine } from "lucide-react";
 import { z } from "zod";
-import { PalmCamera } from "./palm-camera";
+import { PalmCamera, type CameraErrorCode } from "./palm-camera";
 import { api } from "@/lib/api/client";
 import { Button } from "@/components/ui/button";
 import { Failure, Loading, Empty } from "@/components/ui/common";
@@ -17,6 +17,8 @@ export function CaptureStation({
   targetFrames = 50,
   currentCount = 0,
   purpose = "enrollment",
+  initialStream = null,
+  onCameraStateChange,
 }: {
   mock: boolean;
   deviceId?: string;
@@ -26,6 +28,12 @@ export function CaptureStation({
   targetFrames?: number;
   currentCount?: number;
   purpose?: "enrollment" | "payment";
+  initialStream?: MediaStream | null;
+  onCameraStateChange?: (state: {
+    status: "idle" | "requesting" | "ready" | "error";
+    code?: CameraErrorCode;
+    message?: string;
+  }) => void;
 }) {
   const [source, setSource] = useState<"scanner" | "browser">("browser");
   if (mock)
@@ -38,6 +46,8 @@ export function CaptureStation({
         targetFrames={targetFrames}
         currentCount={currentCount}
         purpose={purpose}
+        initialStream={initialStream}
+        onCameraStateChange={onCameraStateChange}
       />
     );
   return (
@@ -63,6 +73,8 @@ export function CaptureStation({
           targetFrames={targetFrames}
           currentCount={currentCount}
           purpose={purpose}
+          initialStream={initialStream}
+          onCameraStateChange={onCameraStateChange}
         />
       ) : (
         <ConnectedScanner deviceId={deviceId} onCapture={onCapture} />
