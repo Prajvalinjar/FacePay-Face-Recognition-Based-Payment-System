@@ -395,7 +395,7 @@ async def scan_customer_face(
 
     cust_res = await db.execute(select(User).where(User.id == customer_id))
     customer_user = cust_res.scalar_one_or_none()
-    if not customer_user or not getattr(customer_user, "payment_eligible", True):
+    if not customer_user or not bool(getattr(customer_user, "payment_eligible", False)):
         payment.status = "FAILED"
         payment.failure_reason = "UNVALIDATED_BIOMETRIC: Customer biometric enrollment is awaiting supervised verification. Face payments are disabled."
         db.add(PaymentAuditLog(
@@ -693,6 +693,32 @@ async def manual_authorize_payment(
     customer_id = payment.customer_user_id
     if not customer_id:
         raise HTTPException(status_code=400, detail="No customer identity linked to payment session")
+
+    customer_user = await db.get(User, customer_id)
+    active_tmpl_id = (
+        await db.execute(
+            select(BiometricTemplate.id).where(
+                BiometricTemplate.user_id == customer_id,
+                BiometricTemplate.status == "Active",
+            ).limit(1)
+        )
+    ).scalar_one_or_none()
+    if (
+        not customer_user
+        or customer_user.status != "active"
+        or not bool(getattr(customer_user, "payment_eligible", False))
+        or not active_tmpl_id
+    ):
+        payment.status = "FAILED"
+        payment.failure_reason = "UNVALIDATED_BIOMETRIC: Customer biometric enrollment and security checks are not active."
+        await db.commit()
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "BIOMETRIC_PAYMENT_NOT_ELIGIBLE",
+                "message": "Biometric payment authorization requires an active, approved face enrollment and eligible account.",
+            },
+        )
 
     # Fetch wallets
     cust_wallet_res = await db.execute(select(Wallet).where(Wallet.user_id == customer_id))

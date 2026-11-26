@@ -502,6 +502,7 @@ def migrate_local_sqlite(
     source_biometric_key: Optional[str] = None,
     target_biometric_key: Optional[str] = None,
     stage: str = "full",
+    include_demo_centers: bool = False,
     apply: bool = False,
     manifest_out: Optional[str] = None,
     backup_out: Optional[str] = None,
@@ -586,14 +587,31 @@ def migrate_local_sqlite(
         selected_store_ids: Set[str] = {s["id"] for s in selected_stores}
 
         all_devices = _fetch_sqlite_rows(con, "devices")
-        selected_devices = [d for d in all_devices if d["store_id"] in selected_store_ids]
+        selected_devices = [dict(d) for d in all_devices if d["store_id"] in selected_store_ids]
+        if stage == "accounts":
+            for d in selected_devices:
+                # Never represent offline/browser POS terminals as physically connected scanners
+                d["ready"] = False
+                d["message"] = "Registered POS terminal (use Webcam RGB camera; external scanner not connected)"
         selected_device_ids: Set[str] = {d["id"] for d in selected_devices}
 
         selected_agents = [
             a for a in _fetch_sqlite_rows(con, "agent_profiles")
             if a["user_id"] in selected_user_ids
         ]
-        selected_centers = _fetch_sqlite_rows(con, "registration_centers")
+        raw_all_centers = _fetch_sqlite_rows(con, "registration_centers")
+        if stage == "accounts" and not include_demo_centers:
+            selected_centers = []
+        else:
+            selected_centers = [dict(c) for c in raw_all_centers]
+            if include_demo_centers:
+                for c in selected_centers:
+                    cname = str(c.get("name") or "")
+                    if "PalmPay" in cname:
+                        cname = cname.replace("PalmPay", "FacePay")
+                    if "(Demo)" not in cname:
+                        cname = f"{cname} (Demo)"
+                    c["name"] = cname
         selected_center_ids: Set[str] = {c["id"] for c in selected_centers}
 
         raw_appointments = _fetch_sqlite_rows(con, "registration_appointments")
@@ -628,6 +646,11 @@ def migrate_local_sqlite(
                 "cashfree_topup_orders": {"count": len(raw_all_topups), "reason": "excluded in Stage-1 (localhost simulator/expired gateway orders)"},
                 "demo_payment_attempts": {"count": len(raw_all_attempts), "reason": "excluded in Stage-1"},
                 "registration_appointments": {"count": len(raw_appointments), "reason": "excluded in Stage-1 (localhost sample appointments)"},
+                "registration_centers": (
+                    {"count": 0, "reason": "included via --include-demo-centers with FacePay Demo label"}
+                    if include_demo_centers
+                    else {"count": len(raw_all_centers), "reason": "excluded in Stage-1 (fictional PalmPay-branded demo centers)"}
+                ),
                 "biometric_templates": {"count": len(raw_all_templates), "reason": "excluded in Stage-1 (require live enrollment)"},
                 "enrollments": {"count": len(raw_all_enrollments), "reason": "excluded in Stage-1"},
                 "biometric_samples": {"count": len(raw_all_samples), "reason": "excluded in Stage-1"},
@@ -772,7 +795,7 @@ def migrate_local_sqlite(
             biometrics_verified = True
         else:
             for u in selected_users:
-                if u.get("role") == "user":
+                if stage == "accounts" or u.get("role") == "user":
                     u["payment_eligible"] = False
     finally:
         con.close()
@@ -1038,6 +1061,8 @@ def migrate_local_sqlite(
                             "id": pk,
                             "store_id": row.get("store_id"),
                             "name": row.get("name"),
+                            "ready": bool(row.get("ready", False)),
+                            "message": row.get("message"),
                         })
                     elif table_name == "agent_profiles":
                         planned_or_inserted_details.setdefault("agent_profiles", []).append({
@@ -1144,7 +1169,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--target-biometric-key", default="", help="Target BIOMETRIC_ENCRYPTION_KEY (prefer env TARGET_BIOMETRIC_ENCRYPTION_KEY)")
     parser.add_argument("--inspect-target", action="store_true", help="Inspect target database users and migration state cleanly")
     parser.add_argument("--compare-local", action="store_true", help="Compare facepay.db vs palmpass.db locally without touching remote DB")
-    parser.add_argument("--stage", choices=["accounts", "full"], default="full", help="Migration stage: 'accounts' (clean Stage-1 accounts/wallets/stores/agents/centers at ₹0.00) or 'full'")
+    parser.add_argument("--stage", choices=["accounts", "full"], default="full", help="Migration stage: 'accounts' (clean Stage-1 accounts/wallets/stores/agents at ₹0.00) or 'full'")
+    parser.add_argument("--include-demo-centers", action="store_true", help="Include registration_centers rebranded as FacePay Demo Centers (excluded by default in Stage-1)")
     parser.add_argument("--backup", action="store_true", help="Backup target PostgreSQL/Supabase tables cleanly to JSON + SQL")
     parser.add_argument("--backup-out", default="", help="Optional JSON backup output path (defaults to db_backups/...)")
     parser.add_argument("--sql-backup-out", default="", help="Optional PostgreSQL .sql backup output path")
@@ -1203,6 +1229,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         source_biometric_key=src_bio_key or None,
         target_biometric_key=dst_bio_key or None,
         stage=args.stage,
+        include_demo_centers=args.include_demo_centers,
         apply=args.apply,
         manifest_out=args.manifest_out if args.apply else None,
         backup_out=args.backup_out or None,

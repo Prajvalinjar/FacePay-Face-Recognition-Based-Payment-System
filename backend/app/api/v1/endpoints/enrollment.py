@@ -183,8 +183,8 @@ async def list_scanners(
         scanners.append(ScannerItem(
             id="DEV-VIRTUAL-01",
             name="Integrated Camera (Browser WebRTC)",
-            ready=True,
-            message="Standard RGB camera calibrated for FacePay"
+            ready=False,
+            message="No dedicated hardware scanner connected; use Webcam RGB camera"
         ))
     return scanners
 

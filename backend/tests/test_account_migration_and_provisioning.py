@@ -410,9 +410,10 @@ def test_stage1_accounts_migration_preserves_production_pool_and_writes_restorab
         "stores": 1,
         "devices": 2,
         "agent_profiles": 1,
-        "registration_centers": 6,
     }
     assert len(dry["conflicts"]) == 2  # USR-DEMO-FUNDING-POOL and WLT-DEMO-FUNDING-POOL skipped
+    assert all(d["ready"] is False for d in dry["planned_or_inserted_details"]["devices"])
+    assert all(u["payment_eligible"] is False for u in dry["planned_or_inserted_details"]["users"])
 
     # Apply Stage-1 with complete JSON + SQL backup
     applied = migrate_local_sqlite(
@@ -432,13 +433,28 @@ def test_stage1_accounts_migration_preserves_production_pool_and_writes_restorab
     assert 'INSERT INTO "users"' in sql_text
     assert "WLT-DEMO-FUNDING-POOL" in sql_text
 
+    # Test restoring the generated PostgreSQL SQL backup inside an independent isolated database
+    sql_restore_db = tmp_path / "sql_restore_verify.db"
+    _init_alembic_sqlite_target(sql_restore_db)
+    import sqlite3
+    with sqlite3.connect(str(sql_restore_db)) as rcon:
+        rcon.executescript(sql_text)
+        assert rcon.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 2
+        assert rcon.execute("SELECT balance_paise FROM wallets WHERE id='WLT-DEMO-FUNDING-POOL'").fetchone()[0] == 9_999_900_000
+        assert rcon.execute("SELECT COUNT(*) FROM ledger_transactions").fetchone()[0] == 1
+
     # Verify target DB post-Stage-1: zero historical ledger/payment/biometric pollution, untouched pool, parity preserved
     eng2 = create_engine(sync_url)
     try:
         with Session(eng2) as db:
             users_by_email = {u.email: u for u in db.scalars(select(User)).all()}
             assert {"admin@facepay.local", "store@facepay.local", "agent@facepay.local", "user@facepay.local"}.issubset(users_by_email)
-            assert users_by_email["user@facepay.local"].payment_eligible is False
+            for email_key in ("admin@facepay.local", "store@facepay.local", "agent@facepay.local", "user@facepay.local"):
+                assert users_by_email[email_key].payment_eligible is False
+
+            for dev in db.scalars(select(Device)).all():
+                assert dev.ready is False
+                assert "not connected" in dev.message.lower()
 
             pool_w = db.get(Wallet, "WLT-DEMO-FUNDING-POOL")
             assert pool_w is not None and pool_w.balance_paise == 9_999_900_000
@@ -449,13 +465,13 @@ def test_stage1_accounts_migration_preserves_production_pool_and_writes_restorab
             assert user_w is not None and user_w.balance_paise == 0
             assert merch_w is not None and merch_w.balance_paise == 0
 
-            # No localhost payment sessions, Cashfree orders, biometrics, or extra ledger txns imported
+            # No localhost payment sessions, Cashfree orders, biometrics, PalmPay demo centers, or extra ledger txns imported
             assert len(db.scalars(select(LedgerTransaction)).all()) == 1
             assert len(db.scalars(select(LedgerEntry)).all()) == 2
             assert len(db.scalars(select(PaymentSession)).all()) == 0
             assert len(db.scalars(select(CashfreeTopupOrder)).all()) == 0
             assert len(db.scalars(select(BiometricTemplate)).all()) == 0
-            assert len(db.scalars(select(RegistrationCenter)).all()) == 6
+            assert len(db.scalars(select(RegistrationCenter)).all()) == 0
     finally:
         eng2.dispose()
 
