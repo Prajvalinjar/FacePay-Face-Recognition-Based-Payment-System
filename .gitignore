@@ -19,6 +19,11 @@ dist/
 *.sqlite
 *.sqlite3
 
+# Local migration manifests and database backups (never commit secrets or user data)
+db_backups/
+*.backup.json
+migration_manifest*.json
+
 # Ephemeral caches & scratch
 .openai/
 scratch/

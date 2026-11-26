@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 from backend.app.core.security import verify_password
 from backend.app.db.migrate_local_to_postgres import (
     _decrypt_with_cipher,
+    backup_target_database,
+    compare_local_databases,
     inspect_target_database,
     migrate_local_sqlite,
     rollback_migration,
@@ -220,3 +222,74 @@ def test_provision_individual_account_without_hardcoded_demo_passwords(tmp_path:
             name="Overwrite Attempt",
             role="user",
         )
+
+
+def test_backup_compare_legacy_palmpass_filter_and_conflict_preservation(tmp_path: Path):
+    repo_root = Path(__file__).resolve().parents[2]
+    facepay_db = repo_root / "facepay.db"
+    palmpass_db = repo_root / "palmpass.db"
+    if not facepay_db.exists() or not palmpass_db.exists():
+        pytest.skip("Local facepay.db / palmpass.db not present")
+
+    cmp_report = compare_local_databases(str(facepay_db), str(palmpass_db))
+    assert cmp_report["recommended_authoritative_source"] == str(facepay_db)
+    assert cmp_report["facepay_db"]["compatible_face_templates"] >= 1
+    assert cmp_report["palmpass_db"]["compatible_face_templates"] == 0
+    assert cmp_report["palmpass_db"]["incompatible_or_legacy_templates"] == 2
+    assert len(cmp_report["cross_db_id_conflicts"]) >= 3
+
+    target_db = tmp_path / "target_conflict_sim.db"
+    target_url = _init_alembic_sqlite_target(target_db)
+
+    # Simulate newer existing production account for shreyashdesai@gmail.com with a newer Supabase UUID
+    newer = provision_individual_account(
+        target_url=target_url,
+        email="shreyashdesai@gmail.com",
+        name="Newer Mobile Customer",
+        role="user",
+        password="NewerProdPassword#2026",
+    )
+
+    backup_file = tmp_path / "pre_migration.backup.json"
+    summary = migrate_local_sqlite(
+        source_db_path=str(facepay_db),
+        target_url=target_url,
+        include_all_users=True,
+        include_biometrics=True,
+        target_biometric_key="prod-bio-key-32-bytes-unique-2026",
+        apply=True,
+        manifest_out=str(tmp_path / "manifest_all.json"),
+        backup_out=str(backup_file),
+    )
+    assert backup_file.exists()
+    assert summary["backup"]["table_counts"]["users"] == 1
+    # Newer production shreyashdesai@gmail.com must be preserved via conflict detection
+    assert any(c["email"] == "shreyashdesai@gmail.com" for c in summary["conflicts"])
+    assert len(summary["planned_or_inserted"]["users"]) == 5
+
+    # Verify newer production account remained completely untouched (UUID and password preserved)
+    inspected = inspect_target_database(target_url)
+    shrey_rows = [u for u in inspected["users"] if u["email"] == "shreyashdesai@gmail.com"]
+    assert len(shrey_rows) == 1
+    assert shrey_rows[0]["id"] == newer["user_id"]
+
+    # Now test migrating legacy palmpass.db: incompatible palm-vein templates MUST be skipped and payment_eligible=False
+    pp_target_db = tmp_path / "target_legacy_palmpass.db"
+    pp_target_url = _init_alembic_sqlite_target(pp_target_db)
+    pp_summary = migrate_local_sqlite(
+        source_db_path=str(palmpass_db),
+        target_url=pp_target_url,
+        include_all_users=True,
+        include_biometrics=True,
+        target_biometric_key="prod-bio-key-32-bytes-unique-2026",
+        apply=True,
+        create_backup=False,
+    )
+    assert pp_summary["skipped_incompatible_biometrics_counts"]["biometric_templates"] == 2
+    assert pp_summary["skipped_incompatible_biometrics_counts"]["biometric_samples"] == 100
+    assert "biometric_templates" not in pp_summary["planned_or_inserted"]
+    pp_inspect = inspect_target_database(pp_target_url)
+    assert pp_inspect["biometric_template_count"] == 0
+    for u in pp_inspect["users"]:
+        if u["role"] == "user":
+            assert u["payment_eligible"] is False

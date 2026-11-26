@@ -37,6 +37,7 @@ from backend.app.core.config import settings
 from backend.app.core.security import classify_password_hash
 from backend.app.db.models import (
     AgentProfile,
+    AuditLog,
     BiometricConsentRecord,
     BiometricSample,
     BiometricTemplate,
@@ -231,6 +232,157 @@ def inspect_target_database(target_url: str) -> Dict[str, Any]:
         engine.dispose()
 
 
+def backup_target_database(target_url: str, backup_out: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Create a pre-migration JSON snapshot of existing target PostgreSQL/Supabase tables.
+    Stores recovered table rows in an ignored local backup file; never logs secrets or DB passwords.
+    """
+    sync_url = build_sync_database_url(target_url)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_path = Path(backup_out) if backup_out else (Path("db_backups") / f"target_pre_migration_{ts}.backup.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    backup_models = list(reversed(ROLLBACK_MODEL_ORDER)) + [("audit_logs", AuditLog)]
+    snapshot_tables: Dict[str, List[Dict[str, Any]]] = {}
+    table_counts: Dict[str, int] = {}
+
+    engine = create_engine(sync_url)
+    try:
+        with Session(engine) as db:
+            for table_name, model in backup_models:
+                rows = db.scalars(select(model)).all()
+                serialized: List[Dict[str, Any]] = []
+                for obj in rows:
+                    item: Dict[str, Any] = {}
+                    for col in model.__table__.columns:
+                        val = getattr(obj, col.name)
+                        if isinstance(val, datetime):
+                            item[col.name] = val.isoformat()
+                        else:
+                            item[col.name] = val
+                    serialized.append(item)
+                snapshot_tables[table_name] = serialized
+                table_counts[table_name] = len(serialized)
+    finally:
+        engine.dispose()
+
+    payload = {
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "target": redact_database_url(sync_url),
+        "table_counts": table_counts,
+        "tables": snapshot_tables,
+    }
+    out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return {
+        "target": redact_database_url(sync_url),
+        "backup_file": str(out_path),
+        "table_counts": table_counts,
+    }
+
+
+def compare_local_databases(
+    facepay_db_path: str = "facepay.db",
+    palmpass_db_path: str = "palmpass.db",
+) -> Dict[str, Any]:
+    """Audit both SQLite DBs side-by-side to identify authoritative users, ledger parity, ID conflicts, and biometric compatibility."""
+    def _audit_one(db_file: str) -> Dict[str, Any]:
+        p = Path(db_file)
+        if not p.exists():
+            return {"db": db_file, "exists": False}
+        con = sqlite3.connect(str(p))
+        try:
+            users = _fetch_sqlite_rows(con, "users")
+            wallets = _fetch_sqlite_rows(con, "wallets")
+            entries = _fetch_sqlite_rows(con, "ledger_entries")
+            txs = _fetch_sqlite_rows(con, "ledger_transactions")
+            stores = _fetch_sqlite_rows(con, "stores")
+            agents = _fetch_sqlite_rows(con, "agent_profiles")
+            centers = _fetch_sqlite_rows(con, "registration_centers")
+            templates = _fetch_sqlite_rows(con, "biometric_templates")
+            samples = _fetch_sqlite_rows(con, "biometric_samples")
+
+            user_ids = {u["id"] for u in users}
+            orphan_stores = sum(1 for s in stores if s["owner_id"] not in user_ids)
+
+            wallet_parity: List[Dict[str, Any]] = []
+            for w in wallets:
+                net = sum(
+                    int(e["amount_paise"]) if e["entry_type"] == "credit" else -int(e["amount_paise"])
+                    for e in entries if e["wallet_id"] == w["id"]
+                )
+                wallet_parity.append({
+                    "id": w["id"],
+                    "user_id": w["user_id"],
+                    "wallet_type": w.get("wallet_type"),
+                    "balance_paise": int(w["balance_paise"]),
+                    "ledger_net_paise": net,
+                    "matches_ledger": int(w["balance_paise"]) == net,
+                })
+
+            compat_tmpls = sum(
+                1 for t in templates
+                if t.get("model_version") == settings.BIOMETRIC_MODEL_VERSION
+                and t.get("preprocessing_version") == settings.BIOMETRIC_PREPROCESSING_VERSION
+            )
+            legacy_tmpls = len(templates) - compat_tmpls
+            compat_samples = sum(
+                1 for s in samples
+                if s.get("model_version") == settings.BIOMETRIC_MODEL_VERSION
+                and s.get("processing_version") == settings.BIOMETRIC_PREPROCESSING_VERSION
+            )
+            legacy_samples = len(samples) - compat_samples
+
+            return {
+                "db": db_file,
+                "exists": True,
+                "users": [
+                    {
+                        "id": u["id"],
+                        "email": u["email"],
+                        "role": u["role"],
+                        "status": u["status"],
+                        "password_hash_scheme": classify_password_hash(u.get("password_hash")),
+                        "created_at": u.get("created_at"),
+                    }
+                    for u in users
+                ],
+                "wallet_count": len(wallets),
+                "wallet_parity": wallet_parity,
+                "ledger_transaction_count": len(txs),
+                "ledger_entry_count": len(entries),
+                "owned_store_count": len(stores) - orphan_stores,
+                "orphan_test_store_count": orphan_stores,
+                "agent_profile_count": len(agents),
+                "registration_center_count": len(centers),
+                "compatible_face_templates": compat_tmpls,
+                "incompatible_or_legacy_templates": legacy_tmpls,
+                "compatible_face_samples": compat_samples,
+                "incompatible_or_legacy_samples": legacy_samples,
+            }
+        finally:
+            con.close()
+
+    fp = _audit_one(facepay_db_path)
+    pp = _audit_one(palmpass_db_path)
+    conflicts: List[Dict[str, Any]] = []
+    if fp.get("exists") and pp.get("exists"):
+        fp_by_id = {u["id"]: u for u in fp["users"]}
+        for pu in pp["users"]:
+            if pu["id"] in fp_by_id:
+                conflicts.append({
+                    "id": pu["id"],
+                    "palmpass_email": pu["email"],
+                    "facepay_email": fp_by_id[pu["id"]]["email"],
+                    "resolution": "Prefer facepay.db (newer schema, double-entry ledger, ArcFace biometrics)",
+                })
+    return {
+        "recommended_authoritative_source": facepay_db_path,
+        "facepay_db": fp,
+        "palmpass_db": pp,
+        "cross_db_id_conflicts": conflicts,
+    }
+
+
 def _validate_and_reencrypt_biometric_b64(
     encrypted_b64: str,
     model_version: str,
@@ -272,6 +424,8 @@ def migrate_local_sqlite(
     target_biometric_key: Optional[str] = None,
     apply: bool = False,
     manifest_out: Optional[str] = None,
+    backup_out: Optional[str] = None,
+    create_backup: bool = True,
 ) -> Dict[str, Any]:
     """
     Prepare or execute an idempotent, non-destructive migration of approved users and
@@ -283,6 +437,10 @@ def migrate_local_sqlite(
 
     sync_url = build_sync_database_url(target_url)
     approved_lower = {e.strip().lower() for e in approved_emails if e.strip()}
+
+    backup_info: Optional[Dict[str, Any]] = None
+    if apply and create_backup:
+        backup_info = backup_target_database(target_url, backup_out=backup_out)
 
     src_cipher: Optional[AESGCM] = None
     dst_cipher: Optional[AESGCM] = None
@@ -299,11 +457,17 @@ def migrate_local_sqlite(
         dst_cipher = _make_aesgcm(dst_key)
         same_biometric_key = src_key == dst_key
 
+    skipped_incompatible_biometrics: Dict[str, List[Dict[str, Any]]] = {
+        "biometric_templates": [],
+        "biometric_samples": [],
+    }
+    tx_entries_by_tx_id: Dict[str, List[Dict[str, Any]]] = {}
+
     con = sqlite3.connect(str(src_path))
     try:
         all_users = _fetch_sqlite_rows(con, "users")
         selected_users = [
-            u for u in all_users
+            dict(u) for u in all_users
             if include_all_users or str(u.get("email", "")).strip().lower() in approved_lower
         ]
         selected_user_ids: Set[str] = {u["id"] for u in selected_users}
@@ -333,7 +497,7 @@ def migrate_local_sqlite(
             and (a.get("center_id") is None or a.get("center_id") in selected_center_ids)
         ]
 
-        # Financial history: preserve exact parent transactions + entries for selected wallets
+        # Financial history: preserve exact parent transactions + entries for selected wallets atomically
         all_entries = _fetch_sqlite_rows(con, "ledger_entries")
         candidate_tx_ids: Set[str] = {
             e["transaction_id"] for e in all_entries if e["wallet_id"] in selected_wallet_ids
@@ -353,6 +517,8 @@ def migrate_local_sqlite(
             e for e in all_entries
             if e["transaction_id"] in selected_tx_ids and e["wallet_id"] in selected_wallet_ids
         ]
+        for entry in selected_entries:
+            tx_entries_by_tx_id.setdefault(entry["transaction_id"], []).append(entry)
 
         selected_topups = [
             o for o in _fetch_sqlite_rows(con, "cashfree_topup_orders")
@@ -381,7 +547,7 @@ def migrate_local_sqlite(
             if pa["payment_session_id"] in selected_payment_ids and pa["actor_id"] in selected_user_ids
         ]
 
-        # Biometrics (strictly verified & re-encrypted only if --include-biometrics)
+        # Biometrics (strictly verified & re-encrypted only if --include-biometrics; never migrate legacy palm-vein/old models)
         selected_templates: List[Dict[str, Any]] = []
         selected_enrollments: List[Dict[str, Any]] = []
         selected_samples: List[Dict[str, Any]] = []
@@ -395,17 +561,36 @@ def migrate_local_sqlite(
                 if t["user_id"] in selected_user_ids
             ]
             for tmpl in raw_templates:
-                re_enc = _validate_and_reencrypt_biometric_b64(
-                    encrypted_b64=tmpl["template_data"],
-                    model_version=tmpl.get("model_version", ""),
-                    preprocessing_version=tmpl.get("preprocessing_version", ""),
-                    source_cipher=src_cipher,
-                    target_cipher=dst_cipher,
-                    same_key=same_biometric_key,
-                )
-                copy_t = dict(tmpl)
-                copy_t["template_data"] = re_enc
-                selected_templates.append(copy_t)
+                try:
+                    re_enc = _validate_and_reencrypt_biometric_b64(
+                        encrypted_b64=tmpl["template_data"],
+                        model_version=tmpl.get("model_version", ""),
+                        preprocessing_version=tmpl.get("preprocessing_version", ""),
+                        source_cipher=src_cipher,
+                        target_cipher=dst_cipher,
+                        same_key=same_biometric_key,
+                    )
+                    copy_t = dict(tmpl)
+                    copy_t["template_data"] = re_enc
+                    selected_templates.append(copy_t)
+                except ValueError as exc:
+                    skipped_incompatible_biometrics["biometric_templates"].append({
+                        "id": tmpl["id"],
+                        "user_id": tmpl["user_id"],
+                        "model_version": tmpl.get("model_version"),
+                        "preprocessing_version": tmpl.get("preprocessing_version"),
+                        "reason": str(exc),
+                    })
+
+            active_compat_users = {
+                t["user_id"] for t in selected_templates if t.get("status") == "Active"
+            }
+            for u in selected_users:
+                if u.get("role") == "user" and u["id"] not in active_compat_users:
+                    # Do not keep payment eligibility enabled if no active compatible FacePay face template exists
+                    u["payment_eligible"] = False
+                    if "identity_verification_level" not in u:
+                        u["identity_verification_level"] = "legacy_migrated"
 
             selected_enrollments = [
                 e for e in _fetch_sqlite_rows(con, "enrollments")
@@ -417,23 +602,36 @@ def migrate_local_sqlite(
                 if s["user_id"] in selected_user_ids and s["enrollment_id"] in selected_enrollment_ids
             ]
             for smp in raw_samples:
-                re_enc_s = _validate_and_reencrypt_biometric_b64(
-                    encrypted_b64=smp["encrypted_embedding"],
-                    model_version=smp.get("model_version", ""),
-                    preprocessing_version=smp.get("processing_version", ""),
-                    source_cipher=src_cipher,
-                    target_cipher=dst_cipher,
-                    same_key=same_biometric_key,
-                )
-                copy_s = dict(smp)
-                copy_s["encrypted_embedding"] = re_enc_s
-                selected_samples.append(copy_s)
+                try:
+                    re_enc_s = _validate_and_reencrypt_biometric_b64(
+                        encrypted_b64=smp["encrypted_embedding"],
+                        model_version=smp.get("model_version", ""),
+                        preprocessing_version=smp.get("processing_version", ""),
+                        source_cipher=src_cipher,
+                        target_cipher=dst_cipher,
+                        same_key=same_biometric_key,
+                    )
+                    copy_s = dict(smp)
+                    copy_s["encrypted_embedding"] = re_enc_s
+                    selected_samples.append(copy_s)
+                except ValueError as exc:
+                    skipped_incompatible_biometrics["biometric_samples"].append({
+                        "id": smp["id"],
+                        "user_id": smp["user_id"],
+                        "model_version": smp.get("model_version"),
+                        "processing_version": smp.get("processing_version"),
+                        "reason": str(exc),
+                    })
 
             selected_consents = [
                 c for c in _fetch_sqlite_rows(con, "biometric_consent_records")
                 if c["user_id"] in selected_user_ids
             ]
             biometrics_verified = True
+        else:
+            for u in selected_users:
+                if u.get("role") == "user":
+                    u["payment_eligible"] = False
     finally:
         con.close()
 
@@ -460,20 +658,30 @@ def migrate_local_sqlite(
 
     inserted_manifest: Dict[str, List[str]] = {}
     skipped_existing: Dict[str, List[str]] = {}
+    conflicts: List[Dict[str, Any]] = []
+    skipped_tx_ids: Set[str] = set()
 
     engine = create_engine(sync_url)
     try:
         with Session(engine) as db:
-            existing_user_ids: Set[str] = set(db.scalars(select(User.id)).all())
-            existing_user_emails: Set[str] = {
-                str(e).strip().lower() for e in db.scalars(select(User.email)).all()
+            existing_user_rows = db.execute(select(User.id, User.email)).all()
+            existing_user_ids: Set[str] = {r.id for r in existing_user_rows}
+            existing_email_to_id: Dict[str, str] = {
+                str(r.email).strip().lower(): r.id for r in existing_user_rows
             }
+            existing_user_emails: Set[str] = set(existing_email_to_id.keys())
             existing_wallet_ids: Set[str] = set(db.scalars(select(Wallet.id)).all())
             existing_wallet_users: Set[str] = set(db.scalars(select(Wallet.user_id)).all())
 
             # Track IDs that already exist or will be inserted so child FKs stay safe
             known_user_ids = set(existing_user_ids)
             known_wallet_ids = set(existing_wallet_ids)
+            known_store_ids = set(db.scalars(select(Store.id)).all())
+            known_device_ids = set(db.scalars(select(Device.id)).all())
+            known_center_ids = set(db.scalars(select(RegistrationCenter.id)).all())
+            known_enrollment_ids = set(db.scalars(select(Enrollment.id)).all())
+            known_payment_ids = set(db.scalars(select(PaymentSession.id)).all())
+            known_topup_order_ids = set(db.scalars(select(CashfreeTopupOrder.order_id)).all())
 
             for table_name, model, rows in plan:
                 existing_pks: Set[str] = set(db.scalars(select(model.id)).all())
@@ -496,41 +704,130 @@ def migrate_local_sqlite(
                     pk = row["id"]
                     if pk in existing_pks:
                         skipped_ids.append(pk)
+                        if table_name == "users":
+                            conflicts.append({
+                                "table": "users",
+                                "id": pk,
+                                "email": row.get("email"),
+                                "reason": "primary_key_already_exists_in_target",
+                            })
                         continue
                     if table_name == "users":
                         email_l = str(row.get("email", "")).strip().lower()
                         if email_l in existing_user_emails:
                             skipped_ids.append(pk)
+                            conflicts.append({
+                                "table": "users",
+                                "id": pk,
+                                "email": row.get("email"),
+                                "target_id": existing_email_to_id.get(email_l),
+                                "reason": "email_already_exists_in_target_preserving_newer_production_row",
+                            })
                             continue
                         existing_user_emails.add(email_l)
                         known_user_ids.add(pk)
                     elif table_name == "wallets":
                         if row["user_id"] in existing_wallet_users or row["user_id"] not in known_user_ids:
                             skipped_ids.append(pk)
+                            conflicts.append({
+                                "table": "wallets",
+                                "id": pk,
+                                "user_id": row["user_id"],
+                                "reason": "user_skipped_or_wallet_already_exists",
+                            })
                             continue
                         existing_wallet_users.add(row["user_id"])
                         known_wallet_ids.add(pk)
+                    elif table_name == "stores":
+                        if row["owner_id"] not in known_user_ids:
+                            skipped_ids.append(pk)
+                            continue
+                        known_store_ids.add(pk)
+                    elif table_name == "devices":
+                        if row["store_id"] not in known_store_ids:
+                            skipped_ids.append(pk)
+                            continue
+                        known_device_ids.add(pk)
+                    elif table_name == "registration_centers":
+                        known_center_ids.add(pk)
+                    elif table_name == "registration_appointments":
+                        if row["customer_id"] not in known_user_ids or (
+                            row.get("center_id") is not None and row["center_id"] not in known_center_ids
+                        ):
+                            skipped_ids.append(pk)
+                            continue
                     elif table_name == "ledger_transactions":
                         if row.get("idempotency_key") in extra_unique_keys:
                             skipped_ids.append(pk)
+                            skipped_tx_ids.add(pk)
+                            continue
+                        tx_entries = tx_entries_by_tx_id.get(pk, [])
+                        if any(e["wallet_id"] not in known_wallet_ids for e in tx_entries):
+                            skipped_ids.append(pk)
+                            skipped_tx_ids.add(pk)
+                            conflicts.append({
+                                "table": "ledger_transactions",
+                                "id": pk,
+                                "reason": "participating_wallet_not_migrated_skipped_atomically",
+                            })
                             continue
                         extra_unique_keys.add(row["idempotency_key"])
                     elif table_name == "ledger_entries":
-                        if row["wallet_id"] not in known_wallet_ids:
+                        if row["wallet_id"] not in known_wallet_ids or row["transaction_id"] in skipped_tx_ids:
                             skipped_ids.append(pk)
                             continue
+                    elif table_name == "biometric_templates":
+                        if row["user_id"] not in known_user_ids:
+                            skipped_ids.append(pk)
+                            continue
+                    elif table_name == "enrollments":
+                        if row["user_id"] not in known_user_ids:
+                            skipped_ids.append(pk)
+                            continue
+                        known_enrollment_ids.add(pk)
+                    elif table_name == "biometric_samples":
+                        if row["user_id"] not in known_user_ids or row["enrollment_id"] not in known_enrollment_ids:
+                            skipped_ids.append(pk)
+                            continue
+                    elif table_name == "biometric_consent_records":
+                        if row["user_id"] not in known_user_ids:
+                            skipped_ids.append(pk)
+                            continue
+                    elif table_name == "payment_sessions":
+                        if (
+                            row["store_id"] not in known_store_ids
+                            or row["device_id"] not in known_device_ids
+                            or row["merchant_user_id"] not in known_user_ids
+                            or (row.get("customer_user_id") is not None and row["customer_user_id"] not in known_user_ids)
+                        ):
+                            skipped_ids.append(pk)
+                            continue
+                        known_payment_ids.add(pk)
                     elif table_name == "receipts":
-                        if row.get("receipt_number") in extra_unique_keys:
+                        if row.get("receipt_number") in extra_unique_keys or row["payment_session_id"] not in known_payment_ids:
                             skipped_ids.append(pk)
                             continue
                         extra_unique_keys.add(row["receipt_number"])
+                    elif table_name == "payment_audit_logs":
+                        if row["payment_session_id"] not in known_payment_ids or row["actor_id"] not in known_user_ids:
+                            skipped_ids.append(pk)
+                            continue
                     elif table_name == "cashfree_topup_orders":
-                        if row.get("order_id") in extra_unique_keys or row["wallet_id"] not in known_wallet_ids:
+                        if (
+                            row.get("order_id") in extra_unique_keys
+                            or row["wallet_id"] not in known_wallet_ids
+                            or row["user_id"] not in known_user_ids
+                        ):
                             skipped_ids.append(pk)
                             continue
                         extra_unique_keys.add(row["order_id"])
+                        known_topup_order_ids.add(row["order_id"])
                     elif table_name == "demo_payment_attempts":
-                        if row.get("fictional_reference") in extra_unique_keys:
+                        if (
+                            row.get("fictional_reference") in extra_unique_keys
+                            or row["order_id"] not in known_topup_order_ids
+                            or row["user_id"] not in known_user_ids
+                        ):
                             skipped_ids.append(pk)
                             continue
                         extra_unique_keys.add(row["fictional_reference"])
@@ -569,8 +866,16 @@ def migrate_local_sqlite(
             {"id": u["id"], "email": u["email"], "role": u["role"]} for u in selected_users
         ],
         "planned_or_inserted": inserted_manifest,
+        "planned_or_inserted_counts": {k: len(v) for k, v in inserted_manifest.items()},
         "skipped_existing": skipped_existing,
+        "conflicts": conflicts,
+        "skipped_incompatible_biometrics_counts": {
+            k: len(v) for k, v in skipped_incompatible_biometrics.items()
+        },
+        "skipped_incompatible_biometrics": skipped_incompatible_biometrics,
     }
+    if backup_info:
+        summary["backup"] = backup_info
 
     if apply and manifest_out:
         manifest_payload = {
@@ -621,16 +926,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--source-biometric-key", default="", help="Source BIOMETRIC_ENCRYPTION_KEY (prefer env SOURCE_BIOMETRIC_ENCRYPTION_KEY)")
     parser.add_argument("--target-biometric-key", default="", help="Target BIOMETRIC_ENCRYPTION_KEY (prefer env TARGET_BIOMETRIC_ENCRYPTION_KEY)")
     parser.add_argument("--inspect-target", action="store_true", help="Inspect target database users and migration state cleanly")
+    parser.add_argument("--compare-local", action="store_true", help="Compare facepay.db vs palmpass.db locally without touching remote DB")
+    parser.add_argument("--backup", action="store_true", help="Backup target PostgreSQL/Supabase tables cleanly to JSON")
+    parser.add_argument("--backup-out", default="", help="Optional backup file output path (defaults to db_backups/...)")
+    parser.add_argument("--no-backup", action="store_true", help="Skip automatic pre-apply backup (not recommended)")
     parser.add_argument("--apply", action="store_true", help="Apply writes to target DB (default is safe dry-run)")
     parser.add_argument("--manifest-out", default="migration_manifest.json", help="Rollback manifest output path when --apply is set")
     parser.add_argument("--rollback", action="store_true", help="Rollback inserted IDs listed in --manifest")
     parser.add_argument("--manifest", default="", help="Manifest JSON file to roll back")
     args = parser.parse_args(argv)
 
+    if args.compare_local:
+        print(json.dumps(compare_local_databases(), indent=2))
+        return 0
+
     target_url = args.target_url.strip() or os.getenv("TARGET_DATABASE_URL", "").strip() or os.getenv("DATABASE_URL", "").strip()
     if not target_url:
         print("Error: Provide target PostgreSQL URL via TARGET_DATABASE_URL or DATABASE_URL environment variable.")
         return 2
+
+    if args.backup:
+        report = backup_target_database(target_url, backup_out=args.backup_out or None)
+        print(json.dumps(report, indent=2))
+        return 0
 
     if args.inspect_target:
         report = inspect_target_database(target_url)
@@ -663,6 +981,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         target_biometric_key=dst_bio_key or None,
         apply=args.apply,
         manifest_out=args.manifest_out if args.apply else None,
+        backup_out=args.backup_out or None,
+        create_backup=not args.no_backup,
     )
     print(json.dumps(summary, indent=2))
     return 0
