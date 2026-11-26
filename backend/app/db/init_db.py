@@ -6,7 +6,7 @@ from backend.app.core.security import hash_password
 from backend.app.db.session import engine, AsyncSessionLocal, redact_database_url
 from backend.app.db.base import Base
 from backend.app.db.models import (
-    User, Store, Device, Wallet, BiometricTemplate, Enrollment,
+    User, UserSession, PasswordResetToken, Store, Device, Wallet, BiometricTemplate, Enrollment,
     IdentificationLog, LedgerTransaction, LedgerEntry, PaymentSession, Receipt,
     PaymentAuditLog, AuditLog, RegistrationCenter, RegistrationAppointment,
     AgentProfile, Notification, CashfreeTopupOrder

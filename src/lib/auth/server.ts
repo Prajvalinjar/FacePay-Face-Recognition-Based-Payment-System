@@ -24,9 +24,12 @@ const person = z.object({
   biometric_label: z.string().nullish(),
 });
 
-export async function session() {
+export async function sessionResult(): Promise<{
+  user: z.infer<typeof person> | null;
+  backendUnavailable: boolean;
+}> {
   const token = (await cookies()).get(cookieName)?.value;
-  if (!token) return null;
+  if (!token) return { user: null, backendUnavailable: false };
   try {
     const result = await callService({
       method: "GET",
@@ -35,11 +38,31 @@ export async function session() {
       body: undefined,
       token,
     });
-    return person.parse(result.data);
+    return { user: person.parse(result.data), backendUnavailable: false };
   } catch (e) {
-    if (e instanceof ApiError && [401, 403].includes(e.status)) return null;
+    if (e instanceof ApiError && [401, 403].includes(e.status)) {
+      return { user: null, backendUnavailable: false };
+    }
+    if (
+      e instanceof ApiError &&
+      ([502, 503, 504].includes(e.status) || e.code === "BACKEND_UNREACHABLE")
+    ) {
+      return { user: null, backendUnavailable: true };
+    }
     throw e;
   }
+}
+
+export async function session() {
+  const res = await sessionResult();
+  if (res.backendUnavailable) {
+    throw new ApiError(
+      503,
+      "Authentication service is temporarily unavailable. Please retry.",
+      "BACKEND_UNREACHABLE",
+    );
+  }
+  return res.user;
 }
 
 export async function authorize(role: Role, next: string) {

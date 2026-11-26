@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_
 from backend.app.db.session import get_db
-from backend.app.core.deps import get_current_user
+from backend.app.core.deps import get_current_user, require_role
 from backend.app.db.models.user import User
 from backend.app.db.models.store import Store, Device
 from backend.app.db.models.biometric import BiometricTemplate, Enrollment
@@ -34,7 +34,7 @@ async def get_settings(current_user: User = Depends(get_current_user)):
 @router.patch("/settings", response_model=SettingsResponse)
 async def update_settings(
     req: dict,
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_role(["admin"])),
 ):
     if "workspace" in req:
         _admin_settings["workspace"] = req["workspace"]
@@ -53,6 +53,12 @@ async def get_records(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    if resource in {"users", "owners", "audit"} and current_user.role != "admin":
+        raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": f"Access denied for resource '{resource}'"})
+    if resource in {"stores", "devices", "identifications"} and current_user.role not in {"admin", "store"}:
+        raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": f"Access denied for resource '{resource}'"})
+    if resource in {"enrollments", "templates"} and current_user.role not in {"admin", "agent", "user"}:
+        raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": f"Access denied for resource '{resource}'"})
     items: list[Item] = []
     total = 0
 
@@ -294,6 +300,10 @@ async def create_record(
 ):
     import uuid
     from backend.app.core.security import hash_password
+    if resource in {"users", "owners"} and current_user.role != "admin":
+        raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": f"Admin privileges required to create {resource}"})
+    if resource in {"stores", "devices"} and current_user.role not in {"admin", "store"}:
+        raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": f"Store or Admin privileges required to create {resource}"})
     now = datetime.now(timezone.utc)
     if resource == "users":
         u_id = f"USR-{uuid.uuid4().hex[:8].upper()}"
@@ -396,13 +406,23 @@ async def update_record(
 ):
     now = datetime.now(timezone.utc)
     if resource in ["users", "owners"]:
+        if current_user.role != "admin":
+            raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": "Admin privileges required to update accounts"})
         u_res = await db.execute(select(User).where(User.id == record_id))
         u = u_res.scalar_one_or_none()
         if not u:
             raise HTTPException(status_code=404, detail=f"User '{record_id}' not found")
+        prev_status = u.status
         if "name" in req: u.name = req["name"]
-        if "detail" in req: u.email = req["detail"]
-        if "status" in req: u.status = req["status"].lower()
+        if "detail" in req: u.email = str(req["detail"]).strip().lower()
+        if "status" in req: u.status = str(req["status"]).strip().lower()
+        db.add(AuditLog(
+            actor_id=current_user.id,
+            action="admin.account_updated",
+            resource_type="user",
+            resource_id=u.id,
+            details={"previous_status": prev_status, "new_status": u.status, "role": u.role},
+        ))
         await db.commit()
         return Item(
             id=u.id,
@@ -412,14 +432,18 @@ async def update_record(
             created=iso_ts(u.created_at)
         )
     elif resource == "stores":
+        if current_user.role not in {"admin", "store"}:
+            raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": "Access denied"})
         s_res = await db.execute(select(Store).where(Store.id == record_id))
         s = s_res.scalar_one_or_none()
         if not s:
             raise HTTPException(status_code=404, detail=f"Store '{record_id}' not found")
+        if current_user.role == "store" and s.owner_id != current_user.id:
+            raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": "Cannot modify another owner's store"})
         if "name" in req: s.name = req["name"]
         if "detail" in req: s.address = req["detail"]
-        if "status" in req: s.status = req["status"]
-        if "userId" in req: s.owner_id = req["userId"]
+        if "status" in req and current_user.role == "admin": s.status = req["status"]
+        if "userId" in req and current_user.role == "admin": s.owner_id = req["userId"]
         await db.commit()
         return Item(
             id=s.id,
@@ -430,14 +454,20 @@ async def update_record(
             userId=s.owner_id
         )
     elif resource == "devices":
+        if current_user.role not in {"admin", "store"}:
+            raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": "Access denied"})
         d_res = await db.execute(select(Device).where(Device.id == record_id))
         d = d_res.scalar_one_or_none()
         if not d:
             raise HTTPException(status_code=404, detail=f"Device '{record_id}' not found")
+        if current_user.role == "store":
+            owned = await db.execute(select(Store.id).where(Store.id == d.store_id, Store.owner_id == current_user.id))
+            if not owned.scalar_one_or_none():
+                raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": "Cannot modify another store's device"})
         if "name" in req: d.name = req["name"]
         if "detail" in req: d.device_type = req["detail"]
         if "status" in req: d.status = req["status"]
-        if "storeId" in req: d.store_id = req["storeId"]
+        if "storeId" in req and current_user.role == "admin": d.store_id = req["storeId"]
         await db.commit()
         return Item(
             id=d.id,

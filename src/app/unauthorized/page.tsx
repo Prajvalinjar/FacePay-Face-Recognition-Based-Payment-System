@@ -1,8 +1,8 @@
 import Link from "next/link";
-import { session } from "@/lib/auth/server";
+import { sessionResult } from "@/lib/auth/server";
 import { Brand } from "@/components/ui/common";
 export default async function Page() {
-  const me = await session();
+  const { user: me } = await sessionResult();
   return (
     <main id="main" className="standalone">
       <Brand />

@@ -8,6 +8,9 @@ from backend.app.core.config import settings
 from backend.app.core.security import hash_session_token
 from backend.app.db.models.user import User, UserSession
 
+INTERACTIVE_ROLES = {"user", "store", "agent", "admin"}
+
+
 async def get_current_user(
     request: Request,
     db: AsyncSession = Depends(get_db)
@@ -41,10 +44,21 @@ async def get_current_user(
         )
     
     _, user = row
-    if user.status != "active":
+    if user.role not in INTERACTIVE_ROLES:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail={"code": "ENROLLMENT_NOT_ALLOWED", "message": f"Account is {user.status}"},
+            detail={"code": "ROLE_NOT_ALLOWED", "message": f"Account role '{user.role}' cannot sign in interactively"},
+        )
+    if user.status == "pending":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "ACCOUNT_PENDING", "message": "Account is pending administrative approval"},
+        )
+    if user.status != "active":
+        code = "ENROLLMENT_NOT_ALLOWED" if "/enrollment" in request.url.path else "ACCOUNT_DISABLED"
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": code, "message": f"Account is {user.status}"},
         )
     
     return user
@@ -55,7 +69,7 @@ def require_role(allowed_roles: List[str]):
         if current_user.role not in allowed_roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"Access denied for role '{current_user.role}'"
+                detail={"code": "FORBIDDEN", "message": f"Access denied for role '{current_user.role}'"},
             )
         return current_user
     return role_checker

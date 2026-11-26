@@ -49,9 +49,14 @@ class ForgotPasswordRequest(BaseModel):
     email: str
 
 
+class ForgotPasswordResponse(BaseModel):
+    ok: bool = True
+    demoResetToken: Optional[str] = None
+
+
 class ResetPasswordRequest(BaseModel):
-    token: str
-    password: str = Field(..., min_length=6)
+    token: str = Field(..., min_length=8)
+    password: str = Field(..., min_length=6, max_length=128)
 
 
 class SendVerificationRequest(BaseModel):

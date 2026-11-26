@@ -1,5 +1,5 @@
 from backend.app.db.base import Base
-from backend.app.db.models.user import User, UserSession
+from backend.app.db.models.user import User, UserSession, PasswordResetToken
 from backend.app.db.models.biometric import BiometricTemplate, Enrollment, BiometricSample, BiometricConsentRecord
 from backend.app.db.models.store import Store, Device
 from backend.app.db.models.identification import IdentificationLog
@@ -15,6 +15,7 @@ __all__ = [
     "Base",
     "User",
     "UserSession",
+    "PasswordResetToken",
     "BiometricTemplate",
     "Enrollment",
     "BiometricSample",

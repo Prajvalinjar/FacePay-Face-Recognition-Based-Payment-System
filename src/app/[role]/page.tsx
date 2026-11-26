@@ -22,6 +22,7 @@ export default async function AuthPage({
       next={q.next || ""}
       token={q.token || ""}
       expired={q.expired === "1"}
+      unavailable={q.unavailable === "1"}
     />
   );
 }

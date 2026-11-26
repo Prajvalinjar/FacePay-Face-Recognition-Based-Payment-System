@@ -2,7 +2,7 @@ import secrets
 import hashlib
 import base64
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
+from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from backend.app.core.config import settings
 
@@ -24,11 +24,38 @@ def hash_password(password: str) -> str:
     return ph.hash(password)
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify a password against an Argon2 hash."""
-    try:
-        return ph.verify(hashed_password, plain_password)
-    except VerifyMismatchError:
+    """Verify a password against an Argon2 hash cleanly without crashing on malformed hashes."""
+    if not plain_password or not isinstance(hashed_password, str):
         return False
+    cleaned_hash = hashed_password.strip()
+    if not cleaned_hash:
+        return False
+    try:
+        return ph.verify(cleaned_hash, plain_password)
+    except (VerifyMismatchError, VerificationError, InvalidHashError, ValueError, TypeError):
+        return False
+
+def password_needs_rehash(hashed_password: str) -> bool:
+    """Check whether an Argon2 hash should be refreshed with current parameters."""
+    if not isinstance(hashed_password, str) or not hashed_password.strip():
+        return False
+    try:
+        return ph.check_needs_rehash(hashed_password.strip())
+    except (InvalidHashError, ValueError, TypeError):
+        return False
+
+def classify_password_hash(hashed_password: object) -> str:
+    """Classify hash algorithm safely for diagnostics without ever exposing hash content."""
+    if not isinstance(hashed_password, str) or not hashed_password.strip():
+        return "missing"
+    cleaned = hashed_password.strip()
+    if cleaned.startswith("$argon2id$"):
+        return "argon2id"
+    if cleaned.startswith("$argon2"):
+        return "argon2_legacy"
+    if cleaned.startswith(("$2a$", "$2b$", "$2y$")):
+        return "bcrypt"
+    return "unknown"
 
 def generate_session_token() -> str:
     """Generate a secure opaque session token for the HttpOnly cookie."""

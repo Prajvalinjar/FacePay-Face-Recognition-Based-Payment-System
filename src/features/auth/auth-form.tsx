@@ -1,15 +1,24 @@
 "use client";
 import Link from "next/link";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { ShieldCheck, Store, UserRound, ScanFace } from "lucide-react";
+import {
+  ShieldCheck,
+  Store,
+  UserRound,
+  ScanFace,
+  Eye,
+  EyeOff,
+  LoaderCircle,
+} from "lucide-react";
 import { Field } from "@/components/ui/field";
 import { Brand, Failure, Simulated } from "@/components/ui/common";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api/client";
+import { ApiError } from "@/lib/api/errors";
 import { registerSchema, loginSchema, email, password } from "@/lib/validation";
 import type { Person, Role } from "@/types";
 export const flows = [
@@ -34,21 +43,81 @@ const copy = {
     "Use at least 10 characters for your new password.",
   ],
 };
+export function formatAuthError(error: unknown): {
+  message: string;
+  retryable: boolean;
+} {
+  if (error instanceof ApiError) {
+    if (error.status === 0 || error.code === "NETWORK_ERROR") {
+      return {
+        message: "Network connection failed. Check your internet connection and retry.",
+        retryable: true,
+      };
+    }
+    if (
+      [502, 503, 504].includes(error.status) ||
+      error.code === "BACKEND_UNREACHABLE"
+    ) {
+      return {
+        message: "Authentication service is temporarily unavailable. Please retry.",
+        retryable: true,
+      };
+    }
+    if (error.code === "ACCOUNT_PENDING") {
+      return {
+        message: "Your account is pending administrator approval.",
+        retryable: false,
+      };
+    }
+    if (error.code === "ACCOUNT_DISABLED") {
+      return {
+        message: error.message || "Your account is disabled or suspended.",
+        retryable: false,
+      };
+    }
+    if (error.status === 429) {
+      return {
+        message: "Too many sign-in attempts. Wait a moment and try again.",
+        retryable: false,
+      };
+    }
+    if (error.status === 401 || error.code === "INVALID_CREDENTIALS") {
+      return {
+        message: "Invalid email or password.",
+        retryable: false,
+      };
+    }
+    return { message: error.message, retryable: error.status >= 500 };
+  }
+  if (error instanceof Error) {
+    return { message: error.message, retryable: false };
+  }
+  return { message: String(error), retryable: false };
+}
+
 export function AuthForm({
   flow,
   mock,
   token,
   next,
   expired,
+  unavailable = false,
 }: {
   flow: Flow;
   mock: boolean;
   token: string;
   next: string;
   expired: boolean;
+  unavailable?: boolean;
 }) {
   const [message, setMessage] = useState("");
   const [resetToken, setResetToken] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const hydrated = useSyncExternalStore(
+    () => () => {},
+    () => true,
+    () => false,
+  );
   const queryClient = useQueryClient();
   const schema = z
     .object({
@@ -149,7 +218,14 @@ export function AuthForm({
           <h1>{copy[flow][0]}</h1>
           <p>{copy[flow][1]}</p>
           {expired && (
-            <p className="notice">Your session expired. Sign in to continue.</p>
+            <p className="notice" role="status">
+              Your session expired. Sign in to continue.
+            </p>
+          )}
+          {unavailable && !action.error && (
+            <p className="notice fail" role="alert">
+              Authentication service was temporarily unavailable. Sign in again to continue.
+            </p>
           )}
           {message ? (
             <div className="stack">
@@ -173,7 +249,10 @@ export function AuthForm({
             <form
               className="stack"
               noValidate
-              onSubmit={form.handleSubmit((v) => action.mutate(v))}
+              onSubmit={form.handleSubmit((v) => {
+                if (action.isPending) return;
+                action.mutate(v);
+              })}
             >
               {flow === "register" && (
                 <>
@@ -211,9 +290,20 @@ export function AuthForm({
               {flow !== "forgot-password" && (
                 <Field
                   label="Password"
-                  type="password"
+                  type={showPassword ? "text" : "password"}
                   autoComplete={
                     flow === "login" ? "current-password" : "new-password"
+                  }
+                  rightSlot={
+                    <button
+                      type="button"
+                      className="field-toggle"
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                      aria-pressed={showPassword}
+                      onClick={() => setShowPassword((prev) => !prev)}
+                    >
+                      {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                    </button>
                   }
                   {...form.register("password")}
                   error={errors.password?.message}
@@ -225,16 +315,38 @@ export function AuthForm({
               {flow === "reset-password" && !token && (
                 <Failure error="The reset token is missing. Request a new reset link." />
               )}
-              {action.error && <Failure error={action.error} />}
+              {action.error && (() => {
+                const details = formatAuthError(action.error);
+                return (
+                  <Failure
+                    error={details.message}
+                    retry={
+                      details.retryable
+                        ? () => {
+                            if (!action.isPending) {
+                              void form.handleSubmit((v) => action.mutate(v))();
+                            }
+                          }
+                        : undefined
+                    }
+                  />
+                );
+              })()}
               <Button
                 disabled={
+                  !hydrated ||
                   action.isPending ||
                   demo.isPending ||
                   (flow === "reset-password" && !token)
                 }
               >
+                {action.isPending && <LoaderCircle className="spin" size={16} />}
                 {action.isPending
-                  ? "Please wait…"
+                  ? flow === "login"
+                    ? "Signing in…"
+                    : flow === "register"
+                      ? "Creating account…"
+                      : "Please wait…"
                   : flow === "login"
                     ? "Sign in"
                     : flow === "register"

@@ -11,18 +11,18 @@ from backend.app.db.session import get_db
 from backend.app.core.config import settings
 from backend.app.core.rate_limit import rate_limiter, client_identifier
 from backend.app.core.security import (
-    hash_password, verify_password,
+    hash_password, verify_password, password_needs_rehash, classify_password_hash,
     generate_session_token, hash_session_token, hash_otp_code,
 )
-from backend.app.core.deps import get_current_user
-from backend.app.db.models.user import User, UserSession
+from backend.app.core.deps import get_current_user, INTERACTIVE_ROLES
+from backend.app.db.models.user import User, UserSession, PasswordResetToken
 from backend.app.db.models.wallet import Wallet
 from backend.app.db.models.biometric import BiometricTemplate, BiometricConsentRecord
 from backend.app.db.models.audit import AuditLog
 from backend.app.schemas.auth import (
     RegisterRequest, RegisterResponse,
     LoginRequest, PersonResponse,
-    ProfileUpdateRequest, ForgotPasswordRequest, ResetPasswordRequest,
+    ProfileUpdateRequest, ForgotPasswordRequest, ForgotPasswordResponse, ResetPasswordRequest,
     SendVerificationRequest, SendVerificationResponse, VerifyContactRequest,
     ConsentAcceptRequest, IdentityProofRequest,
 )
@@ -30,6 +30,12 @@ from backend.app.schemas.auth import (
 logger = logging.getLogger("facepay.auth")
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
+
+
+def _safe_email_domain(email: str) -> str:
+    if "@" not in email:
+        return "unknown"
+    return email.rsplit("@", 1)[-1].lower()[:80]
 
 
 def _mask_destination(value: str, channel: str) -> str:
@@ -131,7 +137,13 @@ async def register(req: RegisterRequest, request: Request, db: AsyncSession = De
 @router.post("/login", response_model=PersonResponse)
 async def login(req: LoginRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     rate_limiter.check("auth_login", client_identifier(request), settings.RATE_LIMIT_AUTH_PER_MIN, 60)
-    email_clean = req.email.strip().lower()
+    email_clean = (req.email or "").strip().lower()
+    if not email_clean or not req.password:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "INVALID_CREDENTIALS", "message": "Invalid email or password"},
+        )
+
     result = await db.execute(select(User).where(func.lower(User.email) == email_clean))
     user = result.scalar_one_or_none()
     if not user and ("@palmpass.local" in email_clean or "@facepay.local" in email_clean):
@@ -140,21 +152,64 @@ async def login(req: LoginRequest, request: Request, response: Response, db: Asy
         user = result_alt.scalar_one_or_none()
 
     if not user or not verify_password(req.password, user.password_hash):
+        logger.warning(
+            "auth.login rejected domain=%s reason=%s",
+            _safe_email_domain(email_clean),
+            "user_missing" if not user else "password_mismatch",
+        )
+        try:
+            db.add(AuditLog(
+                actor_id=user.id if user else None,
+                action="auth.login_failed",
+                resource_type="user",
+                resource_id=user.id if user else "UNKNOWN",
+                details={
+                    "reason": "invalid_credentials",
+                    "email_domain": _safe_email_domain(email_clean),
+                    "hash_scheme": classify_password_hash(user.password_hash) if user else "none",
+                },
+            ))
+            await db.commit()
+        except SQLAlchemyError:
+            await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password"
+            detail={"code": "INVALID_CREDENTIALS", "message": "Invalid email or password"},
+        )
+
+    if user.role not in INTERACTIVE_ROLES:
+        logger.warning("auth.login blocked non-interactive role=%s user_id=%s", user.role, user.id)
+        try:
+            db.add(AuditLog(
+                actor_id=user.id,
+                action="auth.login_blocked",
+                resource_type="user",
+                resource_id=user.id,
+                details={"reason": "role_not_allowed", "role": user.role},
+            ))
+            await db.commit()
+        except SQLAlchemyError:
+            await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "ROLE_NOT_ALLOWED", "message": f"Account role '{user.role}' cannot sign in interactively"},
         )
 
     if user.status == "pending":
+        logger.info("auth.login pending account user_id=%s role=%s", user.id, user.role)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is pending administrative approval"
+            detail={"code": "ACCOUNT_PENDING", "message": "Account is pending administrative approval"},
         )
     if user.status != "active":
+        logger.warning("auth.login disabled account user_id=%s status=%s", user.id, user.status)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Account is {user.status}"
+            detail={"code": "ACCOUNT_DISABLED", "message": f"Account is {user.status}"},
         )
+
+    if password_needs_rehash(user.password_hash):
+        user.password_hash = hash_password(req.password)
 
     raw_token = generate_session_token()
     token_hash = hash_session_token(raw_token)
@@ -166,13 +221,28 @@ async def login(req: LoginRequest, request: Request, response: Response, db: Asy
         expires_at=expires_at
     )
     db.add(session_record)
-    await db.commit()
+    db.add(AuditLog(
+        actor_id=user.id,
+        action="auth.login_succeeded",
+        resource_type="user",
+        resource_id=user.id,
+        details={"role": user.role},
+    ))
+    try:
+        await db.commit()
+    except SQLAlchemyError:
+        await db.rollback()
+        logger.error("auth.login session persistence failed user_id=%s\n%s", user.id, traceback.format_exc())
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"code": "LOGIN_SESSION_FAILED", "message": "Unable to establish session. Please retry."},
+        )
 
     response.set_cookie(
         key=settings.SESSION_COOKIE_NAME,
         value=raw_token,
         httponly=True,
-        samesite="lax",
+        samesite=settings.SESSION_COOKIE_SAMESITE,
         secure=settings.COOKIE_SECURE,
         max_age=settings.SESSION_MAX_AGE_SECONDS,
         path="/"
@@ -397,15 +467,108 @@ async def logout(
     return {}
 
 
-@router.post("/forgot")
+@router.post("/forgot", response_model=ForgotPasswordResponse)
 async def forgot_password(req: ForgotPasswordRequest, request: Request, db: AsyncSession = Depends(get_db)):
     rate_limiter.check("auth_forgot", client_identifier(request), 10, 300)
-    return {}
+    email_clean = (req.email or "").strip().lower()
+    if not email_clean:
+        return ForgotPasswordResponse(ok=True)
+
+    result = await db.execute(select(User).where(func.lower(User.email) == email_clean))
+    user = result.scalar_one_or_none()
+    if not user and ("@palmpass.local" in email_clean or "@facepay.local" in email_clean):
+        alt_email = email_clean.replace("@palmpass.local", "@facepay.local") if "@palmpass.local" in email_clean else email_clean.replace("@facepay.local", "@palmpass.local")
+        user = (await db.execute(select(User).where(func.lower(User.email) == alt_email))).scalar_one_or_none()
+
+    if not user or user.role not in INTERACTIVE_ROLES or user.status != "active":
+        # Non-enumerating response: identical regardless of whether account exists or is eligible
+        return ForgotPasswordResponse(ok=True)
+
+    raw_token = generate_session_token()
+    token_hash = hash_session_token(raw_token)
+    now = datetime.now(timezone.utc)
+
+    # Invalidate previously unused reset tokens for this user
+    await db.execute(
+        delete(PasswordResetToken).where(
+            PasswordResetToken.user_id == user.id,
+            PasswordResetToken.used_at.is_(None),
+        )
+    )
+    db.add(PasswordResetToken(
+        user_id=user.id,
+        token_hash=token_hash,
+        expires_at=now + timedelta(minutes=15),
+    ))
+    db.add(AuditLog(
+        actor_id=user.id,
+        action="auth.password_reset_requested",
+        resource_type="user",
+        resource_id=user.id,
+        details={"role": user.role},
+    ))
+    await db.commit()
+
+    return ForgotPasswordResponse(
+        ok=True,
+        demoResetToken=raw_token if settings.EXPOSE_DEV_OTP else None,
+    )
 
 
 @router.post("/reset")
-async def reset_password(req: ResetPasswordRequest, db: AsyncSession = Depends(get_db)):
-    return {}
+async def reset_password(req: ResetPasswordRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    rate_limiter.check("auth_reset", client_identifier(request), 15, 300)
+    token_clean = (req.token or "").strip()
+    if not token_clean:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_RESET_TOKEN", "message": "This reset link has expired or was already used."},
+        )
+
+    token_hash = hash_session_token(token_clean)
+    now = datetime.now(timezone.utc)
+    res = await db.execute(
+        select(PasswordResetToken, User)
+        .join(User, PasswordResetToken.user_id == User.id)
+        .where(PasswordResetToken.token_hash == token_hash)
+    )
+    row = res.first()
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_RESET_TOKEN", "message": "This reset link has expired or was already used."},
+        )
+
+    reset_rec, user = row
+    exp = reset_rec.expires_at
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    if reset_rec.used_at is not None or exp <= now:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": "INVALID_RESET_TOKEN", "message": "This reset link has expired or was already used."},
+        )
+
+    user.password_hash = hash_password(req.password)
+    reset_rec.used_at = now
+
+    # Revoke all existing sessions and any remaining unused reset tokens for this user
+    await db.execute(delete(UserSession).where(UserSession.user_id == user.id))
+    await db.execute(
+        delete(PasswordResetToken).where(
+            PasswordResetToken.user_id == user.id,
+            PasswordResetToken.id != reset_rec.id,
+        )
+    )
+    db.add(AuditLog(
+        actor_id=user.id,
+        action="auth.password_reset",
+        resource_type="user",
+        resource_id=user.id,
+        details={"role": user.role},
+    ))
+    await db.commit()
+    return {"ok": True}
 
 
 @router.patch("/profile", response_model=PersonResponse)

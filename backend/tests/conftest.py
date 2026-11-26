@@ -11,7 +11,7 @@ from backend.app.db.session import AsyncSessionLocal, engine
 from backend.app.db.base import Base
 from backend.app.db.init_db import ensure_sqlite_columns
 from backend.app.db.models import (
-    User, BiometricTemplate, BiometricSample, BiometricConsentRecord,
+    User, UserSession, PasswordResetToken, BiometricTemplate, BiometricSample, BiometricConsentRecord,
     Enrollment, PaymentSession, LedgerEntry, LedgerTransaction,
     IdentificationLog, Receipt, PaymentAuditLog, Wallet, Notification,
     CashfreeTopupOrder, DemoPaymentAttempt,
@@ -63,6 +63,8 @@ async def _do_cleanup():
         )
         test_uids = test_users_res.scalars().all()
         if test_uids:
+            await db.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id.in_(test_uids)))
+            await db.execute(delete(UserSession).where(UserSession.user_id.in_(test_uids)))
             await db.execute(delete(Wallet).where(Wallet.user_id.in_(test_uids)))
             await db.execute(delete(User).where(User.id.in_(test_uids)))
         await db.commit()

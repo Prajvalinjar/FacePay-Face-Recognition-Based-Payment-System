@@ -34,6 +34,7 @@ from sqlalchemy import BigInteger, Boolean, DateTime, Float, Integer, JSON, crea
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import settings
+from backend.app.core.security import classify_password_hash
 from backend.app.db.models import (
     AgentProfile,
     BiometricConsentRecord,
@@ -182,15 +183,22 @@ def inspect_target_database(target_url: str) -> Dict[str, Any]:
                     User.email,
                     User.role,
                     User.status,
+                    User.password_hash,
                     User.email_verified,
                     User.identity_verified,
                     User.payment_eligible,
+                    User.created_at,
                 ).order_by(User.created_at)
             ).all()
             wallets_count = db.execute(text("SELECT COUNT(*) FROM wallets")).scalar_one()
             templates_count = db.execute(text("SELECT COUNT(*) FROM biometric_templates")).scalar_one()
             stores_count = db.execute(text("SELECT COUNT(*) FROM stores")).scalar_one()
+            agent_profiles_count = db.execute(text("SELECT COUNT(*) FROM agent_profiles")).scalar_one()
             ledger_count = db.execute(text("SELECT COUNT(*) FROM ledger_transactions")).scalar_one()
+
+            wallet_user_ids = {r[0] for r in db.execute(select(Wallet.user_id)).all()}
+            store_owner_ids = {r[0] for r in db.execute(select(Store.owner_id)).all()}
+            agent_user_ids = {r[0] for r in db.execute(select(AgentProfile.user_id)).all()}
 
             return {
                 "target": redact_database_url(sync_url),
@@ -198,6 +206,7 @@ def inspect_target_database(target_url: str) -> Dict[str, Any]:
                 "user_count": len(users),
                 "wallet_count": wallets_count,
                 "store_count": stores_count,
+                "agent_profile_count": agent_profiles_count,
                 "biometric_template_count": templates_count,
                 "ledger_transaction_count": ledger_count,
                 "users": [
@@ -206,9 +215,14 @@ def inspect_target_database(target_url: str) -> Dict[str, Any]:
                         "email": u.email,
                         "role": u.role,
                         "status": u.status,
+                        "password_hash_scheme": classify_password_hash(u.password_hash),
                         "email_verified": bool(u.email_verified),
                         "identity_verified": bool(u.identity_verified),
                         "payment_eligible": bool(u.payment_eligible),
+                        "has_wallet": u.id in wallet_user_ids,
+                        "has_store": u.id in store_owner_ids,
+                        "has_agent_profile": u.id in agent_user_ids,
+                        "created_at": u.created_at.isoformat() if u.created_at else None,
                     }
                     for u in users
                 ],

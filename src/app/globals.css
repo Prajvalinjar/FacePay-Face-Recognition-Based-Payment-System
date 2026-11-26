@@ -843,6 +843,47 @@ td strong,
 .field input[aria-invalid="true"] {
   border-color: #ae3b48;
 }
+.field-control {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.field-control input.has-right-slot {
+  padding-right: 46px;
+}
+.field-toggle {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.field-toggle:hover {
+  color: var(--text);
+  background: var(--bg);
+}
+.field-toggle:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+}
+.auth-links {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+}
 .filterbar {
   padding: 15px;
   flex-wrap: wrap;

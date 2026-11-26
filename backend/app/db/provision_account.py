@@ -14,17 +14,20 @@ import string
 import uuid
 from typing import Optional, Sequence
 
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, delete, func, select
 from sqlalchemy.orm import Session
 
 from backend.app.core.security import hash_password
 from backend.app.db.models import (
     AgentProfile,
+    AuditLog,
     Device,
     LedgerEntry,
     LedgerTransaction,
+    PasswordResetToken,
     Store,
     User,
+    UserSession,
     Wallet,
 )
 from backend.app.db.session import build_sync_database_url, redact_database_url
@@ -107,7 +110,7 @@ def provision_individual_account(
             db.flush()
 
             created_wallet_id: Optional[str] = None
-            if role in {"user", "store"}:
+            if role in {"user", "store"} or initial_balance_paise > 0:
                 wallet_id = str(uuid.uuid4())
                 wallet = Wallet(
                     id=wallet_id,
@@ -247,17 +250,81 @@ def provision_individual_account(
         engine.dispose()
 
 
+def reset_account_password(
+    *,
+    target_url: str,
+    email: str,
+    password: Optional[str] = None,
+    activate: bool = False,
+) -> dict:
+    """Safely update an existing user's Argon2id password without modifying wallets, ledger, or templates."""
+    generated_password: Optional[str] = None
+    raw_password = password
+    if not raw_password:
+        raw_password = _generate_strong_password()
+        generated_password = raw_password
+    if len(raw_password) < 10:
+        raise ValueError("Password must be at least 10 characters long.")
+
+    normalized_email = email.strip().lower()
+    sync_url = build_sync_database_url(target_url)
+    engine = create_engine(sync_url)
+
+    try:
+        with Session(engine) as db:
+            user = db.execute(
+                select(User).where(func.lower(User.email) == normalized_email)
+            ).scalar_one_or_none()
+            if not user:
+                raise ValueError(f"No account found for {normalized_email}.")
+
+            prev_status = user.status
+            user.password_hash = hash_password(raw_password)
+            if activate and user.status != "system":
+                user.status = "active"
+
+            db.execute(delete(UserSession).where(UserSession.user_id == user.id))
+            db.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id == user.id))
+            db.add(AuditLog(
+                actor_id=user.id,
+                action="admin.cli_password_reset",
+                resource_type="user",
+                resource_id=user.id,
+                details={
+                    "role": user.role,
+                    "previous_status": prev_status,
+                    "new_status": user.status,
+                },
+            ))
+            db.commit()
+
+            return {
+                "target": redact_database_url(sync_url),
+                "user_id": user.id,
+                "email": user.email,
+                "role": user.role,
+                "previous_status": prev_status,
+                "status": user.status,
+                "sessions_revoked": True,
+                "generated_password": generated_password,
+            }
+    finally:
+        engine.dispose()
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Create an individually secured FacePay account without hardcoded passwords.")
+    parser = argparse.ArgumentParser(description="Provision or recover individual FacePay accounts cleanly without hardcoded passwords.")
     parser.add_argument("--email", required=True)
-    parser.add_argument("--name", required=True)
-    parser.add_argument("--role", choices=["user", "store", "agent", "admin"], required=True)
+    parser.add_argument("--name", default="")
+    parser.add_argument("--role", choices=["user", "store", "agent", "admin"], default="user")
     parser.add_argument("--phone", default="")
     parser.add_argument("--workspace", default="")
     parser.add_argument("--store-name", default="")
     parser.add_argument("--target-url", default="", help="Prefer TARGET_DATABASE_URL or DATABASE_URL env var")
     parser.add_argument("--password-env", default="", help="Environment variable holding password cleanly")
     parser.add_argument("--prompt-password", action="store_true", help="Prompt interactively for password via getpass")
+    parser.add_argument("--reset-password", action="store_true", help="Reset password on an existing account instead of creating a new one")
+    parser.add_argument("--activate", action="store_true", help="When used with --reset-password, set status='active'")
     parser.add_argument("--payment-eligible", action="store_true")
     parser.add_argument("--initial-balance-paise", type=int, default=0)
     parser.add_argument("--fund-from-demo-treasury", action="store_true")
@@ -276,6 +343,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 2
     elif args.prompt_password:
         pw = getpass.getpass("New account password (>=10 chars): ")
+
+    if args.reset_password:
+        result = reset_account_password(
+            target_url=target_url,
+            email=args.email,
+            password=pw,
+            activate=args.activate,
+        )
+        print(json.dumps(result, indent=2))
+        return 0
+
+    if not args.name.strip():
+        print("Error: --name is required when provisioning a new account.")
+        return 2
 
     result = provision_individual_account(
         target_url=target_url,

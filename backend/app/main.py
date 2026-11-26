@@ -14,12 +14,17 @@ from backend.app.core.config import (
     settings,
 )
 from backend.app.api.v1.router import api_router
+from backend.app.db.bootstrap_admin import bootstrap_initial_admin_if_configured
 from backend.app.db.session import AsyncSessionLocal
 from backend.app.ml.adapter import ml_adapter
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    try:
+        await bootstrap_initial_admin_if_configured()
+    except Exception as exc:
+        logger.warning("Startup admin bootstrap skipped: %s", exc)
     # Verify biometric ML models at startup
     scrfd_ok = ml_adapter.detector.is_available()
     arcface_ok = ml_adapter.recognizer.is_available()

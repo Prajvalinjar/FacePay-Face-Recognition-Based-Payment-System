@@ -1,5 +1,5 @@
 import { redirect } from "next/navigation";
-import { session } from "@/lib/auth/server";
+import { sessionResult } from "@/lib/auth/server";
 import { mockMode } from "@/lib/api/server";
 import { Shell } from "@/components/layout/shell";
 import { Overview } from "@/components/dashboard/overview";
@@ -7,8 +7,9 @@ import { createFixtures } from "@/mocks/fixtures";
 import { overview } from "@/mocks/metrics";
 export const dynamic = "force-dynamic";
 export default async function Home() {
-  const me = await session();
+  const { user: me, backendUnavailable } = await sessionResult();
   if (me) redirect("/" + me.role + "/dashboard");
+  if (backendUnavailable) redirect("/login?unavailable=1");
   if (!mockMode()) redirect("/login");
   return (
     <Shell role="admin" section="dashboard" me={null} mock>

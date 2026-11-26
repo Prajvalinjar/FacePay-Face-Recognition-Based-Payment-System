@@ -283,11 +283,15 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
   if (route === "POST auth/login") {
     const v = loginSchema.parse(body);
     const a = s.accounts.find((x) => x.email === v.email);
-    ensure(
-      a && (await checkPassword(v.password, a.hash)),
-      401,
-      "Email or password is incorrect.",
-    );
+    if (!a || !(await checkPassword(v.password, a.hash))) {
+      throw new ApiError(401, "Invalid email or password", "INVALID_CREDENTIALS");
+    }
+    if (a.status === "Pending") {
+      throw new ApiError(403, "Account is pending administrative approval", "ACCOUNT_PENDING");
+    }
+    if (a.status !== "Active") {
+      throw new ApiError(403, "Account is " + a.status.toLowerCase(), "ACCOUNT_DISABLED");
+    }
     return openSession(s, a);
   }
   if (route === "POST auth/demo") {
