@@ -22,6 +22,9 @@ class Job(BaseModel):
     template_status: Optional[str] = None
     payment_eligible: Optional[bool] = None
     liveness_status: Optional[str] = None
+    accepted_in_batch: Optional[int] = None
+    rejected_in_batch: Optional[int] = None
+    last_rejection: Optional[str] = None
 
 
 class EnrollmentStartRequest(BaseModel):

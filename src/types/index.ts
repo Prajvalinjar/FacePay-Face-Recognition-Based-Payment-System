@@ -77,6 +77,9 @@ export interface Job {
   template_status?: string | null;
   payment_eligible?: boolean | null;
   liveness_status?: string | null;
+  accepted_in_batch?: number | null;
+  rejected_in_batch?: number | null;
+  last_rejection?: string | null;
 }
 export type Outcome = "Matched" | "Unknown" | "Rejected";
 export interface Capture {

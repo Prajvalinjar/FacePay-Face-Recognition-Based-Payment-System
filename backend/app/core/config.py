@@ -69,12 +69,25 @@ class Settings(BaseSettings):
     BIOMETRIC_PAD_THRESHOLD: float = float(os.getenv("BIOMETRIC_PAD_THRESHOLD", "0.65"))
     BIOMETRIC_MODEL_VERSION: str = "insightface_buffalo_s_mbf_v1"
     BIOMETRIC_PREPROCESSING_VERSION: str = "insightface_5pt_align_112_v1"
-    ENROLLMENT_REQUIRED_FRAMES: int = int(os.getenv("ENROLLMENT_REQUIRED_FRAMES", "25"))
-    ENROLLMENT_TIMEOUT_SECONDS: int = int(os.getenv("ENROLLMENT_TIMEOUT_SECONDS", "180"))
+    ENROLLMENT_REQUIRED_FRAMES: int = int(os.getenv("ENROLLMENT_REQUIRED_FRAMES", "12"))
+    ENROLLMENT_TIMEOUT_SECONDS: int = int(os.getenv("ENROLLMENT_TIMEOUT_SECONDS", "300"))
     BIOMETRIC_RETENTION_DAYS: int = int(os.getenv("BIOMETRIC_RETENTION_DAYS", "365"))
     BIOMETRIC_PAYMENT_ENABLED: bool = os.getenv("BIOMETRIC_PAYMENT_ENABLED", "false").lower() == "true"
     AUTOMATIC_WALLET_SETTLEMENT_ENABLED: bool = os.getenv("AUTOMATIC_WALLET_SETTLEMENT_ENABLED", "false").lower() == "true"
     REMOTE_AUTO_ACTIVATE_ELIGIBILITY: bool = os.getenv("REMOTE_AUTO_ACTIVATE_ELIGIBILITY", "false").lower() == "true"
+    # Scoped academic demo convenience: activates valid biometric templates automatically
+    # when consent, identity, quality, liveness/PAD, and duplicate checks pass, while keeping
+    # payment_eligible separately protected (disabled until explicit authorization).
+    # Automatically stays OFF when REAL_MONEY_PAYMENTS_ENABLED=True or PAYMENT_MODE=production.
+    DEMO_AUTO_ACTIVATE_TEMPLATE: bool = Field(
+        default_factory=lambda: (
+            os.getenv(
+                "DEMO_AUTO_ACTIVATE_TEMPLATE",
+                "true" if os.getenv("FACEPAY_DEMO_MODE", "true").strip().lower() == "true" else "false",
+            ).strip().lower()
+            == "true"
+        )
+    )
     EXPOSE_DEV_OTP: bool = Field(
         default_factory=lambda: os.getenv(
             "EXPOSE_DEV_OTP",
@@ -143,6 +156,15 @@ class Settings(BaseSettings):
     CASHFREE_WEBHOOK_URL: str = os.getenv("CASHFREE_WEBHOOK_URL", "")
 
     model_config = SettingsConfigDict(env_file=(".env", ".env.local"), extra="ignore")
+
+    def is_demo_template_auto_activation_enabled(self) -> bool:
+        """True only when explicitly running academic demo/sandbox mode (never real-money production)."""
+        return (
+            bool(self.DEMO_AUTO_ACTIVATE_TEMPLATE)
+            and bool(self.FACEPAY_DEMO_MODE)
+            and not bool(self.REAL_MONEY_PAYMENTS_ENABLED)
+            and self.PAYMENT_MODE != "production"
+        )
 
 
 settings = Settings()

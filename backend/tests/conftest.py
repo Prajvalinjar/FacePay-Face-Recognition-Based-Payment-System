@@ -22,6 +22,7 @@ _PRESERVED_SEED_EMAILS = [
     "store@facepay.local",
     "user@facepay.local",
     "agent@facepay.local",
+    "demo-funding-pool@facepay.internal",
     "admin@palmpass.local",
     "store@palmpass.local",
     "user@palmpass.local",
@@ -32,6 +33,8 @@ _schema_ready = False
 
 
 async def _ensure_test_schema():
+    if "facepay_test" not in str(engine.url):
+        raise RuntimeError(f"Refusing to run test cleanup against non-test DB: {engine.url}")
     global _schema_ready
     if _schema_ready:
         return

@@ -112,6 +112,14 @@ class PresentationAttackDetector:
 
     def _init_models(self):
         """Initialize both MiniFASNet models from PyTorch checkpoints."""
+        # Small (1, 3, 80, 80) PAD CNNs suffer heavy OpenMP barrier overhead when spread
+        # across many CPU worker threads; single-threaded execution gives ~6-8x faster inference.
+        try:
+            configured_threads = max(1, int(os.getenv("FACEPAY_TORCH_THREADS", "1")))
+            torch.set_num_threads(configured_threads)
+        except Exception:
+            pass
+
         v2_loaded = False
         v1se_loaded = False
 

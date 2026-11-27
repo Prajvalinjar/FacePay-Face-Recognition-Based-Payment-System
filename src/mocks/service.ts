@@ -427,6 +427,35 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
     }
     return { data: jobView(job) };
   }
+  if (route === "POST enrollment/batch") {
+    guard(a, ["user"]);
+    const v = z
+      .object({ id: z.string(), captures: z.array(captureSchema).min(1).max(8) })
+      .parse(body);
+    const job = s.jobs[v.id];
+    ensure(job && job.userId === a.id, 404, "Enrollment unavailable.");
+    ensure(
+      job.status === "capturing",
+      409,
+      "Enrollment is already processing.",
+    );
+    let acceptedInBatch = 0;
+    for (const cap of v.captures) {
+      if (job.count >= job.required) break;
+      if (job.samples.includes(cap.sampleId)) continue;
+      job.samples.push(cap.sampleId);
+      job.count++;
+      acceptedInBatch++;
+    }
+    const row = s.records.enrollments.find((r) => r.id === job.id)!;
+    row.detail = job.count + " samples received";
+    if (job.count >= job.required) {
+      job.status = "processing";
+      job.finish = Date.now() + 1000;
+      row.status = "Processing";
+    }
+    return { data: { ...jobView(job), accepted_in_batch: acceptedInBatch, rejected_in_batch: 0 } };
+  }
   if (method === "GET" && path.startsWith("enrollment/status/")) {
     guard(a, ["user"]);
     const job = s.jobs[rowId];

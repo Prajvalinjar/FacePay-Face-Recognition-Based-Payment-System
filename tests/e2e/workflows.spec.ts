@@ -52,12 +52,13 @@ test("enrollment advances after consent and review of three samples", async ({
   ).toBeDisabled();
   await page.getByRole("checkbox").check();
   await page.getByRole("button", { name: "Start enrollment" }).click();
+  await page.getByLabel("Auto-submit stream").uncheck();
   for (let i = 0; i < 3; i++) {
     await page.getByRole("button", { name: "Use simulated sample" }).click();
     await page.getByRole("button", { name: "Submit sample" }).click();
   }
   await expect(
-    page.getByRole("heading", { name: "Enrollment completed" }),
+    page.getByRole("heading", { name: "Face Enrollment Successful" }),
   ).toBeVisible();
 });
 test("scanner permission denial, network failure, retry, match and unknown result", async ({

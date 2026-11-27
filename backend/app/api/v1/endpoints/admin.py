@@ -2,7 +2,7 @@ from typing import List, Optional
 from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, or_, and_
 from pydantic import BaseModel
 
 from backend.app.db.session import get_db
@@ -196,7 +196,15 @@ async def list_pending_biometric_reviews(
         .outerjoin(Enrollment, BiometricTemplate.enrollment_id == Enrollment.id)
     )
     if status_filter != "all":
-        stmt = stmt.where(BiometricTemplate.status == "ReviewRequired")
+        stmt = stmt.where(
+            or_(
+                BiometricTemplate.status == "ReviewRequired",
+                and_(
+                    BiometricTemplate.status == "Active",
+                    User.payment_eligible.is_(False),
+                ),
+            )
+        )
     else:
         stmt = stmt.where(BiometricTemplate.status != "Superseded")
 

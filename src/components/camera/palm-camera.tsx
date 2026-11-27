@@ -321,9 +321,13 @@ export function PalmCamera({
   const lastCaptureTime = useRef(0);
   const isCapturingFrame = useRef(false);
   const stableTicks = useRef(0);
+  const analysisCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const uploadCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const prevSampleLumaRef = useRef<number[] | null>(null);
 
   const release = useCallback(() => {
     seq.current++;
+    prevSampleLumaRef.current = null;
     stream.current?.getTracks().forEach((t) => {
       t.onended = null;
       t.stop();
@@ -558,6 +562,9 @@ export function PalmCamera({
   useEffect(() => {
     if (!live || !ready || !autoMode) return;
 
+    const tickMs = purpose === "payment" ? 250 : 190;
+    const minInterval = purpose === "payment" ? 450 : 210;
+
     const interval = setInterval(() => {
       if (purpose !== "payment" && currentCount >= targetFrames) {
         stop();
@@ -565,7 +572,7 @@ export function PalmCamera({
       }
       if (isCapturingFrame.current) return;
       const now = Date.now();
-      if (now - lastCaptureTime.current < 350) return;
+      if (now - lastCaptureTime.current < minInterval) return;
 
       const v = video.current;
       const track = stream.current?.getVideoTracks()[0];
@@ -573,16 +580,25 @@ export function PalmCamera({
 
       try {
         isCapturingFrame.current = true;
-        const c = document.createElement("canvas");
-        const ratio = Math.min(1, 480 / v.videoWidth);
-        c.width = Math.round(v.videoWidth * ratio);
-        c.height = Math.round(v.videoHeight * ratio);
-        const ctx = c.getContext("2d");
-        if (!ctx) return;
-        ctx.drawImage(v, 0, 0, c.width, c.height);
-        const imgData = ctx.getImageData(0, 0, c.width, c.height);
 
-        const pd = detectFacePresence(imgData.data, c.width, c.height);
+        // Reuse persistent 320px analysis canvas to eliminate mobile GC/allocation stalls
+        if (!analysisCanvasRef.current) {
+          analysisCanvasRef.current = document.createElement("canvas");
+        }
+        const ac = analysisCanvasRef.current;
+        const aRatio = Math.min(1, 320 / v.videoWidth);
+        const aW = Math.max(320, Math.round(v.videoWidth * aRatio));
+        const aH = Math.max(240, Math.round(v.videoHeight * aRatio));
+        if (ac.width !== aW || ac.height !== aH) {
+          ac.width = aW;
+          ac.height = aH;
+        }
+        const actx = ac.getContext("2d", { willReadFrequently: true });
+        if (!actx) return;
+        actx.drawImage(v, 0, 0, aW, aH);
+        const imgData = actx.getImageData(0, 0, aW, aH);
+
+        const pd = detectFacePresence(imgData.data, aW, aH);
         setPalmInFrame(pd.detected);
         setFaceCentered(pd.centered);
 
@@ -594,14 +610,14 @@ export function PalmCamera({
 
         stableTicks.current++;
 
-        const fb = frameFeedback(imgData.data, c.width, c.height);
+        const fb = frameFeedback(imgData.data, aW, aH);
         if (fb) {
           setError(fb);
           setLiveQuality(null);
           return;
         }
 
-        const m = frameMetrics(imgData.data, c.width, c.height);
+        const m = frameMetrics(imgData.data, aW, aH);
         setLiveQuality(m.quality);
         if (m.sharpness < 4.0) {
           setError("Hold the phone steady — image is slightly blurry.");
@@ -609,14 +625,45 @@ export function PalmCamera({
         }
         setError("");
 
-        const minInterval = purpose === "payment" ? 450 : 300;
-        if (now - lastCaptureTime.current < minInterval) return;
+        const requiredStable = pd.centered ? 1 : 2;
+        if (stableTicks.current >= requiredStable && m.quality >= 40) {
+          // Fast client-side delta check avoids uploading frozen duplicate frames over mobile networks
+          const px = imgData.data;
+          const step = Math.max(4, Math.floor(px.length / 256)) & ~3;
+          const sampleVec: number[] = [];
+          for (let i = 0; i < px.length; i += step) {
+            sampleVec.push(px[i + 1]);
+          }
+          if (purpose !== "payment" && prevSampleLumaRef.current && prevSampleLumaRef.current.length === sampleVec.length) {
+            let diffSum = 0;
+            for (let i = 0; i < sampleVec.length; i++) {
+              diffSum += Math.abs(sampleVec[i] - prevSampleLumaRef.current[i]);
+            }
+            if (diffSum / sampleVec.length < 0.9) {
+              return;
+            }
+          }
+          prevSampleLumaRef.current = sampleVec;
 
-        if (stableTicks.current >= 2 && m.quality >= 40) {
+          if (!uploadCanvasRef.current) {
+            uploadCanvasRef.current = document.createElement("canvas");
+          }
+          const uc = uploadCanvasRef.current;
+          const uRatio = Math.min(1, 400 / v.videoWidth);
+          const uW = Math.round(v.videoWidth * uRatio);
+          const uH = Math.round(v.videoHeight * uRatio);
+          if (uc.width !== uW || uc.height !== uH) {
+            uc.width = uW;
+            uc.height = uH;
+          }
+          const uctx = uc.getContext("2d");
+          if (!uctx) return;
+          uctx.drawImage(v, 0, 0, uW, uH);
+
           lastCaptureTime.current = now;
-          const image = c.toDataURL("image/jpeg", 0.74);
+          const image = uc.toDataURL("image/jpeg", 0.72);
           setFlashActive(true);
-          setTimeout(() => setFlashActive(false), 150);
+          setTimeout(() => setFlashActive(false), 120);
 
           onCapture({
             source: "browser-rgb",
@@ -630,7 +677,7 @@ export function PalmCamera({
       } finally {
         isCapturingFrame.current = false;
       }
-    }, 250);
+    }, tickMs);
 
     return () => clearInterval(interval);
   }, [live, ready, autoMode, currentCount, targetFrames, onCapture, stop, purpose]);

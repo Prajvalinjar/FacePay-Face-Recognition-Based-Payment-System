@@ -66,6 +66,9 @@ const job = z.object({
   template_status: z.string().nullish(),
   payment_eligible: z.boolean().nullish(),
   liveness_status: z.string().nullish(),
+  accepted_in_batch: z.number().int().nonnegative().nullish(),
+  rejected_in_batch: z.number().int().nonnegative().nullish(),
+  last_rejection: z.string().nullish(),
 });
 const identified = item
   .extend({

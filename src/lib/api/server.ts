@@ -21,10 +21,23 @@ export async function callService(call: Call): Promise<Reply> {
   }
   if (call.path === "auth/demo" || call.path.startsWith("preview/"))
     throw new ApiError(404, "Demo mode is disabled.");
+  const hasBatchFixture =
+    call.body &&
+    typeof call.body === "object" &&
+    "captures" in call.body &&
+    Array.isArray(call.body.captures) &&
+    call.body.captures.some(
+      (c: unknown) =>
+        c !== null &&
+        typeof c === "object" &&
+        "source" in c &&
+        (c as { source?: unknown }).source === "fixture",
+    );
   if (
     call.body &&
     typeof call.body === "object" &&
     ("scenario" in call.body ||
+      hasBatchFixture ||
       ("capture" in call.body &&
         call.body.capture &&
         typeof call.body.capture === "object" &&
@@ -54,7 +67,7 @@ export async function callService(call: Call): Promise<Reply> {
       body: call.body === undefined ? undefined : JSON.stringify(call.body),
       cache: "no-store",
       redirect: "error",
-      signal: AbortSignal.timeout(25000),
+      signal: AbortSignal.timeout(30000),
     });
   } catch (error) {
     console.error(`[FACEPAY-ROUTER ERROR] [request_id=${call.requestId ?? "none"}] Failed connecting to FastAPI at ${fastapiBase}:`, error);

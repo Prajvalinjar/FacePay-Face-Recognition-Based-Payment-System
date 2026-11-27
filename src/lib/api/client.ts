@@ -15,6 +15,7 @@ async function request<T>(
   path: string,
   method = "GET",
   body?: unknown,
+  timeoutMs = 20000,
 ): Promise<T> {
   const requestId =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -30,7 +31,7 @@ async function request<T>(
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (e) {
     throw new ApiError(
@@ -98,24 +99,49 @@ export const api = {
       id ? "PATCH" : "POST",
       body,
     ),
-  start: (consent: boolean, scenario?: string, handDesignation?: string, captureChannel?: string) =>
-    request<Job>("enrollment/start", "POST", {
-      consent,
-      hand_designation: handDesignation || "Frontal",
-      required_samples: 25,
-      capture_channel: captureChannel || "mobile_browser",
-      ...(scenario ? { scenario } : {}),
-    }),
+  start: (
+    consent: boolean,
+    scenario?: string,
+    handDesignation?: string,
+    captureChannel?: string,
+    requiredSamples?: number,
+  ) =>
+    request<Job>(
+      "enrollment/start",
+      "POST",
+      {
+        consent,
+        hand_designation: handDesignation || "Frontal",
+        capture_channel: captureChannel || "mobile_browser",
+        ...(typeof requiredSamples === "number" ? { required_samples: requiredSamples } : {}),
+        ...(scenario ? { scenario } : {}),
+      },
+      30000,
+    ),
   capture: (id: string, capture: Capture, challengeNonce?: string) =>
-    request<Job>("enrollment/capture", "POST", {
-      id,
-      capture,
-      ...(challengeNonce ? { challenge_nonce: challengeNonce } : {}),
-    }),
+    request<Job>(
+      "enrollment/capture",
+      "POST",
+      {
+        id,
+        capture,
+        ...(challengeNonce ? { challenge_nonce: challengeNonce } : {}),
+      },
+      30000,
+    ),
   cancelEnrollment: (id: string) =>
     request<Job>("enrollment/cancel", "POST", { id }),
-  batchEnrollment: (id: string, captures: Capture[]) =>
-    request<Job>("enrollment/batch", "POST", { id, captures }),
+  batchEnrollment: (id: string, captures: Capture[], challengeNonce?: string) =>
+    request<Job>(
+      "enrollment/batch",
+      "POST",
+      {
+        id,
+        captures,
+        ...(challengeNonce ? { challenge_nonce: challengeNonce } : {}),
+      },
+      30000,
+    ),
   status: (id: string) =>
     request<Job>("enrollment/status/" + encodeURIComponent(id)),
   identify: (deviceId: string, capture: Capture, scenario?: string) =>

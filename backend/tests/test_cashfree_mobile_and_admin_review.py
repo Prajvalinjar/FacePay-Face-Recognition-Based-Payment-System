@@ -249,7 +249,8 @@ async def test_cashfree_sandbox_checkout_verify_webhook_idempotency(monkeypatch)
 
 
 @pytest.mark.anyio
-async def test_admin_enrollment_review_workflow_and_security_gates():
+async def test_admin_enrollment_review_workflow_and_security_gates(monkeypatch):
+    monkeypatch.setattr(settings, "DEMO_AUTO_ACTIVATE_TEMPLATE", False)
     rate_limiter.reset()
     transport = ASGITransport(app=app)
     suffix = uuid.uuid4().hex[:8]
