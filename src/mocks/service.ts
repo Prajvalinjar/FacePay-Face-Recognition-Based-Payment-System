@@ -762,21 +762,21 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
       },
     };
   }
-  if (path.startsWith("merchant/payments/") && (path.endsWith("/authorize") || path.endsWith("/customer-consent") || path.endsWith("/cancel"))) {
-    guard(a, ["store", "admin", "user"]);
+  if (path.startsWith("merchant/payments/") && path.endsWith("/authorize")) {
+    guard(a, ["user"]);
     const sessId = path.split("/")[2];
     const receiptNum = "RCP-" + new Date().toISOString().slice(0, 10).replace(/-/g, "") + "-001";
     const customerId =
-      ((body as Record<string, unknown> | undefined)?.customer_user_id as string) || "USR-01";
-    const member = s.records.users.find((u) => u.id === customerId);
+      ((body as Record<string, unknown> | undefined)?.customer_user_id as string) || a.id;
+    const member = s.records.users.find((u) => u.id === customerId) || a;
     return {
       data: {
         id: sessId,
         store_id: "STR-101",
         device_id: "DEV-101",
-        merchant_user_id: a.id,
-        customer_user_id: member?.id || "USR-01",
-        customer_name: member?.name || "Enrolled Customer",
+        merchant_user_id: "USR-02",
+        customer_user_id: member.id,
+        customer_name: member.name,
         amount_paise: 25000,
         amount_rupees: 250.0,
         status: "SUCCEEDED",
@@ -784,11 +784,29 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
           id: "RCP-" + crypto.randomUUID().slice(0, 8).toUpperCase(),
           receipt_number: receiptNum,
           merchant_name: "Central Market",
-          customer_name: member?.name || "Enrolled Customer",
+          customer_name: member.name,
           amount_paise: 25000,
           amount_rupees: 250.0,
           timestamp: stamp(),
         },
+        expires_at: new Date(Date.now() + 120000).toISOString(),
+        created_at: stamp(),
+      },
+    };
+  }
+  if (path.startsWith("merchant/payments/") && path.endsWith("/cancel")) {
+    guard(a, ["store", "admin"]);
+    const sessId = path.split("/")[2];
+    return {
+      data: {
+        id: sessId,
+        store_id: "STR-101",
+        device_id: "DEV-101",
+        merchant_user_id: a.id,
+        amount_paise: 25000,
+        amount_rupees: 250.0,
+        status: "CANCELLED",
+        failure_reason: "Checkout session cancelled before authorization",
         expires_at: new Date(Date.now() + 120000).toISOString(),
         created_at: stamp(),
       },

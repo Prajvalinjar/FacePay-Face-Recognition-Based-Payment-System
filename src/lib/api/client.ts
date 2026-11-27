@@ -266,6 +266,7 @@ export const api = {
     opts?: {
       expected_amount_paise?: number;
       expected_merchant_id?: string;
+      expected_store_id?: string;
       idempotency_key?: string;
     },
   ) =>
@@ -282,26 +283,13 @@ export const api = {
         ...(opts?.expected_merchant_id !== undefined
           ? { expected_merchant_id: opts.expected_merchant_id }
           : {}),
+        ...(opts?.expected_store_id !== undefined
+          ? { expected_store_id: opts.expected_store_id }
+          : {}),
         ...(opts?.idempotency_key !== undefined
           ? { idempotency_key: opts.idempotency_key }
           : {}),
       },
-    ),
-  customerConsent: (
-    session_id: string,
-    body: {
-      confirmed: boolean;
-      password: string;
-      email?: string;
-      expected_amount_paise: number;
-      expected_merchant_id?: string;
-      idempotency_key?: string;
-    },
-  ) =>
-    request<import("@/types").PaymentSession>(
-      `merchant/payments/${encodeURIComponent(session_id)}/customer-consent`,
-      "POST",
-      body,
     ),
   cancelPayment: (session_id: string) =>
     request<import("@/types").PaymentSession>(

@@ -88,6 +88,7 @@ export function Shell({
         {
           expected_amount_paise: input.item.amount_paise,
           expected_merchant_id: input.item.merchant_user_id,
+          expected_store_id: input.item.store_id,
           idempotency_key: input.idempotencyKey,
         },
       ),
@@ -639,7 +640,10 @@ export function Shell({
                         Pay ₹{item.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2 })} to {item.store_name}
                       </strong>
                       <span style={{ fontSize: "0.78rem", color: "#475569", fontFamily: "monospace" }}>
-                        Session: {item.session_id} · Terminal: {item.device_id}
+                        Session: {item.session_id} · Store: {item.store_id} · Terminal: {item.device_id}
+                      </span>
+                      <span style={{ fontSize: "0.74rem", color: "#64748b" }}>
+                        Expires: {new Date(item.token_expires_at || item.expires_at).toLocaleTimeString()}
                       </span>
                     </div>
                     <div style={{ display: "flex", gap: "0.6rem", flexWrap: "wrap" }}>

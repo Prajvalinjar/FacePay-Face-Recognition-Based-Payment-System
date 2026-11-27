@@ -26,17 +26,7 @@ class PaymentAuthorizeRequest(BaseModel):
     capture_auth_token: Optional[str] = None
     expected_amount_paise: Optional[int] = Field(default=None, gt=0)
     expected_merchant_id: Optional[str] = None
-    idempotency_key: Optional[str] = Field(default=None, max_length=64)
-
-
-class CustomerConsentRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    confirmed: bool = True
-    password: str = Field(..., min_length=1, max_length=128)
-    email: Optional[str] = None
-    expected_amount_paise: int = Field(..., gt=0)
-    expected_merchant_id: Optional[str] = None
+    expected_store_id: Optional[str] = None
     idempotency_key: Optional[str] = Field(default=None, max_length=64)
 
 

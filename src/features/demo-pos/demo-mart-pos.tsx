@@ -10,7 +10,6 @@ import {
   CreditCard,
   FileText,
   History,
-  KeyRound,
   Landmark,
   LockKeyhole,
   Minus,
@@ -89,9 +88,6 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [error, setError] = useState("");
-  const [customerConfirmed, setCustomerConfirmed] = useState(false);
-  const [customerPassword, setCustomerPassword] = useState("");
-  const [showKioskConsent, setShowKioskConsent] = useState(false);
   const [history, setHistory] = useState<MerchantTransactionRecord[]>([]);
   const [invoices, setInvoices] = useState<POSInvoice[]>([]);
   const [historyError, setHistoryError] = useState("");
@@ -195,17 +191,13 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
       setSession(latest);
       if (latest.status === "SUCCEEDED") {
         setPhase("success");
-        setCustomerPassword("");
-        setCustomerConfirmed(false);
         void loadHistory();
       } else if (latest.status === "CANCELLED") {
         setPhase("cancelled");
-        setCustomerPassword("");
         void loadHistory();
       } else if (latest.status === "FAILED" || latest.status === "EXPIRED") {
         setPhase("failure");
         setError(latest.failure_reason || `FacePay session ${latest.status.toLowerCase()}.`);
-        setCustomerPassword("");
         void loadHistory();
       }
     },
@@ -225,7 +217,7 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
           syncPaymentUpdate(latest);
         }
       } catch {
-        // Keep waiting quietly; explicit errors appear if user triggers consent/cancel.
+        // Keep waiting quietly; explicit errors appear if session fails or is cancelled.
       }
     };
 
@@ -285,9 +277,6 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
         totalPaise: serverInvoice.total_paise,
       });
       setSession(created);
-      setCustomerConfirmed(false);
-      setCustomerPassword("");
-      setShowKioskConsent(false);
       setPhase("scan");
     } catch (e) {
       setError(messageFrom(e));
@@ -306,8 +295,6 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
         .then((result) => {
           setSession(result);
           if (result.status === "AWAITING_AUTHORIZATION") {
-            setCustomerConfirmed(false);
-            setCustomerPassword("");
             setPhase("confirm");
             setFeedback("");
           } else if (result.status === "SUCCEEDED") {
@@ -338,37 +325,6 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
     },
     [session, phase, loadHistory],
   );
-
-  const submitKioskCustomerConsent = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!session || phase !== "confirm" || busy || !customerConfirmed || !customerPassword.trim()) return;
-    setBusy(true);
-    setError("");
-    const idempotencyKey = `POS-K-${session.id}-${crypto.randomUUID().slice(0, 8)}`;
-    try {
-      const result = await api.customerConsent(session.id, {
-        confirmed: true,
-        password: customerPassword,
-        expected_amount_paise: session.amount_paise,
-        expected_merchant_id: session.merchant_user_id,
-        idempotency_key: idempotencyKey,
-      });
-      syncPaymentUpdate(result);
-    } catch (err) {
-      setError(messageFrom(err));
-      try {
-        const latest = await api.getPayment(session.id);
-        if (latest.status !== "AWAITING_AUTHORIZATION") {
-          syncPaymentUpdate(latest);
-        }
-      } catch {
-        // Keep current error displayed
-      }
-    } finally {
-      setCustomerPassword("");
-      setBusy(false);
-    }
-  };
 
   const cancelActiveCheckout = async () => {
     if (!session || busy) return;
@@ -401,7 +357,6 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
     setPhase("idle");
     setFeedback("");
     setError("");
-    setCustomerPassword("");
   };
 
   const nextBill = () => {
@@ -413,9 +368,6 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
     setPhase("idle");
     setFeedback("");
     setError("");
-    setCustomerPassword("");
-    setCustomerConfirmed(false);
-    setShowKioskConsent(false);
     setPaymentChoice("facepay");
     setTab("billing");
   };
@@ -870,9 +822,10 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
                   <Clock3 size={14} /> Waiting for {session.customer_name || "customer"}&apos;s approval…
                 </div>
                 <p className={styles.modalLead}>
-                  Ask <strong>{session.customer_name}</strong> to tap{" "}
-                  <strong>Approve &amp; Pay</strong> on their signed-in FacePay account (
-                  <code>/user/dashboard</code>). The cashier cannot approve on the customer&apos;s behalf.
+                  Ask <strong>{session.customer_name}</strong> to sign in on their own FacePay device
+                  (<code>/user/dashboard</code>) and review &amp; tap <strong>Approve &amp; Pay</strong>{" "}
+                  for this exact store and amount. Cashier password fallback is disabled; the terminal
+                  automatically completes once the customer confirms.
                 </p>
                 <div className={styles.reviewBox}>
                   <div>
@@ -892,56 +845,6 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
                     <strong>{session.id}</strong>
                   </div>
                 </div>
-
-                <div style={{ marginTop: "12px" }}>
-                  <button
-                    type="button"
-                    className={styles.textButton}
-                    onClick={() => setShowKioskConsent((v) => !v)}
-                  >
-                    <KeyRound size={14} style={{ display: "inline", marginRight: "6px" }} />
-                    {showKioskConsent
-                      ? "Hide single-device customer consent"
-                      : "Customer doesn't have their phone? Verify FacePay password here (Demo)"}
-                  </button>
-                </div>
-
-                {showKioskConsent && (
-                  <form className={styles.kioskBox} onSubmit={(e) => void submitKioskCustomerConsent(e)}>
-                    <label className={styles.consent}>
-                      <input
-                        type="checkbox"
-                        checked={customerConfirmed}
-                        onChange={(e) => setCustomerConfirmed(e.target.checked)}
-                      />
-                      <span>
-                        <strong>Customer confirmation</strong>
-                        <small>
-                          The customer has reviewed {money(session.amount_paise)} and personally enters their
-                          FacePay demo account password below (never enter real bank PINs or UPI passwords).
-                        </small>
-                      </span>
-                    </label>
-                    <label>
-                      <span>{session.customer_name || "Customer"}&apos;s FacePay demo password</span>
-                      <input
-                        type="password"
-                        autoComplete="off"
-                        value={customerPassword}
-                        onChange={(e) => setCustomerPassword(e.target.value)}
-                        placeholder="Enter customer FacePay password"
-                        required
-                      />
-                    </label>
-                    <button
-                      className={styles.payButton}
-                      disabled={!customerConfirmed || !customerPassword.trim() || busy}
-                      type="submit"
-                    >
-                      {busy ? "Verifying & settling…" : `Customer approves ${money(session.amount_paise)}`}
-                    </button>
-                  </form>
-                )}
 
                 {error && <p className={styles.errorMessage}>{error}</p>}
                 <div className={styles.modalActions} style={{ gridTemplateColumns: "1fr" }}>

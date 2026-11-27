@@ -22,13 +22,20 @@ def compute_customer_approval_proof(payment: PaymentSession) -> str:
     - matched customer user ID,
     - destination merchant & store ID,
     - exact immutable amount in paise,
+    - exact token & session UTC expiry timestamps,
     - single-use server-side capture_auth_token seed.
     """
     seed = payment.capture_auth_token or ""
     cust = payment.customer_user_id or ""
+    token_exp_ts = (
+        int(ensure_utc(payment.auth_token_expires_at).replace(microsecond=0).timestamp())
+        if payment.auth_token_expires_at
+        else 0
+    )
+    sess_exp_ts = int(ensure_utc(payment.expires_at).replace(microsecond=0).timestamp())
     payload = (
         f"cust-approve:{payment.id}:{cust}:{payment.merchant_user_id}:"
-        f"{payment.store_id}:{payment.amount_paise}:{seed}"
+        f"{payment.store_id}:{payment.amount_paise}:{token_exp_ts}:{sess_exp_ts}:{seed}"
     )
     return hmac.new(
         settings.SECRET_KEY.encode("utf-8"),

@@ -20,7 +20,6 @@ from backend.app.core.payment_auth import (
 )
 from backend.app.core.pos_catalog import DEMOMART_CATALOG, calculate_pos_invoice_lines
 from backend.app.core.rate_limit import client_identifier, rate_limiter
-from backend.app.core.security import verify_password
 from backend.app.db.models.audit import AuditLog, PaymentAuditLog
 from backend.app.db.models.biometric import BiometricTemplate
 from backend.app.db.models.identification import IdentificationLog
@@ -33,7 +32,6 @@ from backend.app.db.models.wallet import Wallet
 from backend.app.db.session import get_db
 from backend.app.ml.adapter import ml_adapter
 from backend.app.schemas.payment import (
-    CustomerConsentRequest,
     POSCatalogItemResponse,
     POSCheckoutCreateResponse,
     POSInvoiceCreateRequest,
@@ -407,6 +405,7 @@ async def _settle_payment_atomically(
     require_challenge_proof: bool,
     expected_amount_paise: Optional[int],
     expected_merchant_id: Optional[str],
+    expected_store_id: Optional[str],
     idempotency_key: Optional[str],
     auth_reason: str,
     db: AsyncSession,
@@ -463,7 +462,7 @@ async def _settle_payment_atomically(
             },
         )
 
-    if ensure_utc(payment.expires_at) < now:
+    if ensure_utc(payment.expires_at) <= now:
         await db.execute(
             update(PaymentSession)
             .where(PaymentSession.id == payment.id, PaymentSession.status == "AWAITING_AUTHORIZATION")
@@ -500,6 +499,27 @@ async def _settle_payment_atomically(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"code": "MERCHANT_MISMATCH", "message": "Merchant identifier does not match payment session."},
+        )
+    if expected_store_id is not None and expected_store_id != payment.store_id:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "STORE_MISMATCH", "message": "Store identifier does not match payment session."},
+        )
+
+    active_store = await db.get(Store, payment.store_id)
+    active_device = await db.get(Device, payment.device_id)
+    if (
+        not active_store
+        or (active_store.status or "").lower() != "active"
+        or not active_device
+        or (active_device.status or "").lower() != "active"
+        or active_device.store_id != active_store.id
+    ):
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "TERMINAL_UNAVAILABLE", "message": "Merchant store or terminal device is no longer active."},
         )
 
     if require_challenge_proof:
@@ -1594,6 +1614,21 @@ async def authorize_payment_by_customer(
         )
 
     if not req.confirmed:
+        if req.expected_amount_paise is not None and req.expected_amount_paise != payment.amount_paise:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "AMOUNT_MISMATCH", "message": "Decline amount does not match payment session."},
+            )
+        if req.expected_merchant_id is not None and req.expected_merchant_id != payment.merchant_user_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "MERCHANT_MISMATCH", "message": "Decline merchant ID does not match payment session."},
+            )
+        if req.expected_store_id is not None and req.expected_store_id != payment.store_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "STORE_MISMATCH", "message": "Decline store ID does not match payment session."},
+            )
         # If token provided on decline, ensure it is valid; allow authenticated customer decline from their own device.
         if req.capture_auth_token and payment.capture_auth_token:
             expected_proof = compute_customer_approval_proof(payment)
@@ -1621,6 +1656,7 @@ async def authorize_payment_by_customer(
         require_challenge_proof=True,
         expected_amount_paise=req.expected_amount_paise,
         expected_merchant_id=req.expected_merchant_id,
+        expected_store_id=req.expected_store_id,
         idempotency_key=req.idempotency_key,
         auth_reason="Payment explicitly authorized from authenticated customer session",
         db=db,
@@ -1630,103 +1666,35 @@ async def authorize_payment_by_customer(
 @router.post("/payments/{session_id}/customer-consent", response_model=PaymentSessionResponse)
 async def customer_credential_consent_at_kiosk(
     session_id: str,
-    req: CustomerConsentRequest,
-    request: Request,
-    current_user: User = Depends(require_role(["store", "admin", "user"])),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Single-device DemoMart / POS kiosk consent path: verifies the matched customer's
-    FacePay account password (Argon2id hash of payment.customer_user_id) and bound amount/merchant
-    directly on the backend without replacing the merchant's browser cookie.
+    Disabled cashier-terminal customer password consent fallback.
+    Public and POS checkouts strictly require the customer's own authenticated FacePay session
+    via /wallet/pending-approvals and POST /merchant/payments/{session_id}/authorize.
     """
-    rate_limiter.check("payment_cust_consent", f"{session_id}:{client_identifier(request)}", 5, 120)
-
     payment = await db.get(PaymentSession, session_id)
-    if not payment:
-        raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": "Payment session not found"})
-
-    store = await db.get(Store, payment.store_id)
-    _assert_session_participant(payment, current_user, store)
-
-    if not payment.customer_user_id:
-        raise HTTPException(status_code=400, detail={"code": "NO_CUSTOMER_MATCHED", "message": "No customer matched for this session."})
-
-    customer = await db.get(User, payment.customer_user_id)
-    if not customer or customer.status != "active":
-        raise HTTPException(status_code=403, detail={"code": "CUSTOMER_INACTIVE", "message": "Customer account is not active."})
-
-    if req.email:
-        supplied = req.email.strip().lower()
-        acct = customer.email.strip().lower()
-        alt = acct.replace("@facepay.local", "@palmpass.local") if "@facepay.local" in acct else acct.replace("@palmpass.local", "@facepay.local")
-        if supplied not in (acct, alt):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"code": "CUSTOMER_IDENTITY_MISMATCH", "message": "Supplied email does not match the scanned customer account."},
-            )
-
-    if not verify_password(req.password, customer.password_hash):
+    if payment:
         db.add(
             PaymentAuditLog(
                 payment_session_id=payment.id,
                 actor_id=current_user.id,
                 previous_state=payment.status,
                 new_state=payment.status,
-                reason="Failed kiosk customer password verification. Wallet not debited.",
-            )
-        )
-        db.add(
-            AuditLog(
-                actor_id=current_user.id,
-                action="payment.customer_consent_failed",
-                resource_type="payment_session",
-                resource_id=payment.id,
-                details={"matched_customer_id": customer.id},
+                reason="Blocked disabled cashier-terminal /customer-consent attempt. Customer session required.",
             )
         )
         await db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail={"code": "INVALID_CUSTOMER_CREDENTIALS", "message": "Incorrect FacePay customer password. No funds moved."},
-        )
-
-    customer_id_val = customer.id
-    db.add(
-        AuditLog(
-            actor_id=customer_id_val,
-            action="payment.customer_credential_verified",
-            resource_type="payment_session",
-            resource_id=payment.id,
-            details={"amount_paise": payment.amount_paise, "store_id": payment.store_id},
-        )
-    )
-    await db.commit()
-
-    if not req.confirmed:
-        await _begin_serialized_sqlite_if_needed(db)
-        locked = (await db.execute(_select_session_stmt(session_id, db, for_update=True))).scalar_one_or_none()
-        if not locked:
-            await db.rollback()
-            raise HTTPException(status_code=404, detail="Payment session not found")
-        return await _decline_payment_session(
-            locked,
-            customer_id_val,
-            "Customer explicitly declined checkout via verified kiosk consent",
-            db,
-        )
-
-    proof, _ = await ensure_customer_approval_challenge(payment, db)
-    return await _settle_payment_atomically(
-        session_id=session_id,
-        authorizer_user_id=customer_id_val,
-        approval_proof=proof,
-        require_challenge_proof=True,
-        expected_amount_paise=req.expected_amount_paise,
-        expected_merchant_id=req.expected_merchant_id,
-        idempotency_key=req.idempotency_key,
-        auth_reason="Payment explicitly authorized by customer credential verification at POS",
-        db=db,
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={
+            "code": "CUSTOMER_SESSION_REQUIRED",
+            "message": (
+                "Cashier-terminal customer password fallback is disabled for checkout security. "
+                "The customer must approve this exact transaction from their own authenticated FacePay session."
+            ),
+        },
     )
 
 

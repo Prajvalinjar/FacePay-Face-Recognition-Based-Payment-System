@@ -31,8 +31,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   const [orderId, setOrderId] = useState<string>("DMART-2026-00128");
   const [itemNote, setItemNote] = useState<string>("D-Mart Retail Purchase");
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
-  const [customerPassword, setCustomerPassword] = useState<string>("");
-  const [consentError, setConsentError] = useState<string | null>(null);
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const [session, setSession] = useState<PaymentSession | null>(null);
   const [countdown, setCountdown] = useState<number>(15);
   const [liveHint, setLiveHint] = useState<string | null>(null);
@@ -165,29 +164,16 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     return () => clearInterval(poll);
   }, [session?.id, session?.status, queryClient]);
 
-  const authorizeMutation = useMutation({
-    mutationFn: (payload: { confirmed: boolean; password?: string }) => {
-      if (!payload.confirmed) {
-        return api.cancelPayment(session!.id);
-      }
-      return api.customerConsent(session!.id, {
-        confirmed: true,
-        password: payload.password || "",
-        expected_amount_paise: session!.amount_paise,
-        expected_merchant_id: session!.merchant_user_id,
-        idempotency_key: `TERM-K-${session!.id}-${crypto.randomUUID().slice(0, 8)}`,
-      });
-    },
+  const cancelMutation = useMutation({
+    mutationFn: () => api.cancelPayment(session!.id),
     onSuccess: (data) => {
-      setConsentError(null);
-      setCustomerPassword("");
+      setCancelError(null);
       setSession(data);
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["records"] });
     },
     onError: (err: unknown) => {
-      setCustomerPassword("");
-      setConsentError(err instanceof Error ? err.message : "Customer verification failed.");
+      setCancelError(err instanceof Error ? err.message : "Could not cancel checkout session.");
     },
   });
 
@@ -202,9 +188,10 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     setSession(null);
     setCountdown(15);
     setLiveHint(null);
+    setCancelError(null);
     createPaymentMutation.reset();
     scanMutation.reset();
-    authorizeMutation.reset();
+    cancelMutation.reset();
   }
 
   function handleRetryScan() {
@@ -521,41 +508,24 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
 
             <div style={{ padding: "1rem", background: "#f8fafc", borderRadius: "0.75rem", border: "1px solid #e2e8f0", maxWidth: "480px", margin: "1rem auto 1.25rem", fontSize: "0.875rem", color: "#475569" }}>
               <ShieldCheck style={{ width: "1.25rem", height: "1.25rem", color: "#14b8a6", display: "inline-block", verticalAlign: "middle", marginRight: "0.5rem" }} />
-              <strong>Customer Authorization Required:</strong> Biometric scan only identified the customer. Ask the customer to tap <strong>Approve &amp; Pay</strong> on their FacePay account (<code>/user/dashboard</code>), or verify their FacePay demo password below.
+              <strong>Customer Session Authorization Required:</strong> Biometric scan only identified the customer. Ask the customer to review this exact store &amp; amount and tap <strong>Approve &amp; Pay</strong> in their own signed-in FacePay session (<code>/user/dashboard</code>).
             </div>
 
-            {consentError && (
+            {cancelError && (
               <p style={{ color: "#dc2626", fontSize: "0.85rem", fontWeight: 600, marginBottom: "0.75rem" }}>
-                {consentError}
+                {cancelError}
               </p>
             )}
 
-            <div style={{ maxWidth: "420px", margin: "0 auto", display: "grid", gap: "0.75rem" }}>
-              <input
-                type="password"
-                autoComplete="off"
-                placeholder="Customer FacePay demo password (for single-device checkout)"
-                value={customerPassword}
-                onChange={(e) => setCustomerPassword(e.target.value)}
-                style={{ width: "100%", padding: "0.7rem 0.9rem", borderRadius: "0.5rem", border: "1px solid #cbd5e1", fontSize: "0.9rem" }}
-              />
-              <div style={{ display: "flex", gap: "1rem", justifyContent: "center" }}>
-                <Button
-                  onClick={() => authorizeMutation.mutate({ confirmed: true, password: customerPassword })}
-                  disabled={authorizeMutation.isPending || !customerPassword.trim()}
-                  style={{ flex: 1, padding: "0.85rem", fontSize: "1rem" }}
-                >
-                  {authorizeMutation.isPending ? "Verifying & Settling..." : "Verify Password & Pay"}
-                </Button>
-                <Button
-                  variant="outline"
-                  onClick={() => authorizeMutation.mutate({ confirmed: false })}
-                  disabled={authorizeMutation.isPending}
-                  style={{ flex: 1 }}
-                >
-                  Cancel Checkout
-                </Button>
-              </div>
+            <div style={{ maxWidth: "360px", margin: "0 auto", display: "flex", gap: "1rem", justifyContent: "center" }}>
+              <Button
+                variant="outline"
+                onClick={() => cancelMutation.mutate()}
+                disabled={cancelMutation.isPending}
+                style={{ flex: 1 }}
+              >
+                {cancelMutation.isPending ? "Cancelling..." : "Cancel Checkout"}
+              </Button>
             </div>
           </div>
         )}

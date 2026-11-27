@@ -1,0 +1,283 @@
+import asyncio
+import base64
+import os
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import cv2
+import numpy as np
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+
+from backend.app.api.v1.endpoints.merchant import _is_postgres
+from backend.app.core.rate_limit import rate_limiter
+from backend.app.core.security import hash_password
+from backend.app.db.models import (
+    BiometricTemplate,
+    Device,
+    LedgerEntry,
+    LedgerTransaction,
+    POSInvoice,
+    PaymentSession,
+    Receipt,
+    Store,
+    User,
+    Wallet,
+)
+from backend.app.db.session import AsyncSessionLocal
+from backend.app.main import app
+from backend.app.ml.adapter import ml_adapter
+
+IS_ISOLATED_PG = bool(os.environ.get("FACEPAY_ISOLATED_PG_TEST_URL", "").strip())
+
+
+def _dummy_b64(seed: int = 202) -> str:
+    rng = np.random.default_rng(seed)
+    img = rng.integers(45, 220, (128, 128, 3), dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", img)
+    assert ok
+    return "data:image/jpeg;base64," + base64.b64encode(buf).decode("ascii")
+
+
+async def _seed_pg_env(sfx: str, *, customer_balance_paise: int = 50_000):
+    async with AsyncSessionLocal() as db:
+        m = User(
+            id=f"PG-M-{sfx}",
+            name="PG DemoMart Merchant",
+            email=f"pgm.{sfx}@facepay.local",
+            password_hash=hash_password("MerchantPg#2026"),
+            role="store",
+            status="active",
+        )
+        c = User(
+            id=f"PG-C-{sfx}",
+            name="PG Customer",
+            email=f"pgc.{sfx}@facepay.local",
+            password_hash=hash_password("CustomerPg#2026"),
+            role="user",
+            status="active",
+            email_verified=True,
+            phone_verified=True,
+            payment_eligible=True,
+        )
+        store = Store(id=f"PG-S-{sfx}", name="DemoMart PG Store", owner_id=m.id, status="active")
+        dev = Device(id=f"PG-D-{sfx}", store_id=store.id, name="PG Counter 1", status="active")
+        mw = Wallet(id=f"PG-WM-{sfx}", user_id=m.id, balance_paise=0, wallet_type="merchant", status="active")
+        cw = Wallet(
+            id=f"PG-WC-{sfx}",
+            user_id=c.id,
+            balance_paise=customer_balance_paise,
+            wallet_type="customer",
+            status="active",
+        )
+        tpl = BiometricTemplate(
+            id=f"PG-T-{sfx}",
+            user_id=c.id,
+            modality="face",
+            template_data="pg-test-enc",
+            version=1,
+            status="Active",
+            model_version="insightface_buffalo_s_mbf_v1",
+            preprocessing_version="insightface_5pt_align_112_v1",
+        )
+        db.add_all([m, c, store, dev, mw, cw, tpl])
+        await db.commit()
+    return {
+        "m_id": m.id,
+        "m_email": m.email,
+        "c_id": c.id,
+        "c_email": c.email,
+        "store_id": store.id,
+        "dev_id": dev.id,
+        "mw_id": mw.id,
+        "cw_id": cw.id,
+    }
+
+
+@pytest.mark.skipif(not IS_ISOLATED_PG, reason="Isolated local PostgreSQL server (FACEPAY_ISOLATED_PG_TEST_URL) not active")
+@pytest.mark.anyio
+async def test_postgres_concurrency_races_and_constraints(monkeypatch):
+    """
+    Executes true asyncpg PostgreSQL concurrency races using SELECT ... FOR UPDATE on
+    payment_sessions and deterministic sorted wallets.id ASC row locking:
+    1. Simultaneous double confirmation (4 concurrent /authorize calls on same session).
+    2. Concurrent overspending across 3 competing AWAITING_AUTHORIZATION sessions against ₹500 wallet.
+    3. Repeated simultaneous confirmation-vs-cancellation races.
+    4. Concurrent double-refund race + PostgreSQL CheckConstraint enforcement (balance >= 0).
+    """
+    rate_limiter.reset()
+    sfx = uuid.uuid4().hex[:6]
+    env = await _seed_pg_env(sfx, customer_balance_paise=50_000)
+
+    async with AsyncSessionLocal() as db:
+        assert _is_postgres(db) is True
+
+        # Verify PostgreSQL CheckConstraint (check_positive_balance) blocks negative wallet balance at DB layer
+        neg_user = User(
+            id=f"PG-NEGU-{sfx}",
+            name="Neg Balance Guard",
+            email=f"neg.{sfx}@facepay.local",
+            password_hash=hash_password("GuardPg#2026"),
+            role="user",
+            status="active",
+        )
+        db.add(neg_user)
+        await db.commit()
+        try:
+            db.add(
+                Wallet(
+                    id=f"PG-NEG-{sfx}",
+                    user_id=neg_user.id,
+                    balance_paise=-10,
+                    wallet_type="customer",
+                    status="active",
+                )
+            )
+            await db.commit()
+            raise AssertionError("Expected PostgreSQL CheckConstraint failure for negative wallet")
+        except IntegrityError as exc:
+            assert "check_positive_balance" in str(exc).lower()
+            await db.rollback()
+
+    monkeypatch.setattr(
+        ml_adapter,
+        "identify",
+        lambda **_kw: {
+            "status": "MATCH",
+            "matched_user_id": env["c_id"],
+            "matched_username": "PG Customer",
+            "similarity_score": 0.96,
+            "liveness_status": "LIVE",
+            "liveness_score": 0.99,
+            "attack_type": "NONE",
+        },
+    )
+
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as m_client,
+        AsyncClient(transport=transport, base_url="http://test") as c1,
+        AsyncClient(transport=transport, base_url="http://test") as c2,
+        AsyncClient(transport=transport, base_url="http://test") as c3,
+        AsyncClient(transport=transport, base_url="http://test") as c4,
+    ):
+        assert (await m_client.post("/auth/login", json={"email": env["m_email"], "password": "MerchantPg#2026"})).status_code == 200
+        for cli in (c1, c2, c3, c4):
+            assert (await cli.post("/auth/login", json={"email": env["c_email"], "password": "CustomerPg#2026"})).status_code == 200
+
+        # ------------------------------------------------------------------
+        # 1. Simultaneous Double Confirmation (4 parallel confirms -> 1 winner)
+        # ------------------------------------------------------------------
+        co = (
+            await m_client.post(
+                "/merchant/pos/invoices",
+                json={"device_id": env["dev_id"], "items": [{"sku": "DM-103", "quantity": 1}]},  # ₹30 = 3,000 paise
+            )
+        ).json()
+        s_dbl = co["payment_session"]["id"]
+        inv_dbl = co["invoice"]["id"]
+        scan = await m_client.post(
+            f"/merchant/payments/{s_dbl}/scan",
+            json={"capture": {"image": _dummy_b64(1), "source": "browser-rgb", "sampleId": "PG-D1"}, "challenge_nonce": co["payment_session"]["challenge_nonce"]},
+        )
+        assert scan.status_code == 200 and scan.json()["status"] == "AWAITING_AUTHORIZATION"
+
+        tok = (await c1.get(f"/merchant/payments/{s_dbl}/approval-challenge")).json()["capture_auth_token"]
+        confirm_results = await asyncio.gather(
+            c1.post(f"/merchant/payments/{s_dbl}/authorize", json={"confirmed": True, "capture_auth_token": tok, "expected_amount_paise": 3000, "expected_merchant_id": env["m_id"], "expected_store_id": env["store_id"], "idempotency_key": f"K1-{sfx}"}),
+            c2.post(f"/merchant/payments/{s_dbl}/authorize", json={"confirmed": True, "capture_auth_token": tok, "expected_amount_paise": 3000, "expected_merchant_id": env["m_id"], "expected_store_id": env["store_id"], "idempotency_key": f"K2-{sfx}"}),
+            c3.post(f"/merchant/payments/{s_dbl}/authorize", json={"confirmed": True, "capture_auth_token": tok, "expected_amount_paise": 3000, "expected_merchant_id": env["m_id"], "expected_store_id": env["store_id"], "idempotency_key": f"K3-{sfx}"}),
+            c4.post(f"/merchant/payments/{s_dbl}/authorize", json={"confirmed": True, "capture_auth_token": tok, "expected_amount_paise": 3000, "expected_merchant_id": env["m_id"], "expected_store_id": env["store_id"], "idempotency_key": f"K4-{sfx}"}),
+        )
+        assert sorted(r.status_code for r in confirm_results) == [200, 409, 409, 409]
+
+        async with AsyncSessionLocal() as db:
+            cw = await db.get(Wallet, env["cw_id"])
+            mw = await db.get(Wallet, env["mw_id"])
+            assert cw.balance_paise == 47_000
+            assert mw.balance_paise == 3_000
+            assert (await db.get(POSInvoice, inv_dbl)).status == "PAID"
+            tx_cnt = (await db.execute(select(func.count(LedgerTransaction.id)).where(LedgerTransaction.payment_session_id == s_dbl))).scalar_one()
+            rcp_cnt = (await db.execute(select(func.count(Receipt.id)).where(Receipt.payment_session_id == s_dbl))).scalar_one()
+            assert tx_cnt == 1 and rcp_cnt == 1
+
+        # ------------------------------------------------------------------
+        # 2. Simultaneous Confirm vs Cancel across 3 iterations
+        # ------------------------------------------------------------------
+        cust_expected = 47_000
+        merch_expected = 3_000
+        for idx in range(3):
+            ps = (await m_client.post("/merchant/payments", json={"amount_paise": 2_000, "device_id": env["dev_id"]})).json()
+            await m_client.post(
+                f"/merchant/payments/{ps['id']}/scan",
+                json={"capture": {"image": _dummy_b64(10 + idx), "source": "browser-rgb", "sampleId": f"PG-CC-{idx}"}, "challenge_nonce": ps["challenge_nonce"]},
+            )
+            tk = (await c1.get(f"/merchant/payments/{ps['id']}/approval-challenge")).json()["capture_auth_token"]
+            rc, rx = await asyncio.gather(
+                c1.post(f"/merchant/payments/{ps['id']}/authorize", json={"confirmed": True, "capture_auth_token": tk, "expected_amount_paise": 2000, "expected_merchant_id": env["m_id"], "expected_store_id": env["store_id"]}),
+                m_client.post(f"/merchant/payments/{ps['id']}/cancel"),
+            )
+            assert sorted([rc.status_code, rx.status_code]) == [200, 409]
+            async with AsyncSessionLocal() as db:
+                row = await db.get(PaymentSession, ps["id"])
+                if row.status == "SUCCEEDED":
+                    cust_expected -= 2_000
+                    merch_expected += 2_000
+                else:
+                    assert row.status == "CANCELLED"
+                assert (await db.get(Wallet, env["cw_id"])).balance_paise == cust_expected
+                assert (await db.get(Wallet, env["mw_id"])).balance_paise == merch_expected
+
+        # ------------------------------------------------------------------
+        # 3. Concurrent Overspending across 3 simultaneous ₹300 sessions
+        #    Remaining wallet is between ₹410 and ₹470, so ONLY 1 * ₹300 can succeed!
+        # ------------------------------------------------------------------
+        competing = []
+        for idx in range(3):
+            ps = (await m_client.post("/merchant/payments", json={"amount_paise": 30_000, "device_id": env["dev_id"]})).json()
+            await m_client.post(
+                f"/merchant/payments/{ps['id']}/scan",
+                json={"capture": {"image": _dummy_b64(30 + idx), "source": "browser-rgb", "sampleId": f"PG-OV-{idx}"}, "challenge_nonce": ps["challenge_nonce"]},
+            )
+            tk = (await c1.get(f"/merchant/payments/{ps['id']}/approval-challenge")).json()["capture_auth_token"]
+            competing.append((ps["id"], tk))
+
+        ov_responses = await asyncio.gather(
+            c1.post(f"/merchant/payments/{competing[0][0]}/authorize", json={"confirmed": True, "capture_auth_token": competing[0][1], "expected_amount_paise": 30_000, "expected_merchant_id": env["m_id"], "expected_store_id": env["store_id"]}),
+            c2.post(f"/merchant/payments/{competing[1][0]}/authorize", json={"confirmed": True, "capture_auth_token": competing[1][1], "expected_amount_paise": 30_000, "expected_merchant_id": env["m_id"], "expected_store_id": env["store_id"]}),
+            c3.post(f"/merchant/payments/{competing[2][0]}/authorize", json={"confirmed": True, "capture_auth_token": competing[2][1], "expected_amount_paise": 30_000, "expected_merchant_id": env["m_id"], "expected_store_id": env["store_id"]}),
+        )
+        assert all(r.status_code == 200 for r in ov_responses)
+        ov_statuses = sorted(r.json()["status"] for r in ov_responses)
+        assert ov_statuses == ["FAILED", "FAILED", "SUCCEEDED"]
+        for r in ov_responses:
+            if r.json()["status"] == "FAILED":
+                assert "INSUFFICIENT_FUNDS" in (r.json().get("failure_reason") or "")
+
+        async with AsyncSessionLocal() as db:
+            cw = await db.get(Wallet, env["cw_id"])
+            mw = await db.get(Wallet, env["mw_id"])
+            assert cw.balance_paise == cust_expected - 30_000
+            assert cw.balance_paise >= 0
+            assert mw.balance_paise == merch_expected + 30_000
+
+        # ------------------------------------------------------------------
+        # 4. Concurrent Double-Refund race on settled invoice s_dbl (₹30)
+        # ------------------------------------------------------------------
+        async with AsyncClient(transport=transport, base_url="http://test") as m_dup:
+            assert (await m_dup.post("/auth/login", json={"email": env["m_email"], "password": "MerchantPg#2026"})).status_code == 200
+            rf1, rf2 = await asyncio.gather(
+                m_client.post("/merchant/refunds", json={"payment_session_id": s_dbl, "reason": "PG Race 1"}),
+                m_dup.post("/merchant/refunds", json={"payment_session_id": s_dbl, "reason": "PG Race 2"}),
+            )
+            assert sorted([rf1.status_code, rf2.status_code]) == [200, 409]
+            async with AsyncSessionLocal() as db:
+                assert (await db.get(Wallet, env["cw_id"])).balance_paise == cust_expected - 27_000
+                assert (await db.get(Wallet, env["mw_id"])).balance_paise == merch_expected + 27_000
+                # Double-entry invariant across all test transactions in this DB
+                all_entries = (await db.execute(select(LedgerEntry))).scalars().all()
+                debits = sum(e.amount_paise for e in all_entries if e.entry_type == "debit")
+                credits = sum(e.amount_paise for e in all_entries if e.entry_type == "credit")
+                assert debits == credits

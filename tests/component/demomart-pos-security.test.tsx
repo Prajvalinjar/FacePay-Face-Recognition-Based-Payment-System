@@ -91,30 +91,32 @@ describe("DemoMartPOS security & server-validated checkout", () => {
     });
 
     const authSpy = vi.spyOn(api, "authorizePayment");
-    const consentSpy = vi.spyOn(api, "customerConsent").mockResolvedValue({
-      id: "PAY-001",
-      store_id: "STR-101",
-      store_name: "DemoMart POS",
-      device_id: "DEV-101",
-      merchant_user_id: "USR-STORE-01",
-      customer_user_id: "USR-CUST-1",
-      customer_name: "Prajval Customer",
-      amount_paise: 47000,
-      amount_rupees: 470,
-      status: "SUCCEEDED",
-      pos_invoice_id: "INV-001",
-      receipt: {
-        id: "RCP-1",
-        receipt_number: "RCP-20261127-ABC123",
-        merchant_name: "DemoMart POS",
+    const getPaySpy = vi
+      .spyOn(api, "getPayment")
+      .mockResolvedValue({
+        id: "PAY-001",
+        store_id: "STR-101",
+        store_name: "DemoMart POS",
+        device_id: "DEV-101",
+        merchant_user_id: "USR-STORE-01",
+        customer_user_id: "USR-CUST-1",
         customer_name: "Prajval Customer",
         amount_paise: 47000,
         amount_rupees: 470,
-        timestamp: new Date().toISOString(),
-      },
-      expires_at: new Date(Date.now() + 120000).toISOString(),
-      created_at: new Date().toISOString(),
-    });
+        status: "SUCCEEDED",
+        pos_invoice_id: "INV-001",
+        receipt: {
+          id: "RCP-1",
+          receipt_number: "RCP-20261127-ABC123",
+          merchant_name: "DemoMart POS",
+          customer_name: "Prajval Customer",
+          amount_paise: 47000,
+          amount_rupees: 470,
+          timestamp: new Date().toISOString(),
+        },
+        expires_at: new Date(Date.now() + 120000).toISOString(),
+        created_at: new Date().toISOString(),
+      });
 
     render(<DemoMartPOS merchantName="Rajesh Verma" />);
 
@@ -133,17 +135,14 @@ describe("DemoMartPOS security & server-validated checkout", () => {
 
     await waitFor(() => expect(scanSpy).toHaveBeenCalledWith("PAY-001", expect.any(Object), "NONCE-1"));
     expect(await screen.findByText(/Awaiting genuine customer approval/i)).toBeTruthy();
+
+    // Cashier-terminal customer password fallback must be completely absent
+    expect(screen.queryByPlaceholderText(/password/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Verify FacePay password/i })).toBeNull();
     expect(authSpy).not.toHaveBeenCalled();
 
-    // Open single-device password consent panel
-    fireEvent.click(screen.getByRole("button", { name: /Verify FacePay password here/i }));
-    fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.change(screen.getByPlaceholderText(/Enter customer FacePay password/i), {
-      target: { value: "CustomerSecret123" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: /Customer approves ₹470\.00/i }));
-
-    await waitFor(() => expect(consentSpy).toHaveBeenCalledTimes(1));
+    // Wait for status polling after customer approves in their own FacePay session
+    await waitFor(() => expect(getPaySpy).toHaveBeenCalled(), { timeout: 4000 });
     expect(authSpy).not.toHaveBeenCalled();
     expect(await screen.findByText("Payment successful")).toBeTruthy();
     expect(await screen.findByText("RCP-20261127-ABC123")).toBeTruthy();

@@ -111,6 +111,7 @@ async def _seed_two_merchants_and_two_customers(suffix: str):
         "c2_id": f"USR-C2-{suffix}",
         "c2_email": f"c2.{suffix}@facepay.local",
         "s1_id": f"STR-A-{suffix}",
+        "s2_id": f"STR-B-{suffix}",
         "d1_id": f"DEV-A-{suffix}",
         "d2_id": f"DEV-B-{suffix}",
         "d_inact_id": f"DEV-OFF-{suffix}",
@@ -383,17 +384,17 @@ async def test_demomart_pos_invoice_and_genuine_customer_authorization_controls(
         merch_auth = await client.post(f"/merchant/payments/{sess_id}/authorize", json={"confirmed": True})
         assert merch_auth.status_code == 403 and merch_auth.json()["code"] == "CUSTOMER_AUTHORIZATION_REQUIRED"
 
-        # Security check B: Wrong customer password in kiosk customer-consent fails cleanly (zero debit)
-        wrong_pw = await client.post(
+        # Security check B: Cashier-terminal customer password consent fallback is strictly disabled (even with valid password)
+        disabled_kiosk = await client.post(
             f"/merchant/payments/{sess_id}/customer-consent",
             json={
                 "confirmed": True,
-                "password": "MerchantPass1!",
+                "password": "CustomerOne#2026",
                 "expected_amount_paise": 47_000,
                 "expected_merchant_id": env["m1_id"],
             },
         )
-        assert wrong_pw.status_code == 401 and wrong_pw.json()["code"] == "INVALID_CUSTOMER_CREDENTIALS"
+        assert disabled_kiosk.status_code == 403 and disabled_kiosk.json()["code"] == "CUSTOMER_SESSION_REQUIRED"
 
         # Security check C: Customer 2 CANNOT read challenge or authorize Customer 1's session
         client.cookies.set("facepay_session", c2_cookie)
@@ -402,7 +403,7 @@ async def test_demomart_pos_invoice_and_genuine_customer_authorization_controls(
         c2_auth = await client.post(f"/merchant/payments/{sess_id}/authorize", json={"confirmed": True, "capture_auth_token": "forged"})
         assert c2_auth.status_code == 403
 
-        # Security check D: Customer 1 without valid/non-expired token or using stale rotated token fails cleanly
+        # Security check D: Customer 1 without valid/non-expired token or mismatched binding fails cleanly
         client.cookies.set("facepay_session", c1_cookie)
         pending = (await client.get("/wallet/pending-approvals")).json()
         assert len(pending) == 1
@@ -411,12 +412,40 @@ async def test_demomart_pos_invoice_and_genuine_customer_authorization_controls(
         missing_tok = await client.post(f"/merchant/payments/{sess_id}/authorize", json={"confirmed": True})
         assert missing_tok.status_code == 403 and missing_tok.json()["code"] == "INVALID_APPROVAL_CHALLENGE"
 
-        # Amount mismatch check
+        # Amount, merchant & store binding checks
         bad_amt = await client.post(
             f"/merchant/payments/{sess_id}/authorize",
             json={"confirmed": True, "capture_auth_token": old_token, "expected_amount_paise": 100},
         )
         assert bad_amt.status_code == 409 and bad_amt.json()["code"] == "AMOUNT_MISMATCH"
+
+        bad_merch = await client.post(
+            f"/merchant/payments/{sess_id}/authorize",
+            json={"confirmed": True, "capture_auth_token": old_token, "expected_merchant_id": env["m2_id"]},
+        )
+        assert bad_merch.status_code == 409 and bad_merch.json()["code"] == "MERCHANT_MISMATCH"
+
+        bad_store = await client.post(
+            f"/merchant/payments/{sess_id}/authorize",
+            json={"confirmed": True, "capture_auth_token": old_token, "expected_store_id": env["s2_id"]},
+        )
+        assert bad_store.status_code == 409 and bad_store.json()["code"] == "STORE_MISMATCH"
+
+        # Verify HMAC cryptographic binding to expiry & amount: tampering payment fields invalidates old_token
+        async with AsyncSessionLocal() as db:
+            ps = await db.get(PaymentSession, sess_id)
+            orig_exp = ps.expires_at
+            ps.expires_at = orig_exp + timedelta(seconds=60)
+            await db.commit()
+        tampered_exp_res = await client.post(
+            f"/merchant/payments/{sess_id}/authorize",
+            json={"confirmed": True, "capture_auth_token": old_token},
+        )
+        assert tampered_exp_res.status_code == 403 and tampered_exp_res.json()["code"] == "INVALID_APPROVAL_CHALLENGE"
+        async with AsyncSessionLocal() as db:
+            ps = await db.get(PaymentSession, sess_id)
+            ps.expires_at = orig_exp
+            await db.commit()
 
         # Rotate challenge token -> old_token invalidated
         rotated = (await client.get(f"/merchant/payments/{sess_id}/approval-challenge?rotate=true")).json()
@@ -449,6 +478,7 @@ async def test_demomart_pos_invoice_and_genuine_customer_authorization_controls(
                 "capture_auth_token": fresh2,
                 "expected_amount_paise": 47_000,
                 "expected_merchant_id": env["m1_id"],
+                "expected_store_id": env["s1_id"],
                 "idempotency_key": idem,
             },
         )
@@ -493,7 +523,7 @@ async def test_demomart_pos_invoice_and_genuine_customer_authorization_controls(
 
 
 @pytest.mark.anyio
-async def test_customer_decline_and_kiosk_credential_consent_paths(monkeypatch):
+async def test_customer_decline_and_disabled_password_consent_fallback(monkeypatch):
     rate_limiter.reset()
     sfx = uuid.uuid4().hex[:6]
     env = await _seed_two_merchants_and_two_customers(sfx)
@@ -533,7 +563,13 @@ async def test_customer_decline_and_kiosk_credential_consent_paths(monkeypatch):
         chal1 = (await client.get(f"/merchant/payments/{co1['payment_session']['id']}/approval-challenge")).json()
         dec = await client.post(
             f"/merchant/payments/{co1['payment_session']['id']}/authorize",
-            json={"confirmed": False, "capture_auth_token": chal1["capture_auth_token"]},
+            json={
+                "confirmed": False,
+                "capture_auth_token": chal1["capture_auth_token"],
+                "expected_amount_paise": 6000,
+                "expected_merchant_id": env["m1_id"],
+                "expected_store_id": env["s1_id"],
+            },
         )
         assert dec.status_code == 200 and dec.json()["status"] == "CANCELLED"
         # Post-decline authorize must fail with zero debit
@@ -543,7 +579,8 @@ async def test_customer_decline_and_kiosk_credential_consent_paths(monkeypatch):
         )
         assert post_dec.status_code == 409
 
-        # Path 2: Single-device DemoMart kiosk verified customer-consent settles cleanly
+        # Path 2: Cashier-terminal customer-consent fallback stays disabled even with valid password;
+        # only genuine customer session approval can settle co2.
         client.cookies.set("facepay_session", m1_cookie)
         co2 = (
             await client.post(
@@ -555,7 +592,7 @@ async def test_customer_decline_and_kiosk_credential_consent_paths(monkeypatch):
             f"/merchant/payments/{co2['payment_session']['id']}/scan",
             json={"capture": {"image": _dummy_b64(22), "source": "browser-rgb", "sampleId": "D2"}, "challenge_nonce": co2["payment_session"]["challenge_nonce"]},
         )
-        kiosk_ok = await client.post(
+        kiosk_blocked = await client.post(
             f"/merchant/payments/{co2['payment_session']['id']}/customer-consent",
             json={
                 "confirmed": True,
@@ -565,7 +602,23 @@ async def test_customer_decline_and_kiosk_credential_consent_paths(monkeypatch):
                 "idempotency_key": f"KIOSK-{sfx}",
             },
         )
-        assert kiosk_ok.status_code == 200 and kiosk_ok.json()["status"] == "SUCCEEDED"
+        assert kiosk_blocked.status_code == 403 and kiosk_blocked.json()["code"] == "CUSTOMER_SESSION_REQUIRED"
+
+        # Now genuine customer session approves co2
+        client.cookies.set("facepay_session", c1_cookie)
+        chal2 = (await client.get(f"/merchant/payments/{co2['payment_session']['id']}/approval-challenge")).json()
+        cust_ok = await client.post(
+            f"/merchant/payments/{co2['payment_session']['id']}/authorize",
+            json={
+                "confirmed": True,
+                "capture_auth_token": chal2["capture_auth_token"],
+                "expected_amount_paise": 3000,
+                "expected_merchant_id": env["m1_id"],
+                "expected_store_id": env["s1_id"],
+                "idempotency_key": f"CUST-{sfx}",
+            },
+        )
+        assert cust_ok.status_code == 200 and cust_ok.json()["status"] == "SUCCEEDED"
 
         async with AsyncSessionLocal() as db:
             cw = await db.get(Wallet, f"WLT-C1-{sfx}")
