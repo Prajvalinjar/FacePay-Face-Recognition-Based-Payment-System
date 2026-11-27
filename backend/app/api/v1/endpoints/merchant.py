@@ -14,14 +14,17 @@ from backend.app.core.config import settings
 from backend.app.core.deps import get_current_user, require_role
 from backend.app.core.events import event_bus
 from backend.app.core.payment_auth import (
+    EXPRESS_CHALLENGE_TYPES,
     compute_customer_approval_proof,
+    compute_express_challenge_proof,
     ensure_customer_approval_challenge,
     ensure_utc,
+    express_challenge_prompt,
 )
 from backend.app.core.pos_catalog import DEMOMART_CATALOG, calculate_pos_invoice_lines
 from backend.app.core.rate_limit import client_identifier, rate_limiter
 from backend.app.db.models.audit import AuditLog, PaymentAuditLog
-from backend.app.db.models.biometric import BiometricTemplate
+from backend.app.db.models.biometric import BiometricConsentRecord, BiometricTemplate
 from backend.app.db.models.identification import IdentificationLog
 from backend.app.db.models.ledger import LedgerEntry, LedgerTransaction
 from backend.app.db.models.notification import Notification
@@ -32,6 +35,8 @@ from backend.app.db.models.wallet import Wallet
 from backend.app.db.session import get_db
 from backend.app.ml.adapter import ml_adapter
 from backend.app.schemas.payment import (
+    ExpressAuthorizeRequest,
+    ExpressConsentRequest,
     POSCatalogItemResponse,
     POSCheckoutCreateResponse,
     POSInvoiceCreateRequest,
@@ -201,11 +206,66 @@ def _assert_session_participant(
     )
 
 
+async def _has_valid_biometric_payment_consent(
+    customer_user: Optional[User],
+    db: AsyncSession,
+) -> bool:
+    """
+    Verify genuine, non-revoked biometric/payment consent without silently enrolling users.
+    Accepts an active unrevoked BiometricConsentRecord, explicit privacy_notice_accepted_at,
+    or seeded baseline demo accounts (when no consent record was later revoked).
+    """
+    if not customer_user:
+        return False
+    latest_rec = (
+        await db.execute(
+            select(BiometricConsentRecord)
+            .where(BiometricConsentRecord.user_id == customer_user.id)
+            .order_by(BiometricConsentRecord.accepted_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if latest_rec is not None:
+        if latest_rec.revoked_at is not None or not bool(latest_rec.consent_given):
+            return False
+        return True
+    if getattr(customer_user, "privacy_notice_accepted_at", None) is not None:
+        return True
+    if getattr(customer_user, "identity_verification_level", None) == "seed_verified":
+        return True
+    return False
+
+
+def _resolve_express_eligibility(
+    payment: PaymentSession,
+    customer_user: Optional[User],
+    *,
+    has_consent: bool = True,
+) -> Tuple[bool, Optional[str], int]:
+    """Determine if a matched payment session qualifies for capped mobile-free FacePay Express."""
+    sys_cap = settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE
+    user_cap = int(getattr(customer_user, "express_max_amount_paise", sys_cap) or sys_cap) if customer_user else sys_cap
+    effective_cap = min(sys_cap, user_cap)
+
+    if not settings.is_express_checkout_enabled():
+        return False, "EXPRESS_DISABLED_IN_CONFIG", effective_cap
+    if not customer_user or customer_user.status != "active" or not bool(getattr(customer_user, "payment_eligible", False)):
+        return False, "BIOMETRIC_PAYMENT_NOT_ELIGIBLE", effective_cap
+    if not has_consent:
+        return False, "EXPRESS_CONSENT_REQUIRED", effective_cap
+    if not bool(getattr(customer_user, "express_checkout_enabled", True)):
+        return False, "EXPRESS_OPT_IN_REQUIRED", effective_cap
+    if payment.amount_paise > effective_cap:
+        return False, "EXPRESS_AMOUNT_LIMIT_EXCEEDED", effective_cap
+    return True, None, effective_cap
+
+
 async def _build_payment_response(
     payment: PaymentSession,
     db: AsyncSession,
     *,
     include_challenge_nonce: bool = False,
+    include_express_challenge: bool = False,
 ) -> PaymentSessionResponse:
     receipt_resp: Optional[ReceiptResponse] = None
     if payment.receipt_id:
@@ -221,15 +281,61 @@ async def _build_payment_response(
                 timestamp=ensure_utc(r.timestamp).isoformat(),
             )
 
+    cust_user: Optional[User] = None
     cust_name: Optional[str] = None
     if payment.customer_user_id:
-        cust_name = (
-            await db.execute(select(User.name).where(User.id == payment.customer_user_id))
-        ).scalar_one_or_none()
+        cust_user = await db.get(User, payment.customer_user_id)
+        cust_name = cust_user.name if cust_user else None
 
     store_name = (
         await db.execute(select(Store.name).where(Store.id == payment.store_id))
     ).scalar_one_or_none()
+
+    express_eligible = False
+    express_consent_req = False
+    express_reason: Optional[str] = None
+    express_cap: Optional[int] = None
+    express_type: Optional[str] = None
+    express_prompt: Optional[str] = None
+    express_proof: Optional[str] = None
+    express_exp_iso: Optional[str] = None
+
+    if payment.customer_user_id:
+        has_consent = await _has_valid_biometric_payment_consent(cust_user, db)
+        elig, reason, cap = _resolve_express_eligibility(payment, cust_user, has_consent=has_consent)
+        express_eligible = elig and bool(payment.express_challenge_nonce)
+        express_consent_req = (
+            payment.status == "AWAITING_AUTHORIZATION"
+            and reason == "EXPRESS_CONSENT_REQUIRED"
+            and settings.is_express_checkout_enabled()
+        )
+        express_reason = reason
+        express_cap = cap
+        if payment.status == "AWAITING_AUTHORIZATION" and elig and payment.express_challenge_type:
+            express_type = payment.express_challenge_type
+            express_prompt = express_challenge_prompt(express_type)
+            if payment.express_challenge_expires_at:
+                express_exp_iso = ensure_utc(payment.express_challenge_expires_at).isoformat()
+            if include_express_challenge and payment.express_challenge_nonce:
+                express_proof = compute_express_challenge_proof(payment)
+
+    updated_cust_bal_paise: Optional[int] = None
+    updated_cust_bal_rupees: Optional[float] = None
+    updated_merch_bal_paise: Optional[int] = None
+    updated_merch_bal_rupees: Optional[float] = None
+    if payment.status == "SUCCEEDED" and payment.ledger_transaction_id:
+        entries = (
+            await db.execute(
+                select(LedgerEntry).where(LedgerEntry.transaction_id == payment.ledger_transaction_id)
+            )
+        ).scalars().all()
+        for ent in entries:
+            if ent.entry_type == "debit":
+                updated_cust_bal_paise = ent.balance_after_paise
+                updated_cust_bal_rupees = ent.balance_after_paise / 100.0
+            elif ent.entry_type == "credit":
+                updated_merch_bal_paise = ent.balance_after_paise
+                updated_merch_bal_rupees = ent.balance_after_paise / 100.0
 
     return PaymentSessionResponse(
         id=payment.id,
@@ -251,6 +357,18 @@ async def _build_payment_response(
         capture_auth_token=None,
         pos_invoice_id=payment.pos_invoice_id,
         authorized_at=ensure_utc(payment.authorized_at).isoformat() if payment.authorized_at else None,
+        express_eligible=express_eligible,
+        express_consent_required=express_consent_req,
+        express_ineligible_reason=express_reason,
+        express_challenge_type=express_type,
+        express_challenge_prompt=express_prompt,
+        express_challenge_nonce=express_proof,
+        express_challenge_expires_at=express_exp_iso,
+        express_max_amount_paise=express_cap,
+        updated_customer_balance_paise=updated_cust_bal_paise,
+        updated_customer_balance_rupees=updated_cust_bal_rupees,
+        updated_merchant_balance_paise=updated_merch_bal_paise,
+        updated_merchant_balance_rupees=updated_merch_bal_rupees,
         expires_at=ensure_utc(payment.expires_at).isoformat(),
         created_at=ensure_utc(payment.created_at).isoformat(),
     )
@@ -351,6 +469,9 @@ async def _decline_payment_session(
             challenge_nonce=None,
             capture_auth_token=None,
             auth_token_expires_at=None,
+            express_challenge_nonce=None,
+            express_challenge_type=None,
+            express_challenge_expires_at=None,
             updated_at=now,
         )
         .execution_options(synchronize_session=False)
@@ -373,6 +494,9 @@ async def _decline_payment_session(
     payment.challenge_nonce = None
     payment.capture_auth_token = None
     payment.auth_token_expires_at = None
+    payment.express_challenge_nonce = None
+    payment.express_challenge_type = None
+    payment.express_challenge_expires_at = None
 
     await _sync_linked_pos_invoice_status(payment, "CANCELLED", db)
     db.add(
@@ -466,7 +590,16 @@ async def _settle_payment_atomically(
         await db.execute(
             update(PaymentSession)
             .where(PaymentSession.id == payment.id, PaymentSession.status == "AWAITING_AUTHORIZATION")
-            .values(status="EXPIRED", failure_reason="Payment session expired before authorization", capture_auth_token=None, auth_token_expires_at=None, updated_at=now)
+            .values(
+                status="EXPIRED",
+                failure_reason="Payment session expired before authorization",
+                capture_auth_token=None,
+                auth_token_expires_at=None,
+                express_challenge_nonce=None,
+                express_challenge_type=None,
+                express_challenge_expires_at=None,
+                updated_at=now,
+            )
         )
         await _sync_linked_pos_invoice_status(payment, "FAILED", db)
         await db.commit()
@@ -569,6 +702,9 @@ async def _settle_payment_atomically(
         payment.failure_reason = "UNVALIDATED_BIOMETRIC: Customer biometric enrollment and security checks are not active."
         payment.capture_auth_token = None
         payment.auth_token_expires_at = None
+        payment.express_challenge_nonce = None
+        payment.express_challenge_type = None
+        payment.express_challenge_expires_at = None
         await _sync_linked_pos_invoice_status(payment, "FAILED", db)
         db.add(
             PaymentAuditLog(
@@ -599,6 +735,9 @@ async def _settle_payment_atomically(
         )
         payment.capture_auth_token = None
         payment.auth_token_expires_at = None
+        payment.express_challenge_nonce = None
+        payment.express_challenge_type = None
+        payment.express_challenge_expires_at = None
         await _sync_linked_pos_invoice_status(payment, "FAILED", db)
         await db.commit()
         return await _build_payment_response(payment, db)
@@ -647,6 +786,9 @@ async def _settle_payment_atomically(
             status="SUCCEEDED",
             capture_auth_token=None,
             auth_token_expires_at=None,
+            express_challenge_nonce=None,
+            express_challenge_type=None,
+            express_challenge_expires_at=None,
             authorized_at=now,
             authorized_by_user_id=authorizer_user_id,
             auth_idempotency_key=effective_idem,
@@ -701,6 +843,9 @@ async def _settle_payment_atomically(
             )
             p_fail.capture_auth_token = None
             p_fail.auth_token_expires_at = None
+            p_fail.express_challenge_nonce = None
+            p_fail.express_challenge_type = None
+            p_fail.express_challenge_expires_at = None
             await _sync_linked_pos_invoice_status(p_fail, "FAILED", db)
             db.add(
                 PaymentAuditLog(
@@ -929,9 +1074,44 @@ async def create_pos_invoice_checkout(
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(seconds=settings.PAYMENT_AUTH_TIMEOUT_SECONDS)
     inv_id = f"INV-{uuid.uuid4().hex[:10].upper()}"
-    inv_ref = (req.invoice_reference or "").strip()[:40] or f"DM-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+    raw_ref = (req.invoice_reference or "").strip()[:40]
+    inv_ref = raw_ref or f"DM-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
     session_id = f"PAY-{uuid.uuid4().hex[:10].upper()}"
     challenge_nonce = secrets.token_urlsafe(24)
+
+    # Idempotent retry handling for existing invoice_reference
+    if raw_ref:
+        existing_row = (
+            await db.execute(
+                select(POSInvoice, Store.name)
+                .outerjoin(Store, POSInvoice.store_id == Store.id)
+                .where(POSInvoice.invoice_reference == raw_ref)
+            )
+        ).first()
+        if existing_row:
+            existing_inv, s_name = existing_row
+            if existing_inv.merchant_user_id != owner.id or existing_inv.store_id != store.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "FORBIDDEN", "message": "Invoice reference belongs to another store or merchant."},
+                )
+            if existing_inv.total_paise != total_paise:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={"code": "INVOICE_AMOUNT_MISMATCH", "message": "Existing invoice reference total does not match requested cart total."},
+                )
+            # If linked payment session is still active and awaiting scan/authorization, return it idempotently
+            if existing_inv.payment_session_id:
+                existing_sess = await db.get(PaymentSession, existing_inv.payment_session_id)
+                if existing_sess and existing_sess.status in ("CREATED", "AWAITING_SCAN", "AWAITING_AUTHORIZATION"):
+                    if ensure_utc(existing_sess.expires_at) > now:
+                        return POSCheckoutCreateResponse(
+                            invoice=_to_pos_invoice_response(existing_inv, s_name),
+                            payment_session=await _build_payment_response(existing_sess, db, include_challenge_nonce=True),
+                        )
+
+            # If closed (PAID, FAILED, CANCELLED, EXPIRED), generate a fresh, collision-resistant reference for the new checkout
+            inv_ref = f"DM-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
 
     invoice = POSInvoice(
         id=inv_id,
@@ -996,9 +1176,49 @@ async def create_pos_invoice_checkout(
         await db.commit()
     except IntegrityError:
         await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={"code": "DUPLICATE_INVOICE_REFERENCE", "message": "Invoice reference already exists."},
+        # Safe collision recovery: retry with a fresh guaranteed unique invoice reference
+        fresh_ref = f"DM-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:8].upper()}"
+        fresh_inv_id = f"INV-{uuid.uuid4().hex[:10].upper()}"
+        fresh_sess_id = f"PAY-{uuid.uuid4().hex[:10].upper()}"
+        fresh_invoice = POSInvoice(
+            id=fresh_inv_id,
+            invoice_reference=fresh_ref,
+            store_id=store.id,
+            device_id=device.id,
+            merchant_user_id=owner.id,
+            payment_session_id=None,
+            status="CHECKOUT_ACTIVE",
+            currency="INR",
+            subtotal_paise=total_paise,
+            total_paise=total_paise,
+            line_items=line_items,
+            created_at=now,
+            updated_at=now,
+        )
+        fresh_session = PaymentSession(
+            id=fresh_sess_id,
+            store_id=store.id,
+            device_id=device.id,
+            merchant_user_id=owner.id,
+            customer_user_id=None,
+            amount_paise=total_paise,
+            status="AWAITING_SCAN",
+            pos_invoice_id=fresh_inv_id,
+            challenge_nonce=secrets.token_urlsafe(24),
+            expires_at=expires_at,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(fresh_session)
+        db.add(fresh_invoice)
+        await db.flush()
+        fresh_invoice.payment_session_id = fresh_sess_id
+        await db.commit()
+        await db.refresh(fresh_invoice)
+        await db.refresh(fresh_session)
+        return POSCheckoutCreateResponse(
+            invoice=_to_pos_invoice_response(fresh_invoice, store.name),
+            payment_session=await _build_payment_response(fresh_session, db, include_challenge_nonce=True),
         )
 
     await db.refresh(invoice)
@@ -1467,6 +1687,24 @@ async def scan_customer_face(
     payment.attack_type = "NONE"
     payment.capture_auth_token = secrets.token_urlsafe(32)
     payment.auth_token_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=180))
+
+    has_consent = await _has_valid_biometric_payment_consent(customer_user, db)
+    express_allowed, express_reason, express_cap = _resolve_express_eligibility(
+        payment,
+        customer_user,
+        has_consent=has_consent,
+    )
+    if express_allowed:
+        payment.express_challenge_type = secrets.choice(EXPRESS_CHALLENGE_TYPES)
+        payment.express_challenge_nonce = secrets.token_urlsafe(24)
+        payment.express_challenge_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=45))
+        payment.express_baseline_pose = match_outcome.get("geometry") or {}
+    else:
+        payment.express_challenge_type = None
+        payment.express_challenge_nonce = None
+        payment.express_challenge_expires_at = None
+        payment.express_baseline_pose = None
+
     payment.updated_at = now
 
     db.add(
@@ -1477,7 +1715,15 @@ async def scan_customer_face(
             new_state="AWAITING_AUTHORIZATION",
             reason=(
                 f"Identity and liveness verified ({customer_name}, score {match_outcome['similarity_score']:.2f}). "
-                "Awaiting genuine customer approval before wallet debit."
+                + (
+                    f"Issued FacePay Express contactless gesture challenge ({payment.express_challenge_type}, cap ₹{express_cap / 100.0:.2f})."
+                    if express_allowed
+                    else (
+                        "Awaiting one-time POS biometric consent before FacePay Express gesture."
+                        if express_reason == "EXPRESS_CONSENT_REQUIRED"
+                        else f"Awaiting optional mobile confirmation ({express_reason})."
+                    )
+                )
             ),
         )
     )
@@ -1495,11 +1741,17 @@ async def scan_customer_face(
             "amount_paise": payment.amount_paise,
             "amount_rupees": payment.amount_paise / 100.0,
             "pos_invoice_id": payment.pos_invoice_id,
+            "express_eligible": express_allowed,
             "expires_at": ensure_utc(payment.expires_at).isoformat(),
         },
     )
 
-    return await _build_payment_response(payment, db, include_challenge_nonce=False)
+    return await _build_payment_response(
+        payment,
+        db,
+        include_challenge_nonce=False,
+        include_express_challenge=express_allowed,
+    )
 
 
 @router.get("/payments/{session_id}/approval-challenge", response_model=PendingApprovalItem)
@@ -1695,6 +1947,716 @@ async def customer_credential_consent_at_kiosk(
                 "The customer must approve this exact transaction from their own authenticated FacePay session."
             ),
         },
+    )
+
+
+@router.post("/payments/{session_id}/express-consent", response_model=PaymentSessionResponse)
+async def express_consent_at_terminal(
+    session_id: str,
+    req: ExpressConsentRequest,
+    request: Request,
+    current_user: User = Depends(require_role(["store", "admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Non-mobile one-time biometric/payment consent capture right at the POS terminal when an
+    otherwise payment-eligible customer does not yet have a valid unrevoked consent record.
+    Requires live customer camera verification matching the identified session customer and
+    NEVER debits wallet funds (always proceeds to randomized head-gesture verification).
+    """
+    rate_limiter.check("merchant_scan", client_identifier(request, current_user.id), settings.RATE_LIMIT_SCAN_PER_MIN, 60)
+    actor_id = current_user.id
+    actor_role = current_user.role
+
+    if not settings.is_express_checkout_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "EXPRESS_DISABLED_IN_CONFIG",
+                "message": "FacePay Express contactless confirmation is disabled in this environment configuration.",
+            },
+        )
+
+    if not req.consent_given:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "CONSENT_REQUIRED",
+                "message": "Explicit consent acceptance is required before enabling contactless Express confirmation.",
+            },
+        )
+
+    payment = (await db.execute(select(PaymentSession).where(PaymentSession.id == session_id))).scalar_one_or_none()
+    if not payment:
+        raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": "Payment session not found"})
+
+    store = await db.get(Store, payment.store_id)
+    device = await db.get(Device, payment.device_id)
+    if actor_role == "store":
+        if payment.merchant_user_id != actor_id or not store or store.owner_id != actor_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "FORBIDDEN", "message": "Not authorized for another merchant's payment session."},
+            )
+    if (
+        not store
+        or (store.status or "").lower() != "active"
+        or not device
+        or (device.status or "").lower() != "active"
+        or device.store_id != store.id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "TERMINAL_UNAVAILABLE", "message": "Merchant store or terminal device is inactive."},
+        )
+
+    if payment.status != "AWAITING_AUTHORIZATION" or not payment.customer_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "SESSION_NOT_AWAITING_AUTHORIZATION",
+                "message": "Payment session must have an identified customer awaiting authorization.",
+            },
+        )
+
+    now = datetime.now(timezone.utc)
+    if ensure_utc(payment.expires_at) <= now:
+        payment.status = "EXPIRED"
+        payment.failure_reason = "Payment session expired before consent"
+        await _sync_linked_pos_invoice_status(payment, "FAILED", db)
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "PAYMENT_SESSION_EXPIRED", "message": "Payment session expired before consent."},
+        )
+
+    cust_id_val = payment.customer_user_id
+    customer_user = await db.get(User, cust_id_val)
+    if not customer_user or customer_user.status != "active" or not bool(getattr(customer_user, "payment_eligible", False)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "BIOMETRIC_PAYMENT_NOT_ELIGIBLE",
+                "message": "Customer requires an active, payment-eligible FacePay account.",
+            },
+        )
+
+    tmpl = (
+        await db.execute(
+            select(BiometricTemplate)
+            .where(BiometricTemplate.user_id == cust_id_val, BiometricTemplate.status == "Active")
+            .order_by(BiometricTemplate.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not tmpl:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "BIOMETRIC_PAYMENT_NOT_ELIGIBLE",
+                "message": "Customer requires an active facial biometric template.",
+            },
+        )
+
+    source_str = str(getattr(req.capture, "source", "") or "")
+    source_lower = source_str.strip().lower()
+    if settings.ENV.strip().lower() == "production" and ("fixture" in source_lower or "dataset" in source_lower):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "FIXTURE_CAPTURE_FORBIDDEN",
+                "message": "Synthetic capture sources are forbidden in production.",
+            },
+        )
+    if not req.capture.image:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_IMAGE", "message": "Live camera image is required."})
+    img = ml_adapter.decode_base64_image(req.capture.image)
+    if img is None:
+        raise HTTPException(status_code=422, detail={"code": "INVALID_IMAGE", "message": "Invalid base64 image."})
+
+    img_hash = hashlib.sha256(req.capture.image.encode("utf-8")).hexdigest()
+    if payment.capture_hash and secrets.compare_digest(payment.capture_hash, img_hash):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "REPLAY_ATTACK_DETECTED",
+                "message": "Live camera verification failed: cannot reuse previous scan frame for consent.",
+            },
+        )
+
+    req_input_mode = getattr(req.capture, "input_mode", None)
+    input_mode = f"{req_input_mode or ''} {source_str}".strip() or "RAW_RGB"
+    match_res = ml_adapter.identify(
+        query_image=img,
+        enrolled_templates=[
+            {
+                "template_id": tmpl.id,
+                "user_id": tmpl.user_id,
+                "username": customer_user.name,
+                "encrypted_template": tmpl.template_data,
+                "template_status": tmpl.status,
+                "model_version": getattr(tmpl, "model_version", "insightface_buffalo_s_mbf_v1"),
+                "preprocessing_version": getattr(tmpl, "preprocessing_version", "insightface_5pt_align_112_v1"),
+            }
+        ],
+        threshold=settings.BIOMETRIC_MATCH_THRESHOLD,
+        input_mode=input_mode,
+    )
+    if match_res.get("status") not in ("MATCH", "MATCHED") or match_res.get("matched_user_id") != cust_id_val:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": str(match_res.get("status") or "IDENTITY_MISMATCH"),
+                "message": str(
+                    match_res.get("message")
+                    or "Live camera check must confirm the paying customer is present before recording consent."
+                ),
+            },
+        )
+
+    privacy_ver = (req.privacy_notice_version or "facepay_privacy_v1.0").strip()[:50] or "facepay_privacy_v1.0"
+    consent_ver = (req.consent_version or "facepay_biometric_v1.0").strip()[:50] or "facepay_biometric_v1.0"
+    client_ip = request.client.host if request.client else "unknown"
+    ip_hash = hashlib.sha256(f"{settings.SECRET_KEY}:{client_ip}".encode("utf-8")).hexdigest()
+    ua = (request.headers.get("user-agent") or "")[:255]
+
+    customer_user.privacy_notice_version = privacy_ver
+    customer_user.privacy_notice_accepted_at = now
+    customer_user.express_checkout_enabled = True
+
+    db.add(
+        BiometricConsentRecord(
+            user_id=cust_id_val,
+            consent_given=True,
+            consent_version=consent_ver,
+            privacy_notice_version=privacy_ver,
+            purpose="pos_kiosk_express_consent",
+            client_channel="pos_terminal",
+            ip_hash=ip_hash,
+            user_agent=ua,
+            accepted_at=now,
+        )
+    )
+    db.add(
+        AuditLog(
+            actor_id=cust_id_val,
+            action="biometric.pos_consent_accepted",
+            resource_type="biometric_consent_record",
+            resource_id=cust_id_val,
+            details={
+                "session_id": payment.id,
+                "consent_version": consent_ver,
+                "privacy_notice_version": privacy_ver,
+                "merchant_id": payment.merchant_user_id,
+            },
+        )
+    )
+
+    payment.capture_hash = img_hash
+    payment.liveness_status = str(match_res.get("liveness_status", "LIVE"))
+    payment.liveness_score = float(match_res.get("liveness_score", 1.0))
+    payment.failure_reason = None
+
+    express_allowed, express_reason, effective_cap = _resolve_express_eligibility(
+        payment,
+        customer_user,
+        has_consent=True,
+    )
+    if express_allowed:
+        payment.express_challenge_type = secrets.choice(EXPRESS_CHALLENGE_TYPES)
+        payment.express_challenge_nonce = secrets.token_urlsafe(24)
+        payment.express_challenge_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=45))
+        if match_res.get("geometry"):
+            payment.express_baseline_pose = match_res["geometry"]
+    payment.updated_at = now
+
+    db.add(
+        PaymentAuditLog(
+            payment_session_id=payment.id,
+            actor_id=cust_id_val,
+            previous_state="AWAITING_AUTHORIZATION",
+            new_state="AWAITING_AUTHORIZATION",
+            reason=(
+                f"One-time POS biometric consent accepted; "
+                + (
+                    f"issued Express challenge {payment.express_challenge_type}."
+                    if express_allowed
+                    else f"Express not active ({express_reason}, cap ₹{effective_cap / 100.0:.2f})."
+                )
+            ),
+        )
+    )
+    await db.commit()
+    await db.refresh(payment)
+    return await _build_payment_response(payment, db, include_express_challenge=express_allowed)
+
+
+@router.post("/payments/{session_id}/express-authorize", response_model=PaymentSessionResponse)
+async def express_authorize_payment(
+    session_id: str,
+    req: ExpressAuthorizeRequest,
+    request: Request,
+    current_user: User = Depends(require_role(["store", "admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    FacePay Express — Mobile-Free Contactless Customer Consent Endpoint.
+    Requires:
+    - Demo/sandbox Express mode enabled (`settings.is_express_checkout_enabled()`).
+    - Verified matched customer with explicit Express opt-in and amount <= effective Express cap.
+    - Unexpired session + unexpired single-use HMAC-bound `express_challenge_nonce`.
+    - Live multi-frame gesture sequence (>= 2 distinct frames, none replaying `/scan`) verified via:
+      MiniFASNet PAD live check on every frame + ArcFace identity continuity + pixel motion + deliberate
+      landmark displacement matching the server-issued `HEAD_NOD` / `HEAD_TURN` / `HEAD_TILT` challenge.
+    Atomic settlement runs strictly through `_settle_payment_atomically` after burning the Express nonce.
+    """
+    rate_limiter.check("merchant_scan", client_identifier(request, current_user.id), settings.RATE_LIMIT_SCAN_PER_MIN, 60)
+    actor_id = current_user.id
+    actor_role = current_user.role
+
+    if not settings.is_express_checkout_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "EXPRESS_DISABLED_IN_CONFIG",
+                "message": "FacePay Express contactless confirmation is disabled in this environment configuration.",
+            },
+        )
+
+    payment = (await db.execute(select(PaymentSession).where(PaymentSession.id == session_id))).scalar_one_or_none()
+    if not payment:
+        raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": "Payment session not found"})
+
+    store = await db.get(Store, payment.store_id)
+    device = await db.get(Device, payment.device_id)
+    if actor_role == "store":
+        if payment.merchant_user_id != actor_id or not store or store.owner_id != actor_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "FORBIDDEN", "message": "Not authorized to authorize another merchant's session."},
+            )
+    if (
+        not store
+        or (store.status or "").lower() != "active"
+        or not device
+        or (device.status or "").lower() != "active"
+        or device.store_id != store.id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "TERMINAL_UNAVAILABLE", "message": "Merchant store or terminal device is inactive."},
+        )
+
+    if payment.status != "AWAITING_AUTHORIZATION":
+        if payment.status == "SUCCEEDED":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"code": "APPROVAL_TOKEN_REUSED", "message": "Payment session was already settled."},
+            )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "SESSION_NOT_AWAITING_AUTHORIZATION",
+                "message": f"Payment session {session_id} cannot use Express consent in status '{payment.status}'.",
+            },
+        )
+
+    now = datetime.now(timezone.utc)
+    if ensure_utc(payment.expires_at) <= now:
+        payment.status = "EXPIRED"
+        payment.failure_reason = "Payment session expired before contactless Express consent"
+        payment.capture_auth_token = None
+        payment.auth_token_expires_at = None
+        payment.express_challenge_nonce = None
+        payment.express_challenge_type = None
+        payment.express_challenge_expires_at = None
+        await _sync_linked_pos_invoice_status(payment, "FAILED", db)
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "PAYMENT_SESSION_EXPIRED", "message": "Payment session expired before customer confirmation."},
+        )
+
+    if req.expected_amount_paise is not None and req.expected_amount_paise != payment.amount_paise:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "AMOUNT_MISMATCH", "message": "Requested confirmation amount does not match server payment session."},
+        )
+    if req.expected_merchant_id is not None and req.expected_merchant_id != payment.merchant_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "MERCHANT_MISMATCH", "message": "Merchant identifier does not match payment session."},
+        )
+    if req.expected_store_id is not None and req.expected_store_id != payment.store_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "STORE_MISMATCH", "message": "Store identifier does not match payment session."},
+        )
+
+    if not payment.customer_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "CUSTOMER_AUTHORIZATION_REQUIRED", "message": "Identify the customer via live scan first."},
+        )
+
+    cust_id_val = payment.customer_user_id
+    customer_user = await db.get(User, cust_id_val)
+    has_consent = await _has_valid_biometric_payment_consent(customer_user, db)
+    express_allowed, express_reason, effective_cap = _resolve_express_eligibility(
+        payment,
+        customer_user,
+        has_consent=has_consent,
+    )
+    if not express_allowed:
+        db.add(
+            PaymentAuditLog(
+                payment_session_id=payment.id,
+                actor_id=actor_id,
+                previous_state="AWAITING_AUTHORIZATION",
+                new_state="AWAITING_AUTHORIZATION",
+                reason=f"Blocked Express confirmation: {express_reason or 'NOT_ELIGIBLE'} (cap ₹{effective_cap / 100.0:.2f}).",
+            )
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": express_reason or "EXPRESS_NOT_ELIGIBLE",
+                "message": (
+                    f"Account or amount (₹{payment.amount_paise / 100.0:.2f}) is not eligible for FacePay Express "
+                    f"(limit ₹{effective_cap / 100.0:.2f}); complete one-time POS consent or approve via customer session."
+                ),
+            },
+        )
+
+    cust_name_safe = customer_user.name if customer_user else "Customer"
+    tmpl = (
+        await db.execute(
+            select(BiometricTemplate)
+            .where(BiometricTemplate.user_id == cust_id_val, BiometricTemplate.status == "Active")
+            .order_by(BiometricTemplate.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not tmpl:
+        payment.status = "FAILED"
+        payment.failure_reason = "UNVALIDATED_BIOMETRIC: Customer biometric enrollment is no longer active."
+        payment.capture_auth_token = None
+        payment.auth_token_expires_at = None
+        payment.express_challenge_nonce = None
+        payment.express_challenge_type = None
+        payment.express_challenge_expires_at = None
+        await _sync_linked_pos_invoice_status(payment, "FAILED", db)
+        db.add(
+            PaymentAuditLog(
+                payment_session_id=payment.id,
+                actor_id=actor_id,
+                previous_state="AWAITING_AUTHORIZATION",
+                new_state="FAILED",
+                reason="Blocked Express confirmation: no Active BiometricTemplate found.",
+            )
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "BIOMETRIC_PAYMENT_NOT_ELIGIBLE",
+                "message": "Customer requires an active approved facial template before payment authorization.",
+            },
+        )
+
+    tmpl_id = tmpl.id
+    tmpl_user_id = tmpl.user_id
+    tmpl_data = tmpl.template_data
+
+    if (
+        not payment.express_challenge_nonce
+        or not payment.express_challenge_type
+        or not payment.express_challenge_expires_at
+    ):
+        if payment.express_challenge_type and not payment.express_challenge_nonce:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "INVALID_EXPRESS_CHALLENGE",
+                    "message": "Express challenge nonce was already consumed by a concurrent request.",
+                },
+            )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "INVALID_EXPRESS_CHALLENGE",
+                "message": "Express challenge has already been consumed or was not issued for this session.",
+            },
+        )
+
+    if ensure_utc(payment.express_challenge_expires_at) <= now:
+        payment.express_challenge_nonce = None
+        payment.express_challenge_type = None
+        payment.express_challenge_expires_at = None
+        db.add(
+            PaymentAuditLog(
+                payment_session_id=payment.id,
+                actor_id=actor_id,
+                previous_state="AWAITING_AUTHORIZATION",
+                new_state="AWAITING_AUTHORIZATION",
+                reason="Rejected Express confirmation: contactless gesture challenge expired.",
+            )
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "EXPRESS_CHALLENGE_EXPIRED",
+                "message": "Contactless consent challenge expired. Restart checkout or approve from your phone.",
+            },
+        )
+
+    expected_proof = compute_express_challenge_proof(payment)
+    provided_proof = (req.express_challenge_nonce or "").strip()
+    if not provided_proof or not secrets.compare_digest(provided_proof, expected_proof):
+        db.add(
+            PaymentAuditLog(
+                payment_session_id=payment.id,
+                actor_id=actor_id,
+                previous_state="AWAITING_AUTHORIZATION",
+                new_state="AWAITING_AUTHORIZATION",
+                reason="Rejected Express confirmation: missing, forged, or mismatched HMAC express_challenge_nonce.",
+            )
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "INVALID_EXPRESS_CHALLENGE",
+                "message": "Missing, tampered, or invalid Express challenge proof.",
+            },
+        )
+
+    if len(req.captures) < 2:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "INSUFFICIENT_GESTURE_FRAMES", "message": "At least 2 gesture frames are required."},
+        )
+
+    decoded_frames = []
+    frame_hashes = []
+    source_parts = []
+    req_input_modes = []
+    for cap in req.captures:
+        source_str = str(getattr(cap, "source", "") or "")
+        source_lower = source_str.strip().lower()
+        if settings.ENV.strip().lower() == "production" and ("fixture" in source_lower or "dataset" in source_lower):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "FIXTURE_CAPTURE_FORBIDDEN",
+                    "message": "Synthetic or dataset capture sources are forbidden in production checkout.",
+                },
+            )
+        if not cap.image:
+            raise HTTPException(status_code=422, detail={"code": "INVALID_IMAGE", "message": "Gesture frame missing image data."})
+        img = ml_adapter.decode_base64_image(cap.image)
+        if img is None:
+            raise HTTPException(status_code=422, detail={"code": "INVALID_IMAGE", "message": "Invalid base64 gesture image."})
+        img_hash = hashlib.sha256(cap.image.encode("utf-8")).hexdigest()
+        decoded_frames.append(img)
+        frame_hashes.append(img_hash)
+        if source_str:
+            source_parts.append(source_str)
+        cap_mode = getattr(cap, "input_mode", None)
+        if cap_mode:
+            req_input_modes.append(str(cap_mode))
+
+    if len(set(frame_hashes)) != len(frame_hashes) or (
+        payment.capture_hash and any(secrets.compare_digest(payment.capture_hash, fh) for fh in frame_hashes)
+    ):
+        payment.status = "FAILED"
+        payment.failure_reason = "REPLAY_ATTACK_DETECTED: Static or replayed frame rejected during contactless Express consent."
+        payment.liveness_status = "SPOOF_DETECTED"
+        payment.attack_type = "VIDEO_REPLAY"
+        payment.liveness_score = 0.0
+        payment.capture_auth_token = None
+        payment.auth_token_expires_at = None
+        payment.express_challenge_nonce = None
+        payment.express_challenge_type = None
+        payment.express_challenge_expires_at = None
+        await _sync_linked_pos_invoice_status(payment, "FAILED", db)
+        db.add(
+            PaymentAuditLog(
+                payment_session_id=payment.id,
+                actor_id=actor_id,
+                previous_state="AWAITING_AUTHORIZATION",
+                new_state="FAILED",
+                reason="Security alert: Duplicate or replayed frame bytes rejected in Express authorization. Zero debit.",
+            )
+        )
+        await db.commit()
+        return await _build_payment_response(payment, db)
+
+    expected_seed = payment.express_challenge_nonce
+    expected_type = payment.express_challenge_type
+    expected_baseline = payment.express_baseline_pose
+    expected_exp = ensure_utc(payment.express_challenge_expires_at)
+
+    await _begin_serialized_sqlite_if_needed(db)
+    claim_express_stmt = (
+        update(PaymentSession)
+        .where(
+            PaymentSession.id == session_id,
+            PaymentSession.status == "AWAITING_AUTHORIZATION",
+            PaymentSession.express_challenge_nonce == expected_seed,
+        )
+        .values(express_challenge_nonce=None, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if (await db.execute(claim_express_stmt)).rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "INVALID_EXPRESS_CHALLENGE",
+                "message": "Express challenge nonce was already consumed by a concurrent confirmation.",
+            },
+        )
+    await db.commit()
+
+    payment = (await db.execute(select(PaymentSession).where(PaymentSession.id == session_id))).scalar_one()
+
+    input_mode = f"{' '.join(req_input_modes)} {' '.join(source_parts)}".strip() or "RAW_RGB"
+    try:
+        verify_res = ml_adapter.verify_express_consent_sequence(
+            frames=decoded_frames,
+            challenge_type=expected_type,
+            baseline_pose=expected_baseline,
+            enrolled_template={
+                "template_id": tmpl_id,
+                "user_id": tmpl_user_id,
+                "username": cust_name_safe,
+                "encrypted_template": tmpl_data,
+            },
+            match_threshold=settings.BIOMETRIC_MATCH_THRESHOLD,
+            input_mode=input_mode,
+        )
+    except Exception:
+        verify_res = {
+            "verified": False,
+            "status": "EXPRESS_POSE_UNAVAILABLE",
+            "message": "Facial pose orientation could not be calculated reliably. Keep your face centered and retry.",
+        }
+
+    if not verify_res.get("verified"):
+        v_status = str(verify_res.get("status") or "EXPRESS_CONSENT_FAILED")
+        v_msg = str(verify_res.get("message") or "Contactless gesture consent verification failed.")
+        if verify_res.get("liveness_status"):
+            payment.liveness_status = str(verify_res["liveness_status"])
+        if verify_res.get("liveness_score") is not None:
+            payment.liveness_score = float(verify_res["liveness_score"])
+        if verify_res.get("attack_type"):
+            payment.attack_type = str(verify_res["attack_type"])
+        payment.updated_at = now
+
+        if v_status == "EXPRESS_POSE_UNAVAILABLE":
+            payment.failure_reason = f"EXPRESS_POSE_UNAVAILABLE: {v_msg}"
+            db.add(
+                PaymentAuditLog(
+                    payment_session_id=payment.id,
+                    actor_id=cust_id_val,
+                    previous_state="AWAITING_AUTHORIZATION",
+                    new_state="AWAITING_AUTHORIZATION",
+                    reason=f"Express pose unavailable ({expected_type}): {v_msg}. Zero debit.",
+                )
+            )
+            await db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "code": "EXPRESS_POSE_UNAVAILABLE",
+                    "message": v_msg,
+                },
+            )
+
+        if v_status in ("EXPRESS_GESTURE_NOT_DETECTED", "STATIC_OR_REPLAY_REJECTED") and expected_exp > datetime.now(timezone.utc):
+            payment.failure_reason = f"{v_status}: {v_msg}"
+            payment.express_challenge_type = expected_type
+            payment.express_challenge_nonce = secrets.token_urlsafe(24)
+            payment.express_challenge_expires_at = expected_exp
+            db.add(
+                PaymentAuditLog(
+                    payment_session_id=payment.id,
+                    actor_id=cust_id_val,
+                    previous_state="AWAITING_AUTHORIZATION",
+                    new_state="AWAITING_AUTHORIZATION",
+                    reason=f"Express movement check not satisfied ({v_status}, {expected_type}, metrics={verify_res.get('metrics', {})}). Rotated challenge issued. Zero debit.",
+                )
+            )
+            await db.commit()
+            await db.refresh(payment)
+            return await _build_payment_response(payment, db, include_express_challenge=True)
+
+        payment.capture_hash = frame_hashes[-1]
+        payment.status = "FAILED"
+        payment.failure_reason = f"{v_status}: {v_msg}"
+        payment.capture_auth_token = None
+        payment.auth_token_expires_at = None
+        payment.express_challenge_nonce = None
+        payment.express_challenge_type = None
+        payment.express_challenge_expires_at = None
+        await _sync_linked_pos_invoice_status(payment, "FAILED", db)
+        db.add(
+            PaymentAuditLog(
+                payment_session_id=payment.id,
+                actor_id=actor_id,
+                previous_state="AWAITING_AUTHORIZATION",
+                new_state="FAILED",
+                reason=f"Express consent declined ({v_status}): {v_msg}. Zero debit.",
+            )
+        )
+        await db.commit()
+        return await _build_payment_response(payment, db)
+
+    payment.capture_hash = frame_hashes[-1]
+    payment.liveness_status = str(verify_res.get("liveness_status", "LIVE"))
+    payment.liveness_score = float(verify_res.get("liveness_score", 1.0))
+    payment.attack_type = str(verify_res.get("attack_type", "NONE"))
+    payment.failure_reason = None
+    if (
+        not payment.capture_auth_token
+        or not payment.auth_token_expires_at
+        or ensure_utc(payment.auth_token_expires_at) < now
+    ):
+        payment.capture_auth_token = secrets.token_urlsafe(32)
+        payment.auth_token_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=180))
+    payment.updated_at = now
+    db.add(
+        PaymentAuditLog(
+            payment_session_id=payment.id,
+            actor_id=cust_id_val,
+            previous_state="AWAITING_AUTHORIZATION",
+            new_state="AWAITING_AUTHORIZATION",
+            reason=(
+                f"FacePay Express gesture consent verified ({expected_type}, "
+                f"min_sim={verify_res.get('similarity_min', 0):.2f}, "
+                f"liveness={verify_res.get('liveness_score', 1.0):.2f}, "
+                f"metrics={verify_res.get('metrics', {})})."
+            ),
+        )
+    )
+    await db.commit()
+    await db.refresh(payment)
+
+    approval_proof = compute_customer_approval_proof(payment)
+    return await _settle_payment_atomically(
+        session_id=session_id,
+        authorizer_user_id=cust_id_val,
+        db=db,
+        approval_proof=approval_proof,
+        require_challenge_proof=True,
+        expected_amount_paise=req.expected_amount_paise,
+        expected_merchant_id=req.expected_merchant_id,
+        expected_store_id=req.expected_store_id,
+        idempotency_key=req.idempotency_key,
+        auth_reason=f"FacePay Express contactless gesture consent ({expected_type}, min_sim={verify_res.get('similarity_min', 0):.2f})",
     )
 
 

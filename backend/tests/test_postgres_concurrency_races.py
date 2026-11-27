@@ -281,3 +281,146 @@ async def test_postgres_concurrency_races_and_constraints(monkeypatch):
                 debits = sum(e.amount_paise for e in all_entries if e.entry_type == "debit")
                 credits = sum(e.amount_paise for e in all_entries if e.entry_type == "credit")
                 assert debits == credits
+
+
+@pytest.mark.skipif(not IS_ISOLATED_PG, reason="Isolated local PostgreSQL server (FACEPAY_ISOLATED_PG_TEST_URL) not active")
+@pytest.mark.anyio
+async def test_postgres_express_concurrency_races(monkeypatch):
+    """
+    Executes true PostgreSQL 18 concurrency races for FacePay Express contactless consent:
+    1. Simultaneous double Express `/express-authorize` on same session -> [200, 409], single debit.
+    2. Simultaneous Express `/express-authorize` vs Mobile `/authorize` on same session -> [200, 409], single debit.
+    3. Concurrent Express overspending race across 2 sessions against ₹400 balance (₹250 each) -> 1 SUCCEEDED, 1 FAILED, zero negative balance.
+    """
+    rate_limiter.reset()
+    sfx = uuid.uuid4().hex[:6]
+    env = await _seed_pg_env(sfx, customer_balance_paise=40_000)  # ₹400.00 — Express enabled by default without toggle!
+
+    monkeypatch.setattr(
+        ml_adapter,
+        "identify",
+        lambda **_kw: {
+            "status": "MATCH",
+            "matched_user_id": env["c_id"],
+            "matched_username": "PG Customer",
+            "similarity_score": 0.96,
+            "liveness_status": "LIVE",
+            "liveness_score": 0.99,
+            "attack_type": "NONE",
+        },
+    )
+    monkeypatch.setattr(
+        ml_adapter,
+        "verify_express_consent_sequence",
+        lambda **_kw: {
+            "verified": True,
+            "status": "CONSENT_VERIFIED",
+            "similarity_min": 0.95,
+            "liveness_status": "LIVE",
+            "liveness_score": 0.99,
+            "attack_type": "NONE",
+            "metrics": {},
+        },
+    )
+
+    f0, f1, f2 = _dummy_b64(71), _dummy_b64(72), _dummy_b64(73)
+    transport = ASGITransport(app=app)
+    async with (
+        AsyncClient(transport=transport, base_url="http://test") as m1,
+        AsyncClient(transport=transport, base_url="http://test") as m2,
+        AsyncClient(transport=transport, base_url="http://test") as c1,
+    ):
+        assert (await m1.post("/auth/login", json={"email": env["m_email"], "password": "MerchantPg#2026"})).status_code == 200
+        assert (await m2.post("/auth/login", json={"email": env["m_email"], "password": "MerchantPg#2026"})).status_code == 200
+        assert (await c1.post("/auth/login", json={"email": env["c_email"], "password": "CustomerPg#2026"})).status_code == 200
+
+        # 1. Double concurrent Express confirmation on ₹80 session
+        p1 = (await m1.post("/merchant/payments", json={"amount_paise": 8_000, "device_id": env["dev_id"]})).json()
+        s1 = (
+            await m1.post(
+                f"/merchant/payments/{p1['id']}/scan",
+                json={"capture": {"image": f0, "source": "browser-rgb", "sampleId": "PGE1"}, "challenge_nonce": p1["challenge_nonce"]},
+            )
+        ).json()
+        exp_payload = {
+            "express_challenge_nonce": s1["express_challenge_nonce"],
+            "expected_amount_paise": 8_000,
+            "expected_merchant_id": env["m_id"],
+            "expected_store_id": env["store_id"],
+            "captures": [
+                {"image": f1, "source": "browser-rgb", "sampleId": "PGE-A"},
+                {"image": f2, "source": "browser-rgb", "sampleId": "PGE-B"},
+            ],
+        }
+        er1, er2 = await asyncio.gather(
+            m1.post(f"/merchant/payments/{p1['id']}/express-authorize", json=exp_payload),
+            m2.post(f"/merchant/payments/{p1['id']}/express-authorize", json=exp_payload),
+        )
+        assert sorted([er1.status_code, er2.status_code]) == [200, 409]
+        async with AsyncSessionLocal() as db:
+            assert (await db.get(Wallet, env["cw_id"])).balance_paise == 32_000
+            assert (await db.get(Wallet, env["mw_id"])).balance_paise == 8_000
+
+        # 2. Simultaneous Express vs Mobile Approval race on ₹70 session
+        p2 = (await m1.post("/merchant/payments", json={"amount_paise": 7_000, "device_id": env["dev_id"]})).json()
+        s2 = (
+            await m1.post(
+                f"/merchant/payments/{p2['id']}/scan",
+                json={"capture": {"image": f0, "source": "browser-rgb", "sampleId": "PGE2"}, "challenge_nonce": p2["challenge_nonce"]},
+            )
+        ).json()
+        mob_tok = (await c1.get(f"/merchant/payments/{p2['id']}/approval-challenge")).json()["capture_auth_token"]
+        rex, rmob = await asyncio.gather(
+            m1.post(
+                f"/merchant/payments/{p2['id']}/express-authorize",
+                json={
+                    "express_challenge_nonce": s2["express_challenge_nonce"],
+                    "captures": [
+                        {"image": f1, "source": "browser-rgb", "sampleId": "PM-A"},
+                        {"image": f2, "source": "browser-rgb", "sampleId": "PM-B"},
+                    ],
+                },
+            ),
+            c1.post(
+                f"/merchant/payments/{p2['id']}/authorize",
+                json={"confirmed": True, "capture_auth_token": mob_tok},
+            ),
+        )
+        assert sorted([rex.status_code, rmob.status_code]) == [200, 409]
+        async with AsyncSessionLocal() as db:
+            assert (await db.get(Wallet, env["cw_id"])).balance_paise == 25_000
+            assert (await db.get(Wallet, env["mw_id"])).balance_paise == 15_000
+
+        # 3. Concurrent Express overspending race: two ₹200 sessions vs ₹250 balance -> 1 SUCCEEDED, 1 FAILED
+        pa = (await m1.post("/merchant/payments", json={"amount_paise": 20_000, "device_id": env["dev_id"]})).json()
+        pb = (await m1.post("/merchant/payments", json={"amount_paise": 20_000, "device_id": env["dev_id"]})).json()
+        sa = (
+            await m1.post(
+                f"/merchant/payments/{pa['id']}/scan",
+                json={"capture": {"image": f0, "source": "browser-rgb", "sampleId": "POVA"}, "challenge_nonce": pa["challenge_nonce"]},
+            )
+        ).json()
+        sb = (
+            await m1.post(
+                f"/merchant/payments/{pb['id']}/scan",
+                json={"capture": {"image": f0, "source": "browser-rgb", "sampleId": "POVB"}, "challenge_nonce": pb["challenge_nonce"]},
+            )
+        ).json()
+        roa, rob = await asyncio.gather(
+            m1.post(
+                f"/merchant/payments/{pa['id']}/express-authorize",
+                json={"express_challenge_nonce": sa["express_challenge_nonce"], "captures": [{"image": f1, "source": "browser-rgb", "sampleId": "O1"}, {"image": f2, "source": "browser-rgb", "sampleId": "O2"}]},
+            ),
+            m2.post(
+                f"/merchant/payments/{pb['id']}/express-authorize",
+                json={"express_challenge_nonce": sb["express_challenge_nonce"], "captures": [{"image": f1, "source": "browser-rgb", "sampleId": "O3"}, {"image": f2, "source": "browser-rgb", "sampleId": "O4"}]},
+            ),
+        )
+        assert sorted([roa.json()["status"], rob.json()["status"]]) == ["FAILED", "SUCCEEDED"]
+        async with AsyncSessionLocal() as db:
+            assert (await db.get(Wallet, env["cw_id"])).balance_paise == 5_000
+            assert (await db.get(Wallet, env["mw_id"])).balance_paise == 35_000
+            all_entries = (await db.execute(select(LedgerEntry))).scalars().all()
+            assert sum(e.amount_paise for e in all_entries if e.entry_type == "debit") == sum(
+                e.amount_paise for e in all_entries if e.entry_type == "credit"
+            )

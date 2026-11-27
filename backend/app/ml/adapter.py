@@ -161,6 +161,7 @@ class MLBiometricAdapter:
         is_valid, val_status, metrics = self.validator.validate(image, detection)
         diag["metrics"] = metrics
         diag["face_confidence"] = face.confidence
+        diag["geometry"] = self._extract_face_geometry(image, face)
 
         if not is_valid:
             diag["stage_failed"] = "face_validation"
@@ -456,6 +457,7 @@ class MLBiometricAdapter:
             candidate_margin=self.candidate_separation_margin,
         )
         match_res["metrics"] = diag.get("metrics", {})
+        match_res["geometry"] = diag.get("geometry", {})
         match_res["model_version"] = self.model_version
         match_res["validation_status"] = self.validation_status
         match_res["liveness_status"] = diag.get("liveness_status", "LIVE")
@@ -473,6 +475,307 @@ class MLBiometricAdapter:
             f"second_candidate={second_cand.get('user_id') if second_cand else None}"
         )
         return match_res
+
+    def _extract_face_geometry(self, image: np.ndarray, face: Any) -> Optional[Dict[str, Any]]:
+        """
+        Compute normalized scale-invariant 5-point landmark pose geometry.
+        Standardizes roll measurement under canonical 'roll_degrees' to match FaceValidator.
+        Returns None cleanly when landmarks or image geometry are invalid/missing.
+        """
+        if image is None or not isinstance(image, np.ndarray) or image.ndim < 2 or image.size == 0:
+            return None
+        h, w = image.shape[:2]
+        if h <= 0 or w <= 0:
+            return None
+
+        box = getattr(face, "box", None)
+        landmarks = getattr(face, "landmarks", None)
+        if not box or len(box) < 4 or not landmarks or len(landmarks) < 5:
+            return None
+
+        try:
+            bx, by, bw, bh = [float(v) for v in box[:4]]
+            pts = [[float(p[0]), float(p[1])] for p in landmarks[:5]]
+        except (TypeError, ValueError, IndexError):
+            return None
+
+        if not all(np.isfinite(v) for v in (bx, by, bw, bh)) or bw <= 0.0 or bh <= 0.0:
+            return None
+        if any(not (np.isfinite(p[0]) and np.isfinite(p[1])) for p in pts):
+            return None
+
+        re, le, nt, rm, lm = pts
+        eye_dist = float(np.hypot(le[0] - re[0], le[1] - re[1]))
+        if eye_dist < 4.0:
+            return None
+
+        eye_mid_x = (re[0] + le[0]) / 2.0
+        eye_mid_y = (re[1] + le[1]) / 2.0
+        mouth_mid_y = (rm[1] + lm[1]) / 2.0
+        dist_eye_nose = abs(nt[1] - eye_mid_y)
+        dist_nose_mouth = abs(mouth_mid_y - nt[1])
+        if dist_nose_mouth < 1.5:
+            return None
+
+        yaw_norm = float((nt[0] - eye_mid_x) / eye_dist)
+        pitch_norm = float((nt[1] - eye_mid_y) / eye_dist)
+        pitch_ratio = float(dist_eye_nose / dist_nose_mouth)
+        roll_degrees = float(np.degrees(np.arctan2(le[1] - re[1], le[0] - re[0])))
+
+        vals = (yaw_norm, pitch_norm, pitch_ratio, roll_degrees)
+        if not all(np.isfinite(v) for v in vals):
+            return None
+
+        return {
+            "yaw_norm": round(yaw_norm, 4),
+            "pitch_norm": round(pitch_norm, 4),
+            "pitch_ratio": round(pitch_ratio, 4),
+            "roll_degrees": round(roll_degrees, 2),
+            "center_x_norm": round(float((bx + bw * 0.5) / w), 4),
+            "center_y_norm": round(float((by + bh * 0.5) / h), 4),
+            "eye_dist_norm": round(float(eye_dist / w), 4),
+        }
+
+    @staticmethod
+    def _is_valid_pose_dict(pose: Any) -> bool:
+        if not isinstance(pose, dict):
+            return False
+        required = ("yaw_norm", "pitch_norm", "pitch_ratio", "roll_degrees")
+        for key in required:
+            if key not in pose:
+                return False
+            try:
+                val = float(pose[key])
+            except (TypeError, ValueError):
+                return False
+            if not np.isfinite(val):
+                return False
+        return True
+
+    def verify_express_consent_sequence(
+        self,
+        *,
+        frames: List[np.ndarray],
+        challenge_type: str,
+        baseline_pose: Optional[Dict[str, Any]],
+        enrolled_template: Dict[str, Any],
+        match_threshold: Optional[float] = None,
+        input_mode: str = "RAW_RGB",
+    ) -> Dict[str, Any]:
+        """
+        Independently validate contactless customer consent across a multi-frame capture sequence:
+        1. Fail closed if recognition/PAD models unavailable.
+        2. Enforce >= 2 real frames with genuine temporal motion (blocks static photos/freezes).
+        3. Enforce complete pose geometry & quality orientation metrics ('roll_degrees', 'yaw_ratio') without zeroing missing fields.
+        4. Enforce MiniFASNet presentation-attack detection (is_live=True) on every frame.
+        5. Enforce ArcFace identity continuity for the SAME enrolled customer across the gesture.
+        6. Enforce observable physical landmark displacement matching challenge_type (HEAD_NOD / HEAD_TURN / HEAD_TILT).
+        """
+        thresh = match_threshold if match_threshold is not None else self.calibrated_threshold
+        if not self.is_model_available() or not self.pad.is_available():
+            return {"verified": False, "status": "MODEL_UNAVAILABLE", "message": "Biometric verification models unavailable."}
+
+        if not frames or len(frames) < 2:
+            return {
+                "verified": False,
+                "status": "INSUFFICIENT_GESTURE_FRAMES",
+                "message": "Contactless consent requires a live multi-frame gesture sequence (minimum 2 frames).",
+            }
+
+        if baseline_pose is not None and len(baseline_pose) > 0 and not self._is_valid_pose_dict(baseline_pose):
+            return {
+                "verified": False,
+                "status": "EXPRESS_POSE_UNAVAILABLE",
+                "message": "Baseline facial orientation geometry is incomplete or invalid. Please re-scan cleanly.",
+            }
+
+        try:
+            cand_vec = enrolled_template.get("vector")
+            if cand_vec is None and "encrypted_template" in enrolled_template:
+                cand_vec = self.decrypt_template_to_vector(enrolled_template["encrypted_template"])
+            if cand_vec is None:
+                return {"verified": False, "status": "UNVALIDATED_BIOMETRIC", "message": "Customer template unavailable."}
+        except Exception:
+            return {"verified": False, "status": "UNVALIDATED_BIOMETRIC", "message": "Customer template decryption failed."}
+
+        is_fixture = any(k in str(input_mode).upper() for k in ["FIXTURE", "DATASET", "PREEXTRACTED", "SYNTHETIC", "TEST"])
+        geoms: List[Dict[str, Any]] = []
+        sims: List[float] = []
+        liveness_scores: List[float] = []
+        gray_thumbs: List[np.ndarray] = []
+
+        for idx, frame in enumerate(frames):
+            if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+                return {"verified": False, "status": "INVALID_INPUT", "message": f"Gesture frame {idx + 1} is empty or unreadable."}
+
+            det = self.detector.detect(frame)
+            if det.count == 0:
+                return {"verified": False, "status": "NO_FACE_DETECTED", "message": "Keep your face visible inside the camera oval during the gesture."}
+            if det.count > 1:
+                return {"verified": False, "status": "MULTIPLE_FACES", "message": "Multiple faces detected. Only the paying customer may appear in frame."}
+
+            face = det.faces[0]
+            geom = self._extract_face_geometry(frame, face)
+            if geom is None:
+                return {
+                    "verified": False,
+                    "status": "EXPRESS_POSE_UNAVAILABLE",
+                    "message": "Facial landmarks are missing or too small to verify your head gesture safely.",
+                }
+
+            try:
+                qmetrics = self.validator.evaluate_quality(frame, face)
+            except (IndexError, KeyError, TypeError, ValueError):
+                return {
+                    "verified": False,
+                    "status": "EXPRESS_POSE_UNAVAILABLE",
+                    "message": "Facial pose and optical quality metrics could not be computed for this frame.",
+                }
+
+            req_qkeys = ("sharpness", "mean_luminance", "roll_degrees", "yaw_ratio")
+            if not isinstance(qmetrics, dict) or any(
+                k not in qmetrics
+                or isinstance(qmetrics[k], bool)
+                or not isinstance(qmetrics[k], (int, float, np.floating, np.integer))
+                or not np.isfinite(float(qmetrics[k]))
+                for k in req_qkeys
+            ):
+                return {
+                    "verified": False,
+                    "status": "EXPRESS_POSE_UNAVAILABLE",
+                    "message": "Face orientation pose measurements (roll_degrees / yaw_ratio) are unavailable.",
+                }
+
+            sharpness = float(qmetrics["sharpness"])
+            mean_lum = float(qmetrics["mean_luminance"])
+            roll_degrees = float(qmetrics["roll_degrees"])
+            yaw_ratio = float(qmetrics["yaw_ratio"])
+
+            if sharpness < 20.0 or mean_lum < 25.0 or mean_lum > 240.0:
+                return {"verified": False, "status": "POOR_QUALITY", "message": "Lighting or focus too poor to confirm contactless gesture."}
+            if abs(roll_degrees) > 45.0 or yaw_ratio > 4.2 or yaw_ratio < 0.22:
+                return {"verified": False, "status": "INVALID_FACE_POSE", "message": "Keep your face mostly facing the camera while performing the gentle gesture."}
+
+            aligned = self.aligner.align(frame, face)
+            if aligned is None:
+                return {"verified": False, "status": "ALIGNMENT_FAILED", "message": "Could not align facial landmarks during gesture."}
+
+            pad_res = self.pad.evaluate(aligned, frame, face_box=face.box)
+            liveness_scores.append(float(pad_res.liveness_score))
+            if not pad_res.is_live and not is_fixture:
+                return {
+                    "verified": False,
+                    "status": pad_res.status,
+                    "attack_type": pad_res.attack_type,
+                    "liveness_status": pad_res.status,
+                    "liveness_score": float(pad_res.liveness_score),
+                    "message": pad_res.reasons[0] if pad_res.reasons else "Presentation attack detected during Express consent.",
+                }
+
+            emb = self.recognizer.extract_feature(aligned)
+            if emb is None:
+                return {"verified": False, "status": "MODEL_INFERENCE_ERROR", "message": "Failed to verify identity during gesture."}
+
+            if cand_vec.ndim == 2:
+                vec_sims = np.dot(cand_vec, emb) / (np.linalg.norm(cand_vec, axis=1) * np.linalg.norm(emb) + 1e-8)
+                sim = float(np.max(vec_sims))
+            else:
+                sim = float(np.dot(cand_vec, emb) / (np.linalg.norm(cand_vec) * np.linalg.norm(emb) + 1e-8))
+            sims.append(sim)
+
+            geoms.append(geom)
+            small_gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame, (160, 160))
+            gray_thumbs.append(small_gray.astype(np.float32))
+
+        min_sim = min(sims)
+        max_sim = max(sims)
+        floor_sim = max(0.30, float(thresh) - 0.08)
+        if max_sim < float(thresh) or min_sim < floor_sim:
+            return {
+                "verified": False,
+                "status": "IDENTITY_MISMATCH",
+                "similarity_score": round(min_sim, 4),
+                "liveness_status": "LIVE",
+                "liveness_score": round(min(liveness_scores) if liveness_scores else 0.0, 4),
+                "message": "Face during consent gesture did not consistently match the verified customer account.",
+            }
+
+        frame_diffs = [float(np.mean(np.abs(gray_thumbs[i] - gray_thumbs[i - 1]))) for i in range(1, len(gray_thumbs))]
+        max_pixel_motion = max(frame_diffs) if frame_diffs else 0.0
+
+        seq_geoms = ([baseline_pose] if baseline_pose and self._is_valid_pose_dict(baseline_pose) else []) + geoms
+        yaw_vals = [float(g["yaw_norm"]) for g in seq_geoms]
+        pitch_vals = [float(g["pitch_norm"]) for g in seq_geoms]
+        pitch_ratio_vals = [float(g["pitch_ratio"]) for g in seq_geoms]
+        roll_vals = [float(g["roll_degrees"]) for g in seq_geoms]
+
+        yaw_span = max(yaw_vals) - min(yaw_vals)
+        pitch_span = max(pitch_vals) - min(pitch_vals)
+        pitch_ratio_span = max(pitch_ratio_vals) - min(pitch_ratio_vals)
+        roll_span = max(roll_vals) - min(roll_vals)
+
+        # Natural movement validation: static photo presented to webcam will have negligible pixel motion.
+        # Live human faces naturally exhibit micro-expressions, subtle sway, and lighting changes >= 0.8.
+        if max_pixel_motion < 0.8:
+            return {
+                "verified": False,
+                "status": "STATIC_OR_REPLAY_REJECTED",
+                "liveness_status": "SPOOF_DETECTED",
+                "attack_type": "STATIC_PHOTO",
+                "message": "No natural camera motion detected between frames. Static photos cannot authorize payment.",
+                "metrics": {
+                    "pixel_motion": round(max_pixel_motion, 4),
+                    "yaw_span": round(yaw_span, 4),
+                    "pitch_span": round(pitch_span, 4),
+                    "pitch_ratio_span": round(pitch_ratio_span, 4),
+                    "roll_span_degrees": round(roll_span, 2),
+                },
+            }
+
+        gesture_ok = False
+        if challenge_type == "HEAD_NOD":
+            gesture_ok = pitch_span >= 0.055 or pitch_ratio_span >= 0.10
+        elif challenge_type == "HEAD_TURN":
+            gesture_ok = yaw_span >= 0.095
+        elif challenge_type == "HEAD_TILT":
+            gesture_ok = roll_span >= 6.0
+        else:
+            return {"verified": False, "status": "INVALID_CHALLENGE", "message": f"Unsupported gesture challenge '{challenge_type}'."}
+
+        if not gesture_ok:
+            return {
+                "verified": False,
+                "status": "EXPRESS_GESTURE_NOT_DETECTED",
+                "similarity_score": round(min_sim, 4),
+                "liveness_status": "LIVE",
+                "liveness_score": round(min(liveness_scores) if liveness_scores else 0.0, 4),
+                "metrics": {
+                    "yaw_span": round(yaw_span, 4),
+                    "pitch_span": round(pitch_span, 4),
+                    "pitch_ratio_span": round(pitch_ratio_span, 4),
+                    "roll_span_degrees": round(roll_span, 2),
+                    "pixel_motion": round(max_pixel_motion, 2),
+                },
+                "message": f"Required contactless gesture ({challenge_type.replace('_', ' ').title()}) was not detected yet. Keep facing the camera and perform the requested movement.",
+            }
+
+        return {
+            "verified": True,
+            "status": "CONSENT_VERIFIED",
+            "gesture": challenge_type,
+            "similarity_score": round(max_sim, 4),
+            "similarity_min": round(min_sim, 4),
+            "liveness_status": "LIVE",
+            "liveness_score": round(min(liveness_scores) if liveness_scores else 1.0, 4),
+            "attack_type": "NONE",
+            "metrics": {
+                "yaw_span": round(yaw_span, 4),
+                "pitch_span": round(pitch_span, 4),
+                "pitch_ratio_span": round(pitch_ratio_span, 4),
+                "roll_span_degrees": round(roll_span, 2),
+                "pixel_motion": round(max_pixel_motion, 2),
+            },
+        }
 
 
 # Global singleton

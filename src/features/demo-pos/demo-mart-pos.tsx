@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "@/lib/api/client";
+import { ApiError } from "@/lib/api/errors";
 import { CaptureStation } from "@/components/camera/capture-station";
 import type {
   Capture,
@@ -64,7 +65,7 @@ function messageFrom(error: unknown): string {
 }
 
 const METHODS: { id: PaymentChoice; label: string; subtitle: string; icon: typeof ScanFace; enabled: boolean }[] = [
-  { id: "facepay", label: "FacePay", subtitle: "Biometric demo wallet", icon: ScanFace, enabled: true },
+  { id: "facepay", label: "FacePay", subtitle: "Express & mobile", icon: ScanFace, enabled: true },
   { id: "upi", label: "UPI", subtitle: "Display only", icon: Smartphone, enabled: false },
   { id: "card", label: "Card", subtitle: "Display only", icon: CreditCard, enabled: false },
   { id: "cash", label: "Cash", subtitle: "Display only", icon: Banknote, enabled: false },
@@ -92,7 +93,15 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
   const [invoices, setInvoices] = useState<POSInvoice[]>([]);
   const [historyError, setHistoryError] = useState("");
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [expressBufferedCount, setExpressBufferedCount] = useState(0);
+  const [consentChecked, setConsentChecked] = useState(false);
+  const [consentBusy, setConsentBusy] = useState(false);
   const scanBusy = useRef(false);
+  const expressBuffer = useRef<Capture[]>([]);
+  const expressBusy = useRef(false);
+  const expressFrameStartRef = useRef<number>(0);
+  const consentPendingRef = useRef(false);
+  const latestConsentCaptureRef = useRef<Capture | null>(null);
 
   useEffect(() => {
     setInvoiceId(makeInvoiceId());
@@ -190,18 +199,116 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
     (latest: PaymentSession) => {
       setSession(latest);
       if (latest.status === "SUCCEEDED") {
+        expressBuffer.current = [];
+        setExpressBufferedCount(0);
         setPhase("success");
         void loadHistory();
       } else if (latest.status === "CANCELLED") {
+        expressBuffer.current = [];
+        setExpressBufferedCount(0);
         setPhase("cancelled");
         void loadHistory();
       } else if (latest.status === "FAILED" || latest.status === "EXPIRED") {
+        expressBuffer.current = [];
+        setExpressBufferedCount(0);
         setPhase("failure");
         setError(latest.failure_reason || `FacePay session ${latest.status.toLowerCase()}.`);
         void loadHistory();
       }
     },
     [loadHistory],
+  );
+
+  const submitExpressSequence = useCallback(
+    async (targetSession: PaymentSession, captures: Capture[]) => {
+      if (
+        !targetSession.express_eligible ||
+        !targetSession.express_challenge_nonce ||
+        captures.length < 2 ||
+        expressBusy.current
+      ) {
+        return;
+      }
+      expressBusy.current = true;
+      setFeedback("Verifying live liveness, identity continuity, and contactless gesture…");
+      setError("");
+      try {
+        const result = await api.expressAuthorizePayment(targetSession.id, {
+          express_challenge_nonce: targetSession.express_challenge_nonce,
+          captures,
+          expected_amount_paise: targetSession.amount_paise,
+          expected_merchant_id: targetSession.merchant_user_id,
+          expected_store_id: targetSession.store_id,
+          idempotency_key: `EXP-${targetSession.id}-${crypto.randomUUID().slice(0, 8)}`,
+        });
+        expressBuffer.current = [];
+        setExpressBufferedCount(0);
+        if (result.status === "SUCCEEDED") {
+          setFeedback("");
+          syncPaymentUpdate(result);
+        } else if (result.status === "AWAITING_AUTHORIZATION") {
+          setSession(result);
+          setFeedback(
+            result.failure_reason?.replace(/^EXPRESS_GESTURE_NOT_DETECTED:\s*/i, "") ||
+              result.express_challenge_prompt ||
+              "Perform the requested contactless head gesture clearly while looking at the camera.",
+          );
+        } else {
+          syncPaymentUpdate(result);
+        }
+      } catch (e: unknown) {
+        expressBuffer.current = [];
+        setExpressBufferedCount(0);
+        const msg = messageFrom(e);
+        const errCode = e instanceof ApiError ? e.code : undefined;
+        const shouldSwitchMobile = Boolean(
+          errCode &&
+            [
+              "EXPRESS_DISABLED_IN_CONFIG",
+              "EXPRESS_OPT_IN_REQUIRED",
+              "EXPRESS_AMOUNT_LIMIT_EXCEEDED",
+              "EXPRESS_CHALLENGE_EXPIRED",
+              "EXPRESS_CONSENT_REQUIRED",
+            ].includes(errCode),
+        );
+        setError(msg);
+        try {
+          const latest = await api.getPayment(targetSession.id);
+          if (latest.status !== "AWAITING_AUTHORIZATION") {
+            syncPaymentUpdate(latest);
+          } else if (shouldSwitchMobile) {
+            setSession((cur) =>
+              cur ? { ...cur, express_eligible: false, express_challenge_nonce: undefined } : cur,
+            );
+            setFeedback(
+              `${msg} You can still approve this payment from your mobile FacePay dashboard.`,
+            );
+          } else {
+            // Do NOT switch to mobile approval on transient/pose/500 exceptions
+            setSession((cur) =>
+              cur ? { ...cur, express_eligible: true, express_challenge_nonce: undefined } : cur,
+            );
+            setFeedback(
+              `${msg} Contactless checkout stayed active — retry contactless scan below.`,
+            );
+          }
+        } catch {
+          if (shouldSwitchMobile) {
+            setSession((cur) =>
+              cur ? { ...cur, express_eligible: false, express_challenge_nonce: undefined } : cur,
+            );
+          } else {
+            setSession((cur) =>
+              cur ? { ...cur, express_eligible: true, express_challenge_nonce: undefined } : cur,
+            );
+          }
+          setFeedback(msg);
+        }
+      } finally {
+        expressBusy.current = false;
+      }
+    },
+    [syncPaymentUpdate],
   );
 
   // Poll authoritative backend settlement status + SSE while awaiting genuine customer confirmation
@@ -254,6 +361,9 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
     setBusy(true);
     setError("");
     setFeedback("");
+    expressBuffer.current = [];
+    expressBusy.current = false;
+    setExpressBufferedCount(0);
     try {
       const checkout = await api.createPosInvoiceCheckout(
         deviceId,
@@ -277,6 +387,9 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
         totalPaise: serverInvoice.total_paise,
       });
       setSession(created);
+      setConsentChecked(false);
+      consentPendingRef.current = false;
+      latestConsentCaptureRef.current = null;
       setPhase("scan");
     } catch (e) {
       setError(messageFrom(e));
@@ -285,51 +398,210 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
     }
   };
 
+  const retryExpressCheckout = async () => {
+    if (!session || !deviceId || !lines.length || busy) return;
+    setBusy(true);
+    setError("");
+    setFeedback("Refreshing contactless FacePay Express verification…");
+    expressBuffer.current = [];
+    expressBusy.current = false;
+    consentPendingRef.current = false;
+    latestConsentCaptureRef.current = null;
+    setConsentChecked(false);
+    setExpressBufferedCount(0);
+    try {
+      await api.cancelPayment(session.id);
+    } catch {
+      // Session may already be expired or closed
+    }
+    try {
+      const checkout = await api.createPosInvoiceCheckout(
+        deviceId,
+        lines.map((l) => ({ sku: l.sku, quantity: l.quantity })),
+        makeInvoiceId(),
+      );
+      const created = checkout.payment_session;
+      const serverInvoice = checkout.invoice;
+      if (created.amount_paise !== serverInvoice.total_paise || created.status !== "AWAITING_SCAN") {
+        throw new Error("Refreshed payment session did not match invoice total.");
+      }
+      setLockedInvoice({
+        id: serverInvoice.id,
+        reference: serverInvoice.invoice_reference,
+        lines: serverInvoice.line_items.map((l) => ({
+          sku: l.sku,
+          name: l.name,
+          quantity: l.quantity,
+          pricePaise: l.unit_price_paise,
+        })),
+        totalPaise: serverInvoice.total_paise,
+      });
+      setSession(created);
+      setPhase("scan");
+      setFeedback("");
+    } catch (err) {
+      setError(messageFrom(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitExpressConsent = useCallback(
+    async (targetSession: PaymentSession, capture: Capture) => {
+      if (consentBusy) return;
+      setConsentBusy(true);
+      setError("");
+      setFeedback("Confirming your live presence and recording one-time biometric consent…");
+      try {
+        const updated = await api.submitExpressConsent(targetSession.id, {
+          consent_given: true,
+          capture,
+        });
+        consentPendingRef.current = false;
+        latestConsentCaptureRef.current = null;
+        expressBuffer.current = [];
+        setExpressBufferedCount(0);
+        setConsentChecked(false);
+        setSession(updated);
+        setFeedback(
+          updated.express_eligible
+            ? updated.express_challenge_prompt ||
+                "Consent recorded! Now complete the contactless head gesture to confirm payment."
+            : updated.failure_reason || "",
+        );
+      } catch (e: unknown) {
+        consentPendingRef.current = false;
+        setError(messageFrom(e));
+        setFeedback("Could not verify consent frame. Look at the camera and retry.");
+      } finally {
+        setConsentBusy(false);
+      }
+    },
+    [consentBusy],
+  );
+
+  const handleAcceptExpressConsent = () => {
+    if (!session || !consentChecked || consentBusy) return;
+    if (latestConsentCaptureRef.current) {
+      const cap = latestConsentCaptureRef.current;
+      latestConsentCaptureRef.current = null;
+      void submitExpressConsent(session, cap);
+      return;
+    }
+    consentPendingRef.current = true;
+    setFeedback("Hold steady in front of the live camera to record one-time consent…");
+  };
+
   const handleCapture = useCallback(
     (capture: Capture) => {
-      if (!session || phase !== "scan" || scanBusy.current) return;
-      scanBusy.current = true;
-      setFeedback("Checking live face and biometric payment eligibility…");
-      void api
-        .scanPayment(session.id, capture, session.challenge_nonce || undefined)
-        .then((result) => {
-          setSession(result);
-          if (result.status === "AWAITING_AUTHORIZATION") {
-            setPhase("confirm");
-            setFeedback("");
-          } else if (result.status === "SUCCEEDED") {
-            setPhase("success");
-            void loadHistory();
-          } else if (result.status === "EXPIRED" || result.status === "CANCELLED") {
-            setPhase("failure");
-            setError(result.failure_reason || `FacePay session ${result.status.toLowerCase()}.`);
-          } else if (result.status === "FAILED") {
-            const reason = result.failure_reason || "";
-            const isRetryable = RETRYABLE_SCAN_CODES.some((code) => reason.includes(code));
-            if (isRetryable && result.challenge_nonce) {
-              setFeedback(reason);
-            } else {
+      if (!session) return;
+      if (phase === "scan") {
+        if (scanBusy.current) return;
+        scanBusy.current = true;
+        setFeedback("Checking live face and biometric payment eligibility…");
+        void api
+          .scanPayment(session.id, capture, session.challenge_nonce || undefined)
+          .then((result) => {
+            setSession(result);
+            if (result.status === "AWAITING_AUTHORIZATION") {
+              expressBuffer.current = [];
+              consentPendingRef.current = false;
+              latestConsentCaptureRef.current = null;
+              setConsentChecked(false);
+              setExpressBufferedCount(0);
+              setPhase("confirm");
+              setFeedback(
+                result.express_eligible
+                  ? result.express_challenge_prompt ||
+                      "Perform the requested contactless head gesture to confirm payment."
+                  : result.express_consent_required
+                    ? "One-time biometric consent required on this terminal to activate contactless Express checkout."
+                    : "",
+              );
+            } else if (result.status === "SUCCEEDED") {
+              setPhase("success");
+              void loadHistory();
+            } else if (result.status === "EXPIRED" || result.status === "CANCELLED") {
               setPhase("failure");
-              setError(reason || "FacePay verification failed. No wallet funds were debited.");
+              setError(result.failure_reason || `FacePay session ${result.status.toLowerCase()}.`);
+            } else if (result.status === "FAILED") {
+              const reason = result.failure_reason || "";
+              const isRetryable = RETRYABLE_SCAN_CODES.some((code) => reason.includes(code));
+              if (isRetryable && result.challenge_nonce) {
+                setFeedback(reason);
+              } else {
+                setPhase("failure");
+                setError(reason || "FacePay verification failed. No wallet funds were debited.");
+              }
+            } else {
+              setFeedback(result.failure_reason || "Hold steady inside the face guide.");
             }
-          } else {
-            setFeedback(result.failure_reason || "Hold steady inside the face guide.");
-          }
-        })
-        .catch((e: unknown) => {
-          setFeedback(`Scan rejected: ${messageFrom(e)}. The wallet was not charged.`);
-        })
-        .finally(() => {
-          scanBusy.current = false;
-        });
+          })
+          .catch((e: unknown) => {
+            setFeedback(`Scan rejected: ${messageFrom(e)}. The wallet was not charged.`);
+          })
+          .finally(() => {
+            scanBusy.current = false;
+          });
+        return;
+      }
+
+      if (phase === "confirm" && session.express_consent_required) {
+        if (consentBusy) return;
+        if (consentPendingRef.current) {
+          consentPendingRef.current = false;
+          void submitExpressConsent(session, capture);
+        } else {
+          latestConsentCaptureRef.current = capture;
+        }
+        return;
+      }
+
+      if (
+        phase === "confirm" &&
+        session.express_eligible &&
+        session.express_challenge_nonce
+      ) {
+        if (expressBusy.current) return;
+        const now = Date.now();
+        // If buffer is empty, capture frame 1 as initial neutral/baseline frame
+        if (expressBuffer.current.length === 0) {
+          expressBuffer.current = [capture];
+          expressFrameStartRef.current = now;
+          setExpressBufferedCount(1);
+          setFeedback(
+            session.express_challenge_prompt
+              ? `${session.express_challenge_prompt} (frame 1/2 captured — perform movement now)`
+              : "Frame 1/2 captured — perform your head movement now.",
+          );
+          return;
+        }
+
+        // In automated tests or mock mode, allow immediate second frame; on live webcam, ensure >= 250ms elapsed
+        const isMockOrTest = capture.source === "fixture" || typeof process !== "undefined" && process.env.NODE_ENV === "test";
+        if (!isMockOrTest && now - expressFrameStartRef.current < 250) {
+          return;
+        }
+
+        const burst = [expressBuffer.current[0], capture];
+        expressBuffer.current = [];
+        setExpressBufferedCount(2);
+        void submitExpressSequence(session, burst);
+      }
     },
-    [session, phase, loadHistory],
+    [session, phase, loadHistory, submitExpressSequence, consentBusy, submitExpressConsent],
   );
 
   const cancelActiveCheckout = async () => {
     if (!session || busy) return;
     setBusy(true);
     setError("");
+    expressBuffer.current = [];
+    expressBusy.current = false;
+    consentPendingRef.current = false;
+    latestConsentCaptureRef.current = null;
+    setConsentChecked(false);
+    setExpressBufferedCount(0);
     try {
       const res = await api.cancelPayment(session.id);
       syncPaymentUpdate(res);
@@ -352,8 +624,15 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
       void cancelActiveCheckout();
       return;
     }
+    expressBuffer.current = [];
+    expressBusy.current = false;
+    consentPendingRef.current = false;
+    latestConsentCaptureRef.current = null;
+    setConsentChecked(false);
+    setExpressBufferedCount(0);
     setSession(null);
     setLockedInvoice(null);
+    setInvoiceId(makeInvoiceId());
     setPhase("idle");
     setFeedback("");
     setError("");
@@ -361,6 +640,12 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
 
   const nextBill = () => {
     if (busy || phase === "confirm") return;
+    expressBuffer.current = [];
+    expressBusy.current = false;
+    consentPendingRef.current = false;
+    latestConsentCaptureRef.current = null;
+    setConsentChecked(false);
+    setExpressBufferedCount(0);
     setCart({});
     setInvoiceId(makeInvoiceId());
     setSession(null);
@@ -418,12 +703,6 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
         </div>
       </header>
 
-      <div className={styles.demoBar}>
-        <ShieldCheck size={16} />
-        <strong>DEMO BILLING SOFTWARE — NO REAL MONEY</strong>
-        <span>Server-validated invoice &amp; customer-authorized FacePay ledger</span>
-      </div>
-
       {tab === "billing" ? (
         <div className={styles.content}>
           <div className={styles.intro}>
@@ -431,8 +710,8 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
               <div className={styles.eyebrow}>RETAIL OPERATIONS / BILLING DESK</div>
               <h1>New customer checkout</h1>
               <p>
-                Create a server-verified invoice, scan the customer&apos;s face, and collect genuine
-                customer approval on their FacePay session before wallet settlement.
+                Create a server-verified invoice, scan the customer&apos;s face automatically, and
+                confirm hands-free via FacePay Express contactless gesture before wallet settlement.
               </p>
             </div>
             <div className={styles.invoiceTag}>
@@ -754,9 +1033,9 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
 
       <footer className={styles.footer}>
         <span>
-          <Landmark size={16} /> DemoMart is fictional and is not affiliated with a real supermarket.
+          <Landmark size={16} /> DemoMart POS is a simulated retail interface for educational demonstration.
         </span>
-        <span>FacePay Educational Payment Simulator · No real money</span>
+        <span>FacePay Simulated Educational Wallet · No real bank transfers</span>
       </footer>
 
       {session && phase !== "idle" && lockedInvoice && (
@@ -766,9 +1045,9 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
               <div className={styles.modalBrand}>
                 <ScanFace size={22} />
                 <span>
-                  <strong>FacePay secure checkout</strong>
+                  <strong>FacePay Express checkout</strong>
                   <small>
-                    {lockedInvoice.reference} · {session.id}
+                    {session.store_name || "DemoMart POS"} · {lockedInvoice.reference}
                   </small>
                 </span>
               </div>
@@ -776,87 +1055,168 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
                 <X size={20} />
               </button>
             </div>
-            <div className={styles.modalBanner}>
-              <ShieldCheck size={15} /> DEMO PAYMENT — NO REAL MONEY
-            </div>
 
-            {phase === "scan" && (
+            {(phase === "scan" || phase === "confirm") && (
               <div className={styles.modalContent}>
-                <div className={styles.checkoutAmount}>
-                  <span>Total payable</span>
-                  <strong>{money(session.amount_paise)}</strong>
-                  <small>Server-locked DemoMart invoice total</small>
-                </div>
-                <h2>Scan customer&apos;s face</h2>
-                <p className={styles.modalLead}>
-                  Position one enrolled customer in front of the live camera. Face recognition only
-                  identifies the customer; it never debits funds.
-                </p>
-                <div className={styles.scannerBox}>
-                  <CaptureStation
-                    mock={false}
-                    deviceId={session.device_id}
-                    autoStart
-                    autoCapture
-                    purpose="payment"
-                    onCapture={handleCapture}
-                  />
-                </div>
-                <p className={styles.scanHint}>
-                  <Clock3 size={16} />
-                  {feedback || "Waiting for a live face. Liveness and identity checks run on the backend."}
-                </p>
-                <button type="button" className={styles.textButton} onClick={closeCheckout}>
-                  Cancel checkout (no payment)
-                </button>
-              </div>
-            )}
+                {phase === "scan" ? (
+                  <div key="checkout-top">
+                    <div className={styles.checkoutAmount}>
+                      <span>{session.store_name || "DemoMart POS"} · Total payable</span>
+                      <strong>{money(session.amount_paise)}</strong>
+                      <small>Server-locked DemoMart invoice total</small>
+                    </div>
+                    <h2>Scan customer&apos;s face</h2>
+                    <p className={styles.modalLead}>
+                      Look directly at the live camera. Face detection, liveness check, and identity
+                      match start automatically — no phone or PIN required for Express customers.
+                    </p>
+                  </div>
+                ) : (
+                  <div key="checkout-top">
+                    <div className={styles.checkoutAmount}>
+                      <span>Paying to {session.store_name || "DemoMart POS"}</span>
+                      <strong>{money(session.amount_paise)}</strong>
+                      <small>Verified customer: {session.customer_name || "Enrolled FacePay Customer"}</small>
+                    </div>
 
-            {phase === "confirm" && (
-              <div className={styles.modalContent}>
-                <div className={styles.successIcon}>
-                  <ShieldCheck size={36} />
-                </div>
-                <h2>Awaiting genuine customer approval</h2>
-                <div className={styles.liveWaitPill}>
-                  <Clock3 size={14} /> Waiting for {session.customer_name || "customer"}&apos;s approval…
-                </div>
-                <p className={styles.modalLead}>
-                  Ask <strong>{session.customer_name}</strong> to sign in on their own FacePay device
-                  (<code>/user/dashboard</code>) and review &amp; tap <strong>Approve &amp; Pay</strong>{" "}
-                  for this exact store and amount. Cashier password fallback is disabled; the terminal
-                  automatically completes once the customer confirms.
-                </p>
-                <div className={styles.reviewBox}>
-                  <div>
-                    <span>Paying to</span>
-                    <strong>{session.store_name || "DemoMart POS"}</strong>
+                    {session.express_eligible ? (
+                      <div className={styles.expressBox} data-testid="express-challenge-box">
+                        <div className={styles.expressTitle}>
+                          <span>FACEPAY EXPRESS · HANDS-FREE CONSENT</span>
+                          <span>Gesture {expressBufferedCount}/2</span>
+                        </div>
+                        <p className={styles.expressPromptText} data-testid="express-challenge-prompt">
+                          {session.express_challenge_prompt ||
+                            "Nod or turn gently toward the camera to confirm payment"}
+                        </p>
+                        <p className={styles.expressMeta}>
+                          Default contactless payment — no phone or PIN required. (Mobile approval at{" "}
+                          <code>/user/dashboard</code> remains available as an optional alternative.)
+                        </p>
+                        {!session.express_challenge_nonce && (
+                          <button
+                            type="button"
+                            className={styles.payButton}
+                            style={{ width: "100%", marginTop: "0.75rem" }}
+                            disabled={busy}
+                            onClick={() => void retryExpressCheckout()}
+                          >
+                            Retry Contactless Verification
+                          </button>
+                        )}
+                      </div>
+                    ) : session.express_consent_required ? (
+                      <div className={styles.expressBox} data-testid="express-consent-box">
+                        <div className={styles.expressTitle}>
+                          <span>ONE-TIME BIOMETRIC PAYMENT CONSENT REQUIRED</span>
+                          <span>POS Verification</span>
+                        </div>
+                        <p className={styles.expressMeta} style={{ marginBottom: "0.65rem", lineHeight: 1.5 }}>
+                          FacePay did not silently enable contactless biometric consent for your account. Confirm once here at the POS terminal while facing the camera to unlock contactless gesture payments for simulated bills up to ₹2,000.00.
+                        </p>
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "flex-start",
+                            gap: "0.55rem",
+                            fontSize: "0.82rem",
+                            color: "#0f2942",
+                            fontWeight: 600,
+                            cursor: "pointer",
+                            marginBottom: "0.75rem",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={consentChecked}
+                            onChange={(e) => setConsentChecked(e.target.checked)}
+                          />
+                          <span>
+                            I consent to live facial liveness &amp; contactless head-gesture verification for FacePay Express checkout.
+                          </span>
+                        </label>
+                        <button
+                          type="button"
+                          className={styles.payButton}
+                          style={{ width: "100%" }}
+                          disabled={!consentChecked || consentBusy}
+                          onClick={handleAcceptExpressConsent}
+                        >
+                          {consentBusy ? "Verifying live frame…" : "Agree & Continue to Gesture Check"}
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        <div className={styles.successIcon} style={{ marginTop: "0.75rem" }}>
+                          <ShieldCheck size={36} />
+                        </div>
+                        <h2>Awaiting genuine customer approval</h2>
+                        <div className={styles.liveWaitPill}>
+                          <Clock3 size={14} /> Waiting for {session.customer_name || "customer"}&apos;s approval…
+                        </div>
+                        <p className={styles.modalLead}>
+                          Ask <strong>{session.customer_name}</strong> to sign in on their own FacePay device
+                          (<code>/user/dashboard</code>) and review &amp; tap <strong>Approve &amp; Pay</strong>{" "}
+                          for <strong>{session.store_name || "DemoMart POS"}</strong> ({money(session.amount_paise)}).
+                          {session.express_ineligible_reason === "EXPRESS_AMOUNT_LIMIT_EXCEEDED" && (
+                            <> This bill exceeds the customer&apos;s Express contactless limit.</>
+                          )}
+                          {session.express_ineligible_reason === "EXPRESS_OPT_IN_REQUIRED" && (
+                            <> Customer has switched preferences to mobile-only approval.</>
+                          )}
+                        </p>
+                      </>
+                    )}
                   </div>
-                  <div>
-                    <span>Customer</span>
-                    <strong>{session.customer_name || "Enrolled FacePay Customer"}</strong>
-                  </div>
-                  <div>
-                    <span>Amount</span>
-                    <strong>{money(session.amount_paise)}</strong>
-                  </div>
-                  <div>
-                    <span>Session reference</span>
-                    <strong>{session.id}</strong>
-                  </div>
-                </div>
+                )}
 
+                {(phase === "scan" ||
+                  (phase === "confirm" &&
+                    (Boolean(session.express_eligible) || Boolean(session.express_consent_required)))) && (
+                  <div key="live-scanner" className={styles.scannerBox}>
+                    <CaptureStation
+                      mock={false}
+                      deviceId={session.device_id}
+                      autoStart
+                      autoCapture
+                      purpose="payment"
+                      onCapture={handleCapture}
+                    />
+                  </div>
+                )}
+
+                {phase === "confirm" && !session.express_eligible && !session.express_consent_required && (
+                  <div className={styles.reviewBox}>
+                    <div>
+                      <span>Paying to</span>
+                      <strong>{session.store_name || "DemoMart POS"}</strong>
+                    </div>
+                    <div>
+                      <span>Customer</span>
+                      <strong>{session.customer_name || "Enrolled FacePay Customer"}</strong>
+                    </div>
+                    <div>
+                      <span>Amount</span>
+                      <strong>{money(session.amount_paise)}</strong>
+                    </div>
+                    <div>
+                      <span>Session reference</span>
+                      <strong>{session.id}</strong>
+                    </div>
+                  </div>
+                )}
+
+                {(feedback || phase === "scan") && (
+                  <p className={styles.scanHint}>
+                    <Clock3 size={16} />
+                    {feedback ||
+                      "Waiting for a live face. Liveness, anti-spoofing, and identity checks run on the backend."}
+                  </p>
+                )}
                 {error && <p className={styles.errorMessage}>{error}</p>}
-                <div className={styles.modalActions} style={{ gridTemplateColumns: "1fr" }}>
-                  <button
-                    className={styles.secondaryButton}
-                    disabled={busy}
-                    type="button"
-                    onClick={() => void cancelActiveCheckout()}
-                  >
-                    Cancel checkout (no charge)
-                  </button>
-                </div>
+                <button type="button" className={styles.textButton} disabled={busy} onClick={closeCheckout}>
+                  Cancel checkout (no charge)
+                </button>
               </div>
             )}
 
@@ -877,9 +1237,13 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
                     type="button"
                     className={styles.payButton}
                     onClick={() => {
+                      expressBuffer.current = [];
+                      expressBusy.current = false;
+                      setExpressBufferedCount(0);
                       setSession(null);
                       setPhase("idle");
                       setLockedInvoice(null);
+                      setInvoiceId(makeInvoiceId());
                       setError("");
                     }}
                   >
@@ -912,11 +1276,17 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
                   </div>
                   <h2>Payment successful</h2>
                   <p className={styles.modalLead}>
-                    DemoMart received simulated FacePay wallet funds verified by customer authorization.
+                    Settled to {session.store_name || "DemoMart POS"} from customer&apos;s FacePay simulated wallet.
                   </p>
                   <div className={styles.paidAmount}>{money(session.amount_paise)}</div>
-                  <div className={styles.receiptBadge}>DEMO TRANSACTION — NO REAL MONEY</div>
+                  <div className={styles.receiptBadge}>
+                    Simulated Educational Wallet · No real bank transfer
+                  </div>
                   <div className={styles.reviewBox}>
+                    <div>
+                      <span>Merchant</span>
+                      <strong>{receipt?.merchant_name || session.store_name || "DemoMart POS"}</strong>
+                    </div>
                     <div>
                       <span>Payment reference</span>
                       <strong>{receiptReference}</strong>
@@ -929,6 +1299,18 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
                       <span>Customer</span>
                       <strong>{receipt?.customer_name || session.customer_name || "FacePay Customer"}</strong>
                     </div>
+                    {session.updated_merchant_balance_rupees != null && (
+                      <div>
+                        <span>Merchant updated balance</span>
+                        <strong>{money(Math.round(session.updated_merchant_balance_rupees * 100))}</strong>
+                      </div>
+                    )}
+                    {session.updated_customer_balance_rupees != null && (
+                      <div>
+                        <span>Customer updated balance</span>
+                        <strong>{money(Math.round(session.updated_customer_balance_rupees * 100))}</strong>
+                      </div>
+                    )}
                     <div>
                       <span>Date &amp; time</span>
                       <strong>

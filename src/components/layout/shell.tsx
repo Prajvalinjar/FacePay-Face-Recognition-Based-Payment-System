@@ -617,7 +617,7 @@ export function Shell({
                     FacePay Checkout Approval Required (Demo Wallet)
                   </strong>
                   <span style={{ fontSize: "0.72rem", fontWeight: 700, padding: "2px 8px", borderRadius: "999px", background: "#ede9fe", color: "#5b21b6" }}>
-                    NO REAL MONEY
+                    Simulated Wallet
                   </span>
                 </div>
                 {pendingApprovals.data.map((item) => (

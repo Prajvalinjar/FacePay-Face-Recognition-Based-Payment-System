@@ -14,6 +14,8 @@ export function BiometricIdFeature({ me }: { me: Person | null }) {
   const qc = useQueryClient();
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deletedBanner, setDeletedBanner] = useState(false);
+  const [expressCapPaise, setExpressCapPaise] = useState<number>(200000);
+  const [expressFeedback, setExpressFeedback] = useState<string>("");
 
   const statusQuery = useQuery({
     queryKey: ["biometricStatus", me?.id],
@@ -21,6 +23,20 @@ export function BiometricIdFeature({ me }: { me: Person | null }) {
     refetchInterval: 5000,
     refetchOnWindowFocus: true,
     staleTime: 0,
+  });
+
+  const expressMutation = useMutation({
+    mutationFn: (input: { enabled: boolean; max_amount_paise?: number }) =>
+      api.updateExpressPreferences(input),
+    onSuccess: (res) => {
+      setExpressFeedback(res.message);
+      void qc.invalidateQueries({ queryKey: ["biometricStatus"] });
+      void qc.invalidateQueries({ queryKey: ["auth-session"] });
+      router.refresh();
+    },
+    onError: (err: unknown) => {
+      setExpressFeedback(err instanceof Error ? err.message : "Could not update FacePay Express settings.");
+    },
   });
 
   const deleteMutation = useMutation({
@@ -196,6 +212,125 @@ export function BiometricIdFeature({ me }: { me: Person | null }) {
             {bio.review_reason}
           </div>
         )}
+
+        {/* FacePay Express Default Contactless Preferences */}
+        <div className="card form-card stack" data-testid="express-preferences-card">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.75rem", flexWrap: "wrap" }}>
+            <div>
+              <h3 style={{ fontSize: "1.05rem", fontWeight: 700, display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                <ScanFace size={18} style={{ color: "#7c3aed" }} />
+                <span>FacePay Express — Contactless Checkout</span>
+              </h3>
+              <p style={{ fontSize: "0.82rem", color: "var(--muted)", marginTop: "0.3rem", lineHeight: 1.5 }}>
+                Enabled automatically in educational demo mode once your face template is active and payment-eligible — no toggle needed before paying hands-free with a live on-screen head gesture.
+              </p>
+            </div>
+            <span
+              className="badge"
+              style={{
+                background: (bio?.express_checkout_enabled ?? true) ? "#ecfdf5" : "#f1f5f9",
+                color: (bio?.express_checkout_enabled ?? true) ? "#047857" : "#475569",
+                border: `1px solid ${(bio?.express_checkout_enabled ?? true) ? "#a7f3d0" : "#cbd5e1"}`,
+              }}
+            >
+              {(bio?.express_checkout_enabled ?? true)
+                ? `Active by Default (up to ₹${((bio?.express_max_amount_paise ?? expressCapPaise) / 100).toFixed(0)})`
+                : "Mobile Approval Only"}
+            </span>
+          </div>
+
+          {expressFeedback && (
+            <div className="notice success" role="status">
+              <CheckCircle2 size={16} />
+              <span>{expressFeedback}</span>
+            </div>
+          )}
+
+          {!paymentEligible && (
+            <div className="notice" style={{ fontSize: "0.82rem", color: "#92400e", background: "#fffbeb", borderColor: "#fde68a" }}>
+              <AlertTriangle size={16} />
+              <span>Activate face enrollment and retail payment eligibility before opting into FacePay Express.</span>
+            </div>
+          )}
+
+          {bio?.express_system_enabled === false && (
+            <div className="notice" style={{ fontSize: "0.82rem", color: "#991b1b", background: "#fef2f2", borderColor: "#fecaca" }}>
+              <AlertTriangle size={16} />
+              <span>FacePay Express is disabled in the current backend security policy; standard mobile session approval remains active.</span>
+            </div>
+          )}
+
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: "0.85rem",
+              paddingTop: "0.75rem",
+              borderTop: "1px solid var(--line)",
+            }}
+          >
+            <label className="field" style={{ minWidth: "210px", marginBottom: 0 }}>
+              <span style={{ fontSize: "0.78rem", color: "var(--muted)" }}>Per-transaction Express limit</span>
+              <select
+                value={String(
+                  Math.min(
+                    expressCapPaise,
+                    bio?.express_system_cap_paise ?? 200000,
+                  ),
+                )}
+                disabled={!paymentEligible || expressMutation.isPending || bio?.express_system_enabled === false}
+                onChange={(e) => setExpressCapPaise(Number(e.target.value))}
+              >
+                <option value="50000">₹500.00 max</option>
+                <option value="100000">₹1,000.00 max</option>
+                <option value="200000">₹2,000.00 max</option>
+              </select>
+            </label>
+
+            <div className="actions">
+              {bio?.express_checkout_enabled &&
+                expressCapPaise !== (bio?.express_max_amount_paise ?? 200000) && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={!paymentEligible || expressMutation.isPending || bio?.express_system_enabled === false}
+                    onClick={() =>
+                      expressMutation.mutate({
+                        enabled: true,
+                        max_amount_paise: expressCapPaise,
+                      })
+                    }
+                  >
+                    Save Limit
+                  </Button>
+                )}
+              <Button
+                type="button"
+                variant={(bio?.express_checkout_enabled ?? true) ? "outline" : "default"}
+                disabled={!paymentEligible || expressMutation.isPending || bio?.express_system_enabled === false}
+                onClick={() =>
+                  expressMutation.mutate({
+                    enabled: !(bio?.express_checkout_enabled ?? true),
+                    max_amount_paise: expressCapPaise,
+                  })
+                }
+              >
+                <ShieldCheck size={15} />
+                {expressMutation.isPending
+                  ? "Updating…"
+                  : (bio?.express_checkout_enabled ?? true)
+                    ? "Switch to Mobile-Only Approval"
+                    : "Re-enable FacePay Express"}
+              </Button>
+            </div>
+          </div>
+
+          <p style={{ fontSize: "0.75rem", color: "var(--muted)", margin: 0 }}>
+            Educational wallet simulation safeguard: bills above your Express cap or opted-out accounts fall back to optional mobile approval.
+          </p>
+        </div>
 
         {/* Security, Retention & Deletion Controls */}
         <div className="card form-card stack">

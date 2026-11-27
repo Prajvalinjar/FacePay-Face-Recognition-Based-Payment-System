@@ -819,3 +819,994 @@ async def test_refund_ownership_isolation_and_double_refund_prevention(monkeypat
             mw = await db.get(Wallet, f"WLT-M1-{sfx}")
             assert cw.balance_paise == 50_000
             assert mw.balance_paise == 0
+
+
+def _make_sequence_frames(frame_count: int = 2) -> list[np.ndarray]:
+    frames: list[np.ndarray] = []
+    for idx in range(frame_count):
+        # Create crisp high-sharpness, natural-luminance frame so real FaceValidator evaluates cleanly
+        arr = np.full((240, 240, 3), 115 + (idx % 3) * 10, dtype=np.uint8)
+        for y in range(60, 180, 6):
+            arr[y:y + 3, 60:180, :] = (65 + idx * 25) % 230
+        for x in range(60, 180, 8):
+            arr[60:180, x:x + 3, (idx % 3)] = 195
+        frames.append(arr)
+    return frames
+
+
+def _encode_frame(arr: np.ndarray) -> str:
+    ok, buf = cv2.imencode(".jpg", arr)
+    assert ok
+    return "data:image/jpeg;base64," + base64.b64encode(buf).decode("ascii")
+
+
+def _install_fake_cv_pipeline(
+    monkeypatch,
+    *,
+    live_flags=None,
+    embeddings=None,
+    landmarks_seq=None,
+    use_real_validator: bool = True,
+    override_validator=None,
+):
+    from types import SimpleNamespace
+    from ml_engine.face.face_validator import FaceValidator
+
+    state = {"idx": 0}
+    target_vec = np.zeros(128, dtype=np.float32)
+    target_vec[0] = 1.0
+
+    class _FakeDetector:
+        def detect(self, _frame):
+            i = state["idx"]
+            if landmarks_seq is not None and i < len(landmarks_seq):
+                lm = landmarks_seq[i]
+            else:
+                lm = [
+                    [100.0, 100.0],
+                    [160.0, 100.0],
+                    [130.0, 130.0],
+                    [110.0, 160.0],
+                    [150.0, 160.0],
+                ]
+            face = SimpleNamespace(box=[60, 60, 130, 130], landmarks=lm, confidence=0.99, det_score=0.99)
+            return SimpleNamespace(count=1, faces=[face])
+
+    class _CanonicalValidatorProxy:
+        def __init__(self):
+            self._real = FaceValidator()
+
+        def evaluate_quality(self, frame, face):
+            return self._real.evaluate_quality(frame, face)
+
+    class _FakeAligner:
+        def align(self, frame, _face):
+            return frame
+
+    class _FakePAD:
+        def is_available(self):
+            return True
+
+        def evaluate(self, _aligned, _frame, face_box=None):
+            i = state["idx"]
+            is_live = live_flags[i] if live_flags and i < len(live_flags) else True
+            return SimpleNamespace(
+                is_live=is_live,
+                status="LIVE" if is_live else "SPOOF_DETECTED",
+                attack_type="NONE" if is_live else "PRINTED_PHOTO",
+                liveness_score=0.98 if is_live else 0.05,
+                reasons=[] if is_live else ["PAD detected spoof presentation attack"],
+            )
+
+    class _FakeRecognizer:
+        def extract_feature(self, _aligned):
+            i = state["idx"]
+            state["idx"] += 1
+            if embeddings and i < len(embeddings):
+                return embeddings[i]
+            return target_vec.copy()
+
+    monkeypatch.setattr(ml_adapter, "is_model_available", lambda: True)
+    monkeypatch.setattr(ml_adapter, "detector", _FakeDetector())
+    if override_validator is not None:
+        monkeypatch.setattr(ml_adapter, "validator", override_validator)
+    elif use_real_validator:
+        monkeypatch.setattr(ml_adapter, "validator", _CanonicalValidatorProxy())
+    monkeypatch.setattr(ml_adapter, "aligner", _FakeAligner())
+    monkeypatch.setattr(ml_adapter, "pad", _FakePAD())
+    monkeypatch.setattr(ml_adapter, "recognizer", _FakeRecognizer())
+    monkeypatch.setattr(ml_adapter, "decrypt_template_to_vector", lambda _blob: target_vec.copy())
+    return target_vec
+
+
+def test_express_cv_gesture_pad_identity_and_static_replay_guards(monkeypatch):
+    from types import SimpleNamespace
+
+    frames = _make_sequence_frames(2)
+    neutral = [[100.0, 100.0], [160.0, 100.0], [130.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    nod_down = [[100.0, 100.0], [160.0, 100.0], [130.0, 146.0], [110.0, 160.0], [150.0, 160.0]]
+    turn_side = [[100.0, 100.0], [160.0, 100.0], [144.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    tilt_head = [[100.0, 91.0], [160.0, 109.0], [130.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+
+    # 0. Verify canonical geometry contract between _extract_face_geometry and FaceValidator
+    baseline_geom = ml_adapter._extract_face_geometry(
+        frames[0], SimpleNamespace(box=[60, 60, 130, 130], landmarks=neutral)
+    )
+    assert baseline_geom is not None
+    assert "roll_degrees" in baseline_geom and "roll_deg" not in baseline_geom
+    assert "yaw_norm" in baseline_geom and "pitch_norm" in baseline_geom and "pitch_ratio" in baseline_geom
+
+    # 1. Happy HEAD_NOD verified through REAL FaceValidator + _extract_face_geometry
+    target_vec = _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[neutral, nod_down])
+    res_nod = ml_adapter.verify_express_consent_sequence(
+        frames=frames,
+        challenge_type="HEAD_NOD",
+        baseline_pose=baseline_geom,
+        enrolled_template={"vector": target_vec},
+        match_threshold=0.5,
+        input_mode="RAW_RGB",
+    )
+    assert res_nod["verified"] is True and res_nod["status"] == "CONSENT_VERIFIED"
+
+    # 2. Happy HEAD_TURN & HEAD_TILT verified through REAL FaceValidator
+    _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[neutral, turn_side])
+    assert ml_adapter.verify_express_consent_sequence(
+        frames=frames, challenge_type="HEAD_TURN", baseline_pose=baseline_geom,
+        enrolled_template={"vector": target_vec}, match_threshold=0.5, input_mode="RAW_RGB",
+    )["verified"] is True
+
+    _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[neutral, tilt_head])
+    assert ml_adapter.verify_express_consent_sequence(
+        frames=frames, challenge_type="HEAD_TILT", baseline_pose=baseline_geom,
+        enrolled_template={"vector": target_vec}, match_threshold=0.5, input_mode="RAW_RGB",
+    )["verified"] is True
+
+    # 3. Wrong gesture / no gesture displacement -> EXPRESS_GESTURE_NOT_DETECTED
+    _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[neutral, turn_side])
+    res_wrong = ml_adapter.verify_express_consent_sequence(
+        frames=frames,
+        challenge_type="HEAD_NOD",
+        baseline_pose=baseline_geom,
+        enrolled_template={"vector": target_vec},
+        match_threshold=0.5,
+        input_mode="RAW_RGB",
+    )
+    assert res_wrong["verified"] is False and res_wrong["status"] == "EXPRESS_GESTURE_NOT_DETECTED"
+
+    # 4. Missing/invalid landmarks, NaN pose, missing roll_degrees from validator, & incomplete baseline_pose -> EXPRESS_POSE_UNAVAILABLE (never KeyError or zero default)
+    _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[[[100.0, 100.0]], nod_down])
+    res_missing_lm = ml_adapter.verify_express_consent_sequence(
+        frames=frames, challenge_type="HEAD_NOD", baseline_pose=None,
+        enrolled_template={"vector": target_vec}, match_threshold=0.5, input_mode="RAW_RGB",
+    )
+    assert res_missing_lm["verified"] is False and res_missing_lm["status"] == "EXPRESS_POSE_UNAVAILABLE"
+
+    _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[[[100.0, float("nan")], [160.0, 100.0], [130.0, 130.0], [110.0, 160.0], [150.0, 160.0]], nod_down])
+    res_nan_lm = ml_adapter.verify_express_consent_sequence(
+        frames=frames, challenge_type="HEAD_NOD", baseline_pose=None,
+        enrolled_template={"vector": target_vec}, match_threshold=0.5, input_mode="RAW_RGB",
+    )
+    assert res_nan_lm["verified"] is False and res_nan_lm["status"] == "EXPRESS_POSE_UNAVAILABLE"
+
+    _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[neutral, nod_down])
+    res_bad_base = ml_adapter.verify_express_consent_sequence(
+        frames=frames,
+        challenge_type="HEAD_NOD",
+        baseline_pose={"yaw_norm": 0.0, "pitch_norm": 0.5},  # missing roll_degrees & pitch_ratio
+        enrolled_template={"vector": target_vec},
+        match_threshold=0.5,
+        input_mode="RAW_RGB",
+    )
+    assert res_bad_base["verified"] is False and res_bad_base["status"] == "EXPRESS_POSE_UNAVAILABLE"
+
+    class _MissingRollValidator:
+        def evaluate_quality(self, _frame, _face):
+            return {"sharpness": 120.0, "mean_luminance": 120.0, "yaw_ratio": 1.0}  # roll_degrees absent
+
+    _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[neutral, nod_down], override_validator=_MissingRollValidator())
+    res_missing_roll = ml_adapter.verify_express_consent_sequence(
+        frames=frames, challenge_type="HEAD_NOD", baseline_pose=baseline_geom,
+        enrolled_template={"vector": target_vec}, match_threshold=0.5, input_mode="RAW_RGB",
+    )
+    assert res_missing_roll["verified"] is False and res_missing_roll["status"] == "EXPRESS_POSE_UNAVAILABLE"
+
+    # 5. PAD spoof on frame 2 -> SPOOF_DETECTED
+    _install_fake_cv_pipeline(monkeypatch, live_flags=[True, False], landmarks_seq=[neutral, nod_down])
+    res_spoof = ml_adapter.verify_express_consent_sequence(
+        frames=frames,
+        challenge_type="HEAD_NOD",
+        baseline_pose=None,
+        enrolled_template={"vector": target_vec},
+        match_threshold=0.5,
+        input_mode="RAW_RGB",
+    )
+    assert res_spoof["verified"] is False and res_spoof["status"] == "SPOOF_DETECTED"
+
+    # 6. Impostor / swapped face during gesture -> IDENTITY_MISMATCH
+    impostor_vec = np.zeros(128, dtype=np.float32)
+    impostor_vec[1] = 1.0
+    _install_fake_cv_pipeline(monkeypatch, embeddings=[target_vec.copy(), impostor_vec], landmarks_seq=[neutral, nod_down])
+    res_imp = ml_adapter.verify_express_consent_sequence(
+        frames=frames,
+        challenge_type="HEAD_NOD",
+        baseline_pose=None,
+        enrolled_template={"vector": target_vec},
+        match_threshold=0.5,
+        input_mode="RAW_RGB",
+    )
+    assert res_imp["verified"] is False and res_imp["status"] == "IDENTITY_MISMATCH"
+
+    # 7. Identical unmoving static pixels -> STATIC_OR_REPLAY_REJECTED
+    static_frames = [frames[0].copy(), frames[0].copy()]
+    _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[neutral, nod_down])
+    res_static = ml_adapter.verify_express_consent_sequence(
+        frames=static_frames,
+        challenge_type="HEAD_NOD",
+        baseline_pose=None,
+        enrolled_template={"vector": target_vec},
+        match_threshold=0.5,
+        input_mode="RAW_RGB",
+    )
+    assert res_static["verified"] is False and res_static["status"] == "STATIC_OR_REPLAY_REJECTED"
+
+
+@pytest.mark.anyio
+async def test_facepay_express_opt_in_limits_spoof_replay_rotation_and_settlement(monkeypatch):
+    rate_limiter.reset()
+    sfx = uuid.uuid4().hex[:6]
+    env = await _seed_two_merchants_and_two_customers(sfx)
+
+    frames = _make_sequence_frames(7)
+    b64_f0 = _encode_frame(frames[0])
+    b64_f1 = _encode_frame(frames[1])
+    b64_f2 = _encode_frame(frames[2])
+    b64_f3 = _encode_frame(frames[3])
+    b64_f4 = _encode_frame(frames[4])
+    b64_f5 = _encode_frame(frames[5])
+    b64_f6 = _encode_frame(frames[6])
+
+    neutral = [[100.0, 100.0], [160.0, 100.0], [130.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    nod_down = [[100.0, 100.0], [160.0, 100.0], [130.0, 148.0], [110.0, 160.0], [150.0, 160.0]]
+    turn_side = [[100.0, 100.0], [160.0, 100.0], [146.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    tilt_head = [[100.0, 90.0], [160.0, 110.0], [130.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+
+    monkeypatch.setattr(
+        ml_adapter,
+        "identify",
+        lambda **_kw: {
+            "status": "MATCH",
+            "matched_user_id": env["c1_id"],
+            "matched_username": "Customer One",
+            "similarity_score": 0.96,
+            "liveness_status": "LIVE",
+            "liveness_score": 0.99,
+            "attack_type": "NONE",
+            "geometry": {"yaw_norm": 0.0, "pitch_norm": 0.5, "pitch_ratio": 1.0, "roll_degrees": 0.0},
+        },
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as m_client, AsyncClient(
+        transport=transport, base_url="http://test"
+    ) as c_client:
+        assert (await m_client.post("/auth/login", json={"email": env["m1_email"], "password": "MerchantPass1!"})).status_code == 200
+        assert (await c_client.post("/auth/login", json={"email": env["c1_email"], "password": "CustomerOne#2026"})).status_code == 200
+
+        # 1. Default Express works IMMEDIATELY after /scan for existing eligible customer without any toggle!
+        co_def = (
+            await m_client.post("/merchant/pos/invoices", json={"device_id": env["d1_id"], "items": [{"sku": "DM-103", "quantity": 1}]})
+        ).json()
+        scan_def = (
+            await m_client.post(
+                f"/merchant/payments/{co_def['payment_session']['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "EX-DEF1"}, "challenge_nonce": co_def["payment_session"]["challenge_nonce"]},
+            )
+        ).json()
+        assert scan_def["status"] == "AWAITING_AUTHORIZATION"
+        assert scan_def["express_eligible"] is True
+        assert scan_def["express_consent_required"] is False
+        assert scan_def["express_challenge_nonce"] and scan_def["express_challenge_type"] in ("HEAD_NOD", "HEAD_TURN", "HEAD_TILT")
+        assert (await m_client.post(f"/merchant/payments/{co_def['payment_session']['id']}/cancel")).status_code == 200
+
+        # 2. Customer WITHOUT prior biometric consent is NOT silently opted in; supports non-mobile POS consent!
+        async with AsyncSessionLocal() as db:
+            from backend.app.db.models import BiometricConsentRecord
+            c_nc = User(
+                id=f"USR-NC-{sfx}",
+                name="No Consent Customer",
+                email=f"nc.{sfx}@facepay.local",
+                password_hash=hash_password("CustomerNc#2026"),
+                role="user",
+                status="active",
+                email_verified=True,
+                identity_verified=True,
+                identity_verification_level="self_id_proofed",
+                privacy_notice_accepted_at=None,
+                payment_eligible=True,
+            )
+            db.add(c_nc)
+            await db.flush()
+            db.add(Wallet(id=f"WLT-NC-{sfx}", user_id=c_nc.id, balance_paise=40_000, wallet_type="customer", status="active"))
+            db.add(BiometricTemplate(id=f"TPL-NC-{sfx}", user_id=c_nc.id, template_data="enc-nc", status="Active"))
+            await db.commit()
+
+        monkeypatch.setattr(
+            ml_adapter,
+            "identify",
+            lambda **_kw: {
+                "status": "MATCH",
+                "matched_user_id": f"USR-NC-{sfx}",
+                "matched_username": "No Consent Customer",
+                "similarity_score": 0.96,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.99,
+                "attack_type": "NONE",
+                "geometry": {"yaw_norm": 0.0, "pitch_norm": 0.5, "pitch_ratio": 1.0, "roll_degrees": 0.0},
+            },
+        )
+        co_nc = (
+            await m_client.post("/merchant/pos/invoices", json={"device_id": env["d1_id"], "items": [{"sku": "DM-103", "quantity": 1}]})
+        ).json()
+        scan_nc = (
+            await m_client.post(
+                f"/merchant/payments/{co_nc['payment_session']['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "EX-NC1"}, "challenge_nonce": co_nc["payment_session"]["challenge_nonce"]},
+            )
+        ).json()
+        assert scan_nc["status"] == "AWAITING_AUTHORIZATION"
+        assert scan_nc["express_eligible"] is False
+        assert scan_nc["express_consent_required"] is True
+        assert scan_nc["express_ineligible_reason"] == "EXPRESS_CONSENT_REQUIRED"
+
+        blk_nc = await m_client.post(
+            f"/merchant/payments/{co_nc['payment_session']['id']}/express-authorize",
+            json={
+                "express_challenge_nonce": "0" * 32,
+                "captures": [
+                    {"image": b64_f1, "source": "browser-rgb", "sampleId": "NC-B1"},
+                    {"image": b64_f2, "source": "browser-rgb", "sampleId": "NC-B2"},
+                ],
+            },
+        )
+        assert blk_nc.status_code == 403 and blk_nc.json()["code"] == "EXPRESS_CONSENT_REQUIRED"
+
+        # Replay of scan frame b64_f0 during POS consent is rejected
+        rep_cons = await m_client.post(
+            f"/merchant/payments/{co_nc['payment_session']['id']}/express-consent",
+            json={"consent_given": True, "capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "NC-REP"}},
+        )
+        assert rep_cons.status_code == 409 and rep_cons.json()["code"] == "REPLAY_ATTACK_DETECTED"
+
+        # Fresh live frame records non-mobile consent, issues Express challenge, leaves balance untouched
+        ok_cons = await m_client.post(
+            f"/merchant/payments/{co_nc['payment_session']['id']}/express-consent",
+            json={"consent_given": True, "capture": {"image": b64_f1, "source": "browser-rgb", "sampleId": "NC-OK"}},
+        )
+        assert ok_cons.status_code == 200
+        cons_data = ok_cons.json()
+        assert cons_data["status"] == "AWAITING_AUTHORIZATION"
+        assert cons_data["express_eligible"] is True
+        assert cons_data["express_consent_required"] is False
+        assert cons_data["express_challenge_nonce"]
+        async with AsyncSessionLocal() as db:
+            assert (await db.get(Wallet, f"WLT-NC-{sfx}")).balance_paise == 40_000  # Zero debit on consent!
+            rec = (await db.execute(select(BiometricConsentRecord).where(BiometricConsentRecord.user_id == f"USR-NC-{sfx}"))).scalar_one_or_none()
+            assert rec is not None and rec.consent_given is True and rec.purpose == "pos_kiosk_express_consent"
+        assert (await m_client.post(f"/merchant/payments/{co_nc['payment_session']['id']}/cancel")).status_code == 200
+
+        # Restore identify mock to Customer One (c1)
+        monkeypatch.setattr(
+            ml_adapter,
+            "identify",
+            lambda **_kw: {
+                "status": "MATCH",
+                "matched_user_id": env["c1_id"],
+                "matched_username": "Customer One",
+                "similarity_score": 0.96,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.99,
+                "attack_type": "NONE",
+                "geometry": {"yaw_norm": 0.0, "pitch_norm": 0.5, "pitch_ratio": 1.0, "roll_degrees": 0.0},
+            },
+        )
+
+        # 3. Optional preference cap / explicit opt-out still enforced cleanly
+        pref_bad = await c_client.patch(
+            "/biometrics/express-preferences",
+            json={"enabled": True, "max_amount_paise": settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE + 100},
+        )
+        assert pref_bad.status_code == 400 and pref_bad.json()["code"] == "EXPRESS_LIMIT_INVALID"
+
+        # Explicit opt-out routes cleanly to Mobile Approval fallback
+        pref_off = await c_client.patch("/biometrics/express-preferences", json={"enabled": False})
+        assert pref_off.status_code == 200 and pref_off.json()["express_checkout_enabled"] is False
+        co_opt = (
+            await m_client.post("/merchant/pos/invoices", json={"device_id": env["d1_id"], "items": [{"sku": "DM-103", "quantity": 1}]})
+        ).json()
+        scan_opt = (
+            await m_client.post(
+                f"/merchant/payments/{co_opt['payment_session']['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "EX1"}, "challenge_nonce": co_opt["payment_session"]["challenge_nonce"]},
+            )
+        ).json()
+        assert scan_opt["express_eligible"] is False
+        assert scan_opt["express_ineligible_reason"] == "EXPRESS_OPT_IN_REQUIRED"
+        assert (await m_client.post(f"/merchant/payments/{co_opt['payment_session']['id']}/cancel")).status_code == 200
+
+        pref_ok = await c_client.patch(
+            "/biometrics/express-preferences",
+            json={"enabled": True, "max_amount_paise": 50_000},
+        )
+        assert pref_ok.status_code == 200 and pref_ok.json()["express_checkout_enabled"] is True
+
+        # Over-cap bill (₹600 > ₹500 cap) stays Mobile Approval only
+        p_over = (await m_client.post("/merchant/payments", json={"amount_paise": 60_000, "device_id": env["d1_id"]})).json()
+        scan_over = (
+            await m_client.post(
+                f"/merchant/payments/{p_over['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "OVR"}, "challenge_nonce": p_over["challenge_nonce"]},
+            )
+        ).json()
+        assert scan_over["express_eligible"] is False
+        assert scan_over["express_ineligible_reason"] == "EXPRESS_AMOUNT_LIMIT_EXCEEDED"
+
+        # 4. Eligible invoice within cap (₹470 = DM-101 320 + DM-102 150)
+        co = (
+            await m_client.post(
+                "/merchant/pos/invoices",
+                json={"device_id": env["d1_id"], "items": [{"sku": "DM-101", "quantity": 1}, {"sku": "DM-102", "quantity": 1}]},
+            )
+        ).json()
+        sid = co["payment_session"]["id"]
+        scan = (
+            await m_client.post(
+                f"/merchant/payments/{sid}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "EX-SCAN"}, "challenge_nonce": co["payment_session"]["challenge_nonce"]},
+            )
+        ).json()
+        assert scan["express_eligible"] is True
+        nonce_1 = scan["express_challenge_nonce"]
+        ctype = scan["express_challenge_type"]
+        assert nonce_1 and ctype in ("HEAD_NOD", "HEAD_TURN", "HEAD_TILT")
+        assert scan["express_challenge_prompt"]
+
+        # Production config guard: disabling demo/sandbox Express blocks endpoint
+        monkeypatch.setattr(settings, "PAYMENT_MODE", "production")
+        cfg_blk = await m_client.post(
+            f"/merchant/payments/{sid}/express-authorize",
+            json={
+                "express_challenge_nonce": nonce_1,
+                "captures": [
+                    {"image": b64_f1, "source": "browser-rgb", "sampleId": "CFG1"},
+                    {"image": b64_f2, "source": "browser-rgb", "sampleId": "CFG2"},
+                ],
+            },
+        )
+        assert cfg_blk.status_code == 403 and cfg_blk.json()["code"] == "EXPRESS_DISABLED_IN_CONFIG"
+        monkeypatch.setattr(settings, "PAYMENT_MODE", "sandbox")
+
+        # 5. Live customer misses gesture (neutral -> neutral) -> returns 200 AWAITING_AUTHORIZATION + rotated nonce, ZERO debit
+        _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[neutral, neutral])
+        miss_res = await m_client.post(
+            f"/merchant/payments/{sid}/express-authorize",
+            json={
+                "express_challenge_nonce": nonce_1,
+                "expected_amount_paise": 47_000,
+                "expected_merchant_id": env["m1_id"],
+                "expected_store_id": env["s1_id"],
+                "captures": [
+                    {"image": b64_f1, "source": "browser-rgb", "sampleId": "MISS1"},
+                    {"image": b64_f2, "source": "browser-rgb", "sampleId": "MISS2"},
+                ],
+            },
+        )
+        assert miss_res.status_code == 200
+        miss_data = miss_res.json()
+        assert miss_data["status"] == "AWAITING_AUTHORIZATION"
+        assert "EXPRESS_GESTURE_NOT_DETECTED" in (miss_data.get("failure_reason") or "")
+        nonce_2 = miss_data["express_challenge_nonce"]
+        assert nonce_2 and nonce_2 != nonce_1
+
+        # Replaying consumed nonce_1 MUST fail closed (403 INVALID_EXPRESS_CHALLENGE)
+        rep_old = await m_client.post(
+            f"/merchant/payments/{sid}/express-authorize",
+            json={
+                "express_challenge_nonce": nonce_1,
+                "captures": [
+                    {"image": b64_f1, "source": "browser-rgb", "sampleId": "OLD1"},
+                    {"image": b64_f2, "source": "browser-rgb", "sampleId": "OLD2"},
+                ],
+            },
+        )
+        assert rep_old.status_code == 403 and rep_old.json()["code"] == "INVALID_EXPRESS_CHALLENGE"
+
+        # 6. Complete matching contactless gesture using rotated nonce_2 & fresh live frames -> settles once + returns updated balances
+        gesture_lm = {"HEAD_NOD": nod_down, "HEAD_TURN": turn_side, "HEAD_TILT": tilt_head}[ctype]
+        _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[neutral, gesture_lm])
+        ok_res = await m_client.post(
+            f"/merchant/payments/{sid}/express-authorize",
+            json={
+                "express_challenge_nonce": nonce_2,
+                "expected_amount_paise": 47_000,
+                "expected_merchant_id": env["m1_id"],
+                "expected_store_id": env["s1_id"],
+                "idempotency_key": f"EX-IDEM-{sfx}",
+                "captures": [
+                    {"image": b64_f3, "source": "browser-rgb", "sampleId": "OK1"},
+                    {"image": b64_f4, "source": "browser-rgb", "sampleId": "OK2"},
+                ],
+            },
+        )
+        assert ok_res.status_code == 200
+        ok_data = ok_res.json()
+        assert ok_data["status"] == "SUCCEEDED"
+        assert ok_data["updated_customer_balance_paise"] == 53_000
+        assert ok_data["updated_customer_balance_rupees"] == 530.0
+        assert ok_data["updated_merchant_balance_paise"] == 47_000
+        assert ok_data["updated_merchant_balance_rupees"] == 470.0
+        assert ok_data["receipt"]["receipt_number"]
+
+        # Duplicate confirmation / nonce reuse on settled session MUST return 409
+        dup_res = await m_client.post(
+            f"/merchant/payments/{sid}/express-authorize",
+            json={
+                "express_challenge_nonce": nonce_2,
+                "captures": [
+                    {"image": b64_f5, "source": "browser-rgb", "sampleId": "DUP1"},
+                    {"image": b64_f6, "source": "browser-rgb", "sampleId": "DUP2"},
+                ],
+            },
+        )
+        assert dup_res.status_code == 409
+
+        # 7. Expired challenge, replayed scan frame, & spoof presentation attack MUST leave balance completely untouched
+        co_exp = (
+            await m_client.post("/merchant/pos/invoices", json={"device_id": env["d1_id"], "items": [{"sku": "DM-103", "quantity": 1}]})
+        ).json()
+        s_exp = (
+            await m_client.post(
+                f"/merchant/payments/{co_exp['payment_session']['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "SEXP"}, "challenge_nonce": co_exp["payment_session"]["challenge_nonce"]},
+            )
+        ).json()
+        async with AsyncSessionLocal() as db:
+            row = await db.get(PaymentSession, s_exp["id"])
+            row.express_challenge_expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+            await db.commit()
+        exp_res = await m_client.post(
+            f"/merchant/payments/{s_exp['id']}/express-authorize",
+            json={
+                "express_challenge_nonce": s_exp["express_challenge_nonce"],
+                "captures": [
+                    {"image": b64_f1, "source": "browser-rgb", "sampleId": "EXP1"},
+                    {"image": b64_f2, "source": "browser-rgb", "sampleId": "EXP2"},
+                ],
+            },
+        )
+        assert exp_res.status_code == 409 and exp_res.json()["code"] == "EXPRESS_CHALLENGE_EXPIRED"
+
+        # Replaying /scan frame b64_f0 in Express burst fails closed with REPLAY_ATTACK_DETECTED
+        co_rep = (
+            await m_client.post("/merchant/pos/invoices", json={"device_id": env["d1_id"], "items": [{"sku": "DM-103", "quantity": 1}]})
+        ).json()
+        s_rep = (
+            await m_client.post(
+                f"/merchant/payments/{co_rep['payment_session']['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "SREP"}, "challenge_nonce": co_rep["payment_session"]["challenge_nonce"]},
+            )
+        ).json()
+        rep_frame_res = await m_client.post(
+            f"/merchant/payments/{s_rep['id']}/express-authorize",
+            json={
+                "express_challenge_nonce": s_rep["express_challenge_nonce"],
+                "captures": [
+                    {"image": b64_f0, "source": "browser-rgb", "sampleId": "RF1"},
+                    {"image": b64_f1, "source": "browser-rgb", "sampleId": "RF2"},
+                ],
+            },
+        )
+        assert rep_frame_res.status_code == 200 and rep_frame_res.json()["status"] == "FAILED"
+        assert "REPLAY_ATTACK_DETECTED" in (rep_frame_res.json().get("failure_reason") or "")
+
+        # Spoof attempt during Express authorization marks session FAILED with zero debit
+        co_sp = (
+            await m_client.post("/merchant/pos/invoices", json={"device_id": env["d1_id"], "items": [{"sku": "DM-103", "quantity": 1}]})
+        ).json()
+        s_sp = (
+            await m_client.post(
+                f"/merchant/payments/{co_sp['payment_session']['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "SSP"}, "challenge_nonce": co_sp["payment_session"]["challenge_nonce"]},
+            )
+        ).json()
+        gesture_sp = {"HEAD_NOD": nod_down, "HEAD_TURN": turn_side, "HEAD_TILT": tilt_head}[s_sp["express_challenge_type"]]
+        _install_fake_cv_pipeline(monkeypatch, live_flags=[True, False], landmarks_seq=[neutral, gesture_sp])
+        sp_res = await m_client.post(
+            f"/merchant/payments/{s_sp['id']}/express-authorize",
+            json={
+                "express_challenge_nonce": s_sp["express_challenge_nonce"],
+                "captures": [
+                    {"image": b64_f5, "source": "browser-rgb", "sampleId": "SP1"},
+                    {"image": b64_f6, "source": "browser-rgb", "sampleId": "SP2"},
+                ],
+            },
+        )
+        assert sp_res.status_code == 200 and sp_res.json()["status"] == "FAILED"
+        assert "SPOOF_DETECTED" in (sp_res.json().get("failure_reason") or "")
+
+        # Verify ledger & wallet balances stayed at exact ₹530 customer / ₹470 merchant
+        async with AsyncSessionLocal() as db:
+            assert (await db.get(Wallet, f"WLT-C1-{sfx}")).balance_paise == 53_000
+            assert (await db.get(Wallet, f"WLT-M1-{sfx}")).balance_paise == 47_000
+
+
+@pytest.mark.anyio
+async def test_facepay_express_sqlite_concurrency_and_insufficient_funds(monkeypatch):
+    rate_limiter.reset()
+    sfx = uuid.uuid4().hex[:6]
+    env = await _seed_two_merchants_and_two_customers(sfx)
+    # Customer Two (balance = 50,000 paise) uses Express automatically by default without manual dashboard opt-in
+
+    frames = _make_sequence_frames(3)
+    b64_f0, b64_f1, b64_f2 = (_encode_frame(frames[0]), _encode_frame(frames[1]), _encode_frame(frames[2]))
+    neutral = [[100.0, 100.0], [160.0, 100.0], [130.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    nod_down = [[100.0, 100.0], [160.0, 100.0], [130.0, 148.0], [110.0, 160.0], [150.0, 160.0]]
+    turn_side = [[100.0, 100.0], [160.0, 100.0], [146.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    tilt_head = [[100.0, 90.0], [160.0, 110.0], [130.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    g_map = {"HEAD_NOD": nod_down, "HEAD_TURN": turn_side, "HEAD_TILT": tilt_head}
+
+    monkeypatch.setattr(
+        ml_adapter,
+        "identify",
+        lambda **_kw: {
+            "status": "MATCH",
+            "matched_user_id": env["c2_id"],
+            "matched_username": "Customer Two",
+            "similarity_score": 0.96,
+            "liveness_status": "LIVE",
+            "liveness_score": 0.99,
+            "attack_type": "NONE",
+        },
+    )
+    monkeypatch.setattr(
+        ml_adapter,
+        "verify_express_consent_sequence",
+        lambda **_kw: {"verified": True, "status": "CONSENT_VERIFIED", "similarity_min": 0.94, "liveness_status": "LIVE", "liveness_score": 0.99, "attack_type": "NONE", "metrics": {}},
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as m_a, AsyncClient(
+        transport=transport, base_url="http://test"
+    ) as m_b:
+        assert (await m_a.post("/auth/login", json={"email": env["m1_email"], "password": "MerchantPass1!"})).status_code == 200
+        assert (await m_b.post("/auth/login", json={"email": env["m1_email"], "password": "MerchantPass1!"})).status_code == 200
+
+        # Concurrent double Express confirmation on ₹200 session -> [200, 409]
+        p1 = (await m_a.post("/merchant/payments", json={"amount_paise": 20_000, "device_id": env["d1_id"]})).json()
+        s1 = (
+            await m_a.post(
+                f"/merchant/payments/{p1['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "R1"}, "challenge_nonce": p1["challenge_nonce"]},
+            )
+        ).json()
+        payload = {
+            "express_challenge_nonce": s1["express_challenge_nonce"],
+            "expected_amount_paise": 20_000,
+            "expected_merchant_id": env["m1_id"],
+            "expected_store_id": env["s1_id"],
+            "captures": [
+                {"image": b64_f1, "source": "browser-rgb", "sampleId": "G1"},
+                {"image": b64_f2, "source": "browser-rgb", "sampleId": "G2"},
+            ],
+        }
+        r1, r2 = await asyncio.gather(
+            m_a.post(f"/merchant/payments/{p1['id']}/express-authorize", json=payload),
+            m_b.post(f"/merchant/payments/{p1['id']}/express-authorize", json=payload),
+        )
+        assert sorted([r1.status_code, r2.status_code]) == [200, 409]
+
+        # Concurrent Express overspending across two ₹250 sessions against ₹300 remaining balance -> 1 SUCCEEDED, 1 FAILED
+        pa = (await m_a.post("/merchant/payments", json={"amount_paise": 25_000, "device_id": env["d1_id"]})).json()
+        pb = (await m_a.post("/merchant/payments", json={"amount_paise": 25_000, "device_id": env["d1_id"]})).json()
+        sa = (
+            await m_a.post(
+                f"/merchant/payments/{pa['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "OV1"}, "challenge_nonce": pa["challenge_nonce"]},
+            )
+        ).json()
+        sb = (
+            await m_a.post(
+                f"/merchant/payments/{pb['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "OV2"}, "challenge_nonce": pb["challenge_nonce"]},
+            )
+        ).json()
+        ra, rb = await asyncio.gather(
+            m_a.post(
+                f"/merchant/payments/{pa['id']}/express-authorize",
+                json={"express_challenge_nonce": sa["express_challenge_nonce"], "captures": [{"image": b64_f1, "source": "browser-rgb", "sampleId": "OA1"}, {"image": b64_f2, "source": "browser-rgb", "sampleId": "OA2"}]},
+            ),
+            m_b.post(
+                f"/merchant/payments/{pb['id']}/express-authorize",
+                json={"express_challenge_nonce": sb["express_challenge_nonce"], "captures": [{"image": b64_f1, "source": "browser-rgb", "sampleId": "OB1"}, {"image": b64_f2, "source": "browser-rgb", "sampleId": "OB2"}]},
+            ),
+        )
+        assert sorted([ra.json()["status"], rb.json()["status"]]) == ["FAILED", "SUCCEEDED"]
+        async with AsyncSessionLocal() as db:
+            assert (await db.get(Wallet, f"WLT-C2-{sfx}")).balance_paise == 5_000
+            assert (await db.get(Wallet, f"WLT-M1-{sfx}")).balance_paise == 45_000
+            assert bool(g_map["HEAD_NOD"])  # silence unused local warning
+
+
+@pytest.mark.anyio
+async def test_express_authorize_http_422_on_missing_landmarks_and_real_validator_30_inr_checkout(monkeypatch):
+    """Regression for the ₹30 DemoMart Express 'roll_deg' 500 bug using real FaceValidator + real _extract_face_geometry."""
+    from types import SimpleNamespace
+
+    rate_limiter.reset()
+    sfx = uuid.uuid4().hex[:6]
+    env = await _seed_two_merchants_and_two_customers(sfx)
+
+    frames = _make_sequence_frames(3)
+    b64_f0, b64_f1, b64_f2 = (_encode_frame(frames[0]), _encode_frame(frames[1]), _encode_frame(frames[2]))
+    neutral = [[100.0, 100.0], [160.0, 100.0], [130.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    nod_down = [[100.0, 100.0], [160.0, 100.0], [130.0, 148.0], [110.0, 160.0], [150.0, 160.0]]
+    turn_side = [[100.0, 100.0], [160.0, 100.0], [146.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    tilt_head = [[100.0, 90.0], [160.0, 110.0], [130.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    gesture_lm = {"HEAD_NOD": nod_down, "HEAD_TURN": turn_side, "HEAD_TILT": tilt_head}
+
+    scan_geom = ml_adapter._extract_face_geometry(
+        frames[0], SimpleNamespace(box=[60, 60, 130, 130], landmarks=neutral)
+    )
+    assert scan_geom is not None and "roll_degrees" in scan_geom and "roll_deg" not in scan_geom
+
+    monkeypatch.setattr(
+        ml_adapter,
+        "identify",
+        lambda **_kw: {
+            "status": "MATCH",
+            "matched_user_id": env["c2_id"],
+            "matched_username": "Customer Two",
+            "similarity_score": 0.96,
+            "liveness_status": "LIVE",
+            "liveness_score": 0.99,
+            "attack_type": "NONE",
+            "geometry": scan_geom,
+        },
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as merchant:
+        assert (await merchant.post("/auth/login", json={"email": env["m1_email"], "password": "MerchantPass1!"})).status_code == 200
+
+        # 1. Missing landmarks during express-authorize must return controlled HTTP 422 EXPRESS_POSE_UNAVAILABLE (not 500) with zero debit
+        p_missing = (
+            await merchant.post(
+                "/merchant/payments",
+                json={"amount_paise": 3_000, "device_id": env["d1_id"]},
+            )
+        ).json()
+        s_missing = (
+            await merchant.post(
+                f"/merchant/payments/{p_missing['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "S30A"}, "challenge_nonce": p_missing["challenge_nonce"]},
+            )
+        ).json()
+        assert s_missing["express_eligible"] is True
+
+        _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[[[100.0, 100.0]], nod_down])
+        r_pose = await merchant.post(
+            f"/merchant/payments/{p_missing['id']}/express-authorize",
+            json={
+                "express_challenge_nonce": s_missing["express_challenge_nonce"],
+                "expected_amount_paise": 3_000,
+                "expected_merchant_id": env["m1_id"],
+                "expected_store_id": env["s1_id"],
+                "captures": [
+                    {"image": b64_f1, "source": "browser-rgb", "sampleId": "G30A"},
+                    {"image": b64_f2, "source": "browser-rgb", "sampleId": "G30B"},
+                ],
+            },
+        )
+        assert r_pose.status_code == 422
+        assert r_pose.json()["code"] == "EXPRESS_POSE_UNAVAILABLE"
+
+        async with AsyncSessionLocal() as db:
+            sess_missing = await db.get(PaymentSession, p_missing["id"])
+            assert sess_missing.status == "AWAITING_AUTHORIZATION"
+            assert (await db.get(Wallet, f"WLT-C2-{sfx}")).balance_paise == 50_000
+            assert (await db.get(Wallet, f"WLT-M1-{sfx}")).balance_paise == 0
+
+        # 2. Fresh ₹30 (3000 paise) session with valid 5-point landmarks + REAL FaceValidator + _extract_face_geometry settles cleanly
+        p_ok = (
+            await merchant.post(
+                "/merchant/payments",
+                json={"amount_paise": 3_000, "device_id": env["d1_id"]},
+            )
+        ).json()
+        assert p_ok["amount_paise"] == 3_000
+        s_ok = (
+            await merchant.post(
+                f"/merchant/payments/{p_ok['id']}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "S30B"}, "challenge_nonce": p_ok["challenge_nonce"]},
+            )
+        ).json()
+        assert s_ok["express_eligible"] is True
+        target_lm = gesture_lm[s_ok["express_challenge_type"]]
+        _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[neutral, target_lm])
+
+        r_ok = await merchant.post(
+            f"/merchant/payments/{p_ok['id']}/express-authorize",
+            json={
+                "express_challenge_nonce": s_ok["express_challenge_nonce"],
+                "expected_amount_paise": 3_000,
+                "expected_merchant_id": env["m1_id"],
+                "expected_store_id": env["s1_id"],
+                "captures": [
+                    {"image": b64_f1, "source": "browser-rgb", "sampleId": "G30C"},
+                    {"image": b64_f2, "source": "browser-rgb", "sampleId": "G30D"},
+                ],
+            },
+        )
+        assert r_ok.status_code == 200
+        body_ok = r_ok.json()
+        assert body_ok["status"] == "SUCCEEDED"
+        assert body_ok["amount_paise"] == 3_000
+        assert body_ok["updated_customer_balance_paise"] == 47_000
+        assert body_ok["updated_merchant_balance_paise"] == 3_000
+        assert body_ok["receipt"]["receipt_number"]
+
+        async with AsyncSessionLocal() as db:
+            assert (await db.get(Wallet, f"WLT-C2-{sfx}")).balance_paise == 47_000
+            assert (await db.get(Wallet, f"WLT-M1-{sfx}")).balance_paise == 3_000
+
+
+@pytest.mark.anyio
+async def test_pos_invoice_idempotent_retry_and_static_motion_rejection_recovery(monkeypatch):
+    """
+    Regression for BUG 1 (insufficient pixel motion rotated retry) and BUG 2 (invoice_reference duplicate idempotency).
+    """
+    from types import SimpleNamespace
+
+    rate_limiter.reset()
+    sfx = uuid.uuid4().hex[:6]
+    env = await _seed_two_merchants_and_two_customers(sfx)
+
+    frames = _make_sequence_frames(3)
+    b64_f0, b64_f1, b64_f2 = (_encode_frame(frames[0]), _encode_frame(frames[1]), _encode_frame(frames[2]))
+    neutral = [[100.0, 100.0], [160.0, 100.0], [130.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    nod_down = [[100.0, 100.0], [160.0, 100.0], [130.0, 148.0], [110.0, 160.0], [150.0, 160.0]]
+    turn_side = [[100.0, 100.0], [160.0, 100.0], [146.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    tilt_head = [[100.0, 90.0], [160.0, 110.0], [130.0, 130.0], [110.0, 160.0], [150.0, 160.0]]
+    gesture_lm = {"HEAD_NOD": nod_down, "HEAD_TURN": turn_side, "HEAD_TILT": tilt_head}
+
+    scan_geom = ml_adapter._extract_face_geometry(
+        frames[0], SimpleNamespace(box=[60, 60, 130, 130], landmarks=neutral)
+    )
+
+    monkeypatch.setattr(
+        ml_adapter,
+        "identify",
+        lambda **_kw: {
+            "status": "MATCH",
+            "matched_user_id": env["c2_id"],
+            "matched_username": "Customer Two",
+            "similarity_score": 0.96,
+            "liveness_status": "LIVE",
+            "liveness_score": 0.99,
+            "attack_type": "NONE",
+            "geometry": scan_geom,
+        },
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as merchant:
+        assert (await merchant.post("/auth/login", json={"email": env["m1_email"], "password": "MerchantPass1!"})).status_code == 200
+
+        # Part 1: Test BUG 2 - Invoice reference idempotency and safe recovery
+        ref_id = f"DM-20261127-{sfx.upper()}"
+        inv_payload = {
+            "device_id": env["d1_id"],
+            "items": [{"sku": "DM-103", "quantity": 1}],
+            "invoice_reference": ref_id,
+        }
+        res1 = await merchant.post("/merchant/pos/invoices", json=inv_payload)
+        assert res1.status_code == 200
+        data1 = res1.json()
+        inv1_id = data1["invoice"]["id"]
+        sess1_id = data1["payment_session"]["id"]
+        assert data1["invoice"]["invoice_reference"] == ref_id
+
+        # Rapid retry / double-click with identical reference returns the SAME active session idempotently
+        res2 = await merchant.post("/merchant/pos/invoices", json=inv_payload)
+        assert res2.status_code == 200
+        data2 = res2.json()
+        assert data2["invoice"]["id"] == inv1_id
+        assert data2["payment_session"]["id"] == sess1_id
+
+        # Part 2: Test BUG 1 - Low pixel motion (< 0.8) returns retryable AWAITING_AUTHORIZATION with rotated nonce (NOT FAILED)
+        s1 = (
+            await merchant.post(
+                f"/merchant/payments/{sess1_id}/scan",
+                json={"capture": {"image": b64_f0, "source": "browser-rgb", "sampleId": "SM1"}, "challenge_nonce": data1["payment_session"]["challenge_nonce"]},
+            )
+        ).json()
+        nonce1 = s1["express_challenge_nonce"]
+        assert nonce1
+
+        # Mock adapter to return STATIC_OR_REPLAY_REJECTED with zero pixel motion
+        monkeypatch.setattr(
+            ml_adapter,
+            "verify_express_consent_sequence",
+            lambda **_kw: {
+                "verified": False,
+                "status": "STATIC_OR_REPLAY_REJECTED",
+                "liveness_status": "SPOOF_DETECTED",
+                "attack_type": "STATIC_PHOTO",
+                "message": "No natural camera motion detected between frames. Static photos cannot authorize payment.",
+                "metrics": {"pixel_motion": 0.05},
+            },
+        )
+
+        r_static = await merchant.post(
+            f"/merchant/payments/{sess1_id}/express-authorize",
+            json={
+                "express_challenge_nonce": nonce1,
+                "captures": [
+                    {"image": b64_f1, "source": "browser-rgb", "sampleId": "ST1"},
+                    {"image": b64_f2, "source": "browser-rgb", "sampleId": "ST2"},
+                ],
+            },
+        )
+        assert r_static.status_code == 200
+        body_static = r_static.json()
+        # MUST remain AWAITING_AUTHORIZATION and issue a rotated express_challenge_nonce
+        assert body_static["status"] == "AWAITING_AUTHORIZATION"
+        assert body_static["express_eligible"] is True
+        nonce2 = body_static["express_challenge_nonce"]
+        assert nonce2 and nonce2 != nonce1
+
+        # Session was NOT failed and wallet balance remains untouched
+        async with AsyncSessionLocal() as db:
+            sess_db = await db.get(PaymentSession, sess1_id)
+            assert sess_db.status == "AWAITING_AUTHORIZATION"
+            assert (await db.get(Wallet, f"WLT-C2-{sfx}")).balance_paise == 50_000
+
+        # Now restore real verify_express_consent_sequence and perform genuine live movement retry -> succeeds cleanly
+        monkeypatch.undo()
+        monkeypatch.setattr(
+            ml_adapter,
+            "identify",
+            lambda **_kw: {
+                "status": "MATCH",
+                "matched_user_id": env["c2_id"],
+                "matched_username": "Customer Two",
+                "similarity_score": 0.96,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.99,
+                "attack_type": "NONE",
+                "geometry": scan_geom,
+            },
+        )
+        target_lm = gesture_lm[body_static["express_challenge_type"]]
+        _install_fake_cv_pipeline(monkeypatch, landmarks_seq=[neutral, target_lm])
+        r_ok = await merchant.post(
+            f"/merchant/payments/{sess1_id}/express-authorize",
+            json={
+                "express_challenge_nonce": nonce2,
+                "captures": [
+                    {"image": b64_f1, "source": "browser-rgb", "sampleId": "OK1"},
+                    {"image": b64_f2, "source": "browser-rgb", "sampleId": "OK2"},
+                ],
+            },
+        )
+        assert r_ok.status_code == 200, f"Expected 200 got {r_ok.status_code}: {r_ok.text}"
+        assert r_ok.json()["status"] == "SUCCEEDED", f"Status failed: {r_ok.json()}"
+        async with AsyncSessionLocal() as db:
+            assert (await db.get(Wallet, f"WLT-C2-{sfx}")).balance_paise == 47_000
+            assert (await db.get(Wallet, f"WLT-M1-{sfx}")).balance_paise == 3_000
+
+        # Starting a new purchase after settled invoice with same reference safely receives a fresh unique invoice
+        res3 = await merchant.post("/merchant/pos/invoices", json=inv_payload)
+        assert res3.status_code == 200
+        data3 = res3.json()
+        assert data3["invoice"]["id"] != inv1_id
+        assert data3["payment_session"]["id"] != sess1_id

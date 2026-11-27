@@ -634,12 +634,14 @@ export function PalmCamera({
           for (let i = 0; i < px.length; i += step) {
             sampleVec.push(px[i + 1]);
           }
-          if (purpose !== "payment" && prevSampleLumaRef.current && prevSampleLumaRef.current.length === sampleVec.length) {
+          if (prevSampleLumaRef.current && prevSampleLumaRef.current.length === sampleVec.length) {
             let diffSum = 0;
             for (let i = 0; i < sampleVec.length; i++) {
               diffSum += Math.abs(sampleVec[i] - prevSampleLumaRef.current[i]);
             }
-            if (diffSum / sampleVec.length < 0.9) {
+            // Reject frozen/identical canvas capture (threshold: 0.4 for payment gestures, 0.9 for enrollment)
+            const minDelta = purpose === "payment" ? 0.4 : 0.9;
+            if (diffSum / sampleVec.length < minDelta) {
               return;
             }
           }

@@ -1124,12 +1124,97 @@ async def get_my_biometric_status(
         "retention_expires_at": tmpl.retention_expires_at.isoformat() if (tmpl and tmpl.retention_expires_at) else None,
         "created_at": tmpl.created_at.isoformat() if tmpl else None,
         "payment_eligible": bool(current_user.payment_eligible) and state["canonical_status"] == "ACTIVE",
+        "express_checkout_enabled": bool(getattr(current_user, "express_checkout_enabled", True)) and settings.is_express_checkout_enabled(),
+        "express_max_amount_paise": min(
+            settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE,
+            int(getattr(current_user, "express_max_amount_paise", settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE) or settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE),
+        ),
+        "express_system_enabled": settings.is_express_checkout_enabled(),
+        "express_system_cap_paise": settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE,
         "identity_verified": bool(current_user.identity_verified),
         "identity_verification_level": current_user.identity_verification_level,
         "email_verified": bool(current_user.email_verified),
         "phone_verified": bool(current_user.phone_verified),
         "privacy_notice_accepted": bool(current_user.privacy_notice_accepted_at or current_user.identity_verification_level == "seed_verified"),
         "privacy_notice_version": current_user.privacy_notice_version,
+    }
+
+
+class ExpressPreferencesRequest(BaseModel):
+    enabled: bool
+    max_amount_paise: Optional[int] = None
+
+
+@router.patch("/biometrics/express-preferences")
+async def update_express_preferences(
+    req: ExpressPreferencesRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Allow an authenticated customer with an active eligible face identity to explicitly
+    opt into (or out of) FacePay Express mobile-free contactless checkout up to the capped limit.
+    """
+    if current_user.role != "user":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "CUSTOMER_ONLY", "message": "Only customer accounts can opt into FacePay Express."},
+        )
+
+    if req.enabled:
+        if not settings.is_express_checkout_enabled():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "EXPRESS_DISABLED",
+                    "message": "FacePay Express is restricted to demo/simulated wallet environments and is disabled here.",
+                },
+            )
+        state = await resolve_biometric_state(current_user, db)
+        if current_user.status != "active" or not bool(current_user.payment_eligible) or state["canonical_status"] != "ACTIVE":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "BIOMETRIC_PAYMENT_NOT_ELIGIBLE",
+                    "message": "FacePay Express requires an active verified face enrollment and payment-eligible account.",
+                },
+            )
+
+    cap = settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE
+    next_limit = int(req.max_amount_paise if req.max_amount_paise is not None else (getattr(current_user, "express_max_amount_paise", cap) or cap))
+    if next_limit < 100 or next_limit > cap:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "EXPRESS_LIMIT_INVALID",
+                "message": f"Express transaction cap must be between ₹1.00 and ₹{cap / 100.0:.2f}.",
+            },
+        )
+
+    current_user.express_checkout_enabled = bool(req.enabled)
+    current_user.express_max_amount_paise = next_limit
+    db.add(
+        AuditLog(
+            actor_id=current_user.id,
+            action="user.express_preference_updated",
+            resource_type="user",
+            resource_id=current_user.id,
+            details={
+                "express_checkout_enabled": current_user.express_checkout_enabled,
+                "express_max_amount_paise": current_user.express_max_amount_paise,
+            },
+        )
+    )
+    await db.commit()
+    return {
+        "express_checkout_enabled": current_user.express_checkout_enabled and settings.is_express_checkout_enabled(),
+        "express_max_amount_paise": current_user.express_max_amount_paise,
+        "express_system_cap_paise": cap,
+        "message": (
+            f"FacePay Express enabled up to ₹{next_limit / 100.0:.2f} (gesture confirmation required on terminal)."
+            if current_user.express_checkout_enabled
+            else "FacePay Express disabled. Mobile approval will be required for retail checkouts."
+        ),
     }
 
 
@@ -1148,6 +1233,7 @@ async def delete_my_biometric_data(
         .values(revoked_at=now)
     )
     current_user.payment_eligible = False
+    current_user.express_checkout_enabled = False
 
     db.add(AuditLog(
         actor_id=current_user.id,

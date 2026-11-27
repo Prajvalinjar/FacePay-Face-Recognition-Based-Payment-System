@@ -30,6 +30,26 @@ class PaymentAuthorizeRequest(BaseModel):
     idempotency_key: Optional[str] = Field(default=None, max_length=64)
 
 
+class ExpressAuthorizeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    express_challenge_nonce: str = Field(..., min_length=16, max_length=256)
+    captures: List[Capture] = Field(..., min_length=2, max_length=5)
+    expected_amount_paise: Optional[int] = Field(default=None, gt=0)
+    expected_merchant_id: Optional[str] = None
+    expected_store_id: Optional[str] = None
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class ExpressConsentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    consent_given: bool
+    capture: Capture
+    privacy_notice_version: str = Field(default="facepay_privacy_v1.0", max_length=50)
+    consent_version: str = Field(default="facepay_biometric_v1.0", max_length=50)
+
+
 class ReceiptResponse(BaseModel):
     id: str
     receipt_number: str
@@ -60,6 +80,18 @@ class PaymentSessionResponse(BaseModel):
     capture_auth_token: Optional[str] = None
     pos_invoice_id: Optional[str] = None
     authorized_at: Optional[str] = None
+    express_eligible: bool = False
+    express_consent_required: bool = False
+    express_ineligible_reason: Optional[str] = None
+    express_challenge_type: Optional[str] = None
+    express_challenge_prompt: Optional[str] = None
+    express_challenge_nonce: Optional[str] = None
+    express_challenge_expires_at: Optional[str] = None
+    express_max_amount_paise: Optional[int] = None
+    updated_customer_balance_paise: Optional[int] = None
+    updated_customer_balance_rupees: Optional[float] = None
+    updated_merchant_balance_paise: Optional[int] = None
+    updated_merchant_balance_rupees: Optional[float] = None
     expires_at: str
     created_at: str
 

@@ -749,6 +749,7 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
       data: {
         id: sessId,
         store_id: "STR-101",
+        store_name: "DemoMart POS",
         device_id: "DEV-101",
         merchant_user_id: a.id,
         customer_user_id: member.id,
@@ -756,14 +757,51 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
         amount_paise: 25000,
         amount_rupees: 250.0,
         status: "AWAITING_AUTHORIZATION",
+        express_eligible: true,
+        express_consent_required: false,
+        express_challenge_type: "HEAD_NOD",
+        express_challenge_prompt: "Nod your head gently down once to confirm this payment",
+        express_challenge_nonce: "MOCK-EXPRESS-" + crypto.randomUUID().slice(0, 12),
+        express_max_amount_paise: 200000,
         execution_mode: "mock_simulated",
         expires_at: new Date(Date.now() + 120000).toISOString(),
         created_at: stamp(),
       },
     };
   }
-  if (path.startsWith("merchant/payments/") && path.endsWith("/authorize")) {
-    guard(a, ["user"]);
+  if (path.startsWith("merchant/payments/") && path.endsWith("/express-consent")) {
+    guard(a, ["store", "admin"]);
+    const sessId = path.split("/")[2];
+    const member = s.records.users.find((u) => u.status === "Active") || a;
+    return {
+      data: {
+        id: sessId,
+        store_id: "STR-101",
+        store_name: "DemoMart POS",
+        device_id: "DEV-101",
+        merchant_user_id: a.id,
+        customer_user_id: member.id,
+        customer_name: member.name,
+        amount_paise: 25000,
+        amount_rupees: 250.0,
+        status: "AWAITING_AUTHORIZATION",
+        express_eligible: true,
+        express_consent_required: false,
+        express_challenge_type: "HEAD_NOD",
+        express_challenge_prompt: "Nod your head gently down once to confirm this payment",
+        express_challenge_nonce: "MOCK-EXPRESS-" + crypto.randomUUID().slice(0, 12),
+        express_max_amount_paise: 200000,
+        expires_at: new Date(Date.now() + 120000).toISOString(),
+        created_at: stamp(),
+      },
+    };
+  }
+  if (path.startsWith("merchant/payments/") && (path.endsWith("/authorize") || path.endsWith("/express-authorize"))) {
+    if (path.endsWith("/authorize")) {
+      guard(a, ["user"]);
+    } else {
+      guard(a, ["store", "admin"]);
+    }
     const sessId = path.split("/")[2];
     const receiptNum = "RCP-" + new Date().toISOString().slice(0, 10).replace(/-/g, "") + "-001";
     const customerId =
@@ -780,6 +818,10 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
         amount_paise: 25000,
         amount_rupees: 250.0,
         status: "SUCCEEDED",
+        updated_customer_balance_paise: 75000,
+        updated_customer_balance_rupees: 750.0,
+        updated_merchant_balance_paise: 25000,
+        updated_merchant_balance_rupees: 250.0,
         receipt: {
           id: "RCP-" + crypto.randomUUID().slice(0, 8).toUpperCase(),
           receipt_number: receiptNum,
@@ -791,6 +833,18 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
         },
         expires_at: new Date(Date.now() + 120000).toISOString(),
         created_at: stamp(),
+      },
+    };
+  }
+  if (path === "biometrics/express-preferences" && call.method === "PATCH") {
+    guard(a, ["user"]);
+    const rec = (body as { enabled?: boolean; max_amount_paise?: number } | undefined) || {};
+    return {
+      data: {
+        express_checkout_enabled: Boolean(rec.enabled),
+        express_max_amount_paise: rec.max_amount_paise ?? 200000,
+        express_system_cap_paise: 200000,
+        message: Boolean(rec.enabled) ? "FacePay Express enabled." : "FacePay Express disabled.",
       },
     };
   }

@@ -153,6 +153,29 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
             >
               {paymentEligible ? "FACEPAY CHECKOUT READY" : "CHECKOUT NOT ACTIVE"}
             </span>
+            {paymentEligible && (
+              <Link
+                href="/user/biometric-id"
+                style={{
+                  fontSize: "0.7rem",
+                  fontWeight: 700,
+                  padding: "0.2rem 0.6rem",
+                  borderRadius: "9999px",
+                  textDecoration: "none",
+                  background: (bio?.express_checkout_enabled ?? me?.express_checkout_enabled ?? true)
+                    ? "rgba(59, 130, 246, 0.16)"
+                    : "rgba(148, 163, 184, 0.14)",
+                  color: (bio?.express_checkout_enabled ?? me?.express_checkout_enabled ?? true) ? "#60a5fa" : "#cbd5e1",
+                  border: (bio?.express_checkout_enabled ?? me?.express_checkout_enabled ?? true)
+                    ? "1px solid rgba(96, 165, 250, 0.35)"
+                    : "1px solid rgba(148, 163, 184, 0.25)",
+                }}
+              >
+                {(bio?.express_checkout_enabled ?? me?.express_checkout_enabled ?? true)
+                  ? "FACEPAY EXPRESS ACTIVE"
+                  : "ENABLE FACEPAY EXPRESS"}
+              </Link>
+            )}
           </div>
 
           <h1 style={{ fontSize: "clamp(1.35rem, 3vw, 2rem)", fontWeight: 800, margin: "0 0 0.35rem", letterSpacing: "-0.01em" }}>

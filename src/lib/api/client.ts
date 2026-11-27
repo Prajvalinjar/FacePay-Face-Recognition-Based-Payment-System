@@ -291,6 +291,43 @@ export const api = {
           : {}),
       },
     ),
+  submitExpressConsent: (
+    session_id: string,
+    body: {
+      consent_given: boolean;
+      capture: Capture;
+      privacy_notice_version?: string;
+      consent_version?: string;
+    },
+  ) =>
+    request<import("@/types").PaymentSession>(
+      `merchant/payments/${encodeURIComponent(session_id)}/express-consent`,
+      "POST",
+      body,
+    ),
+  expressAuthorizePayment: (
+    session_id: string,
+    body: {
+      express_challenge_nonce: string;
+      captures: Capture[];
+      expected_amount_paise?: number;
+      expected_merchant_id?: string;
+      expected_store_id?: string;
+      idempotency_key?: string;
+    },
+  ) =>
+    request<import("@/types").PaymentSession>(
+      `merchant/payments/${encodeURIComponent(session_id)}/express-authorize`,
+      "POST",
+      body,
+    ),
+  updateExpressPreferences: (body: { enabled: boolean; max_amount_paise?: number }) =>
+    request<{
+      express_checkout_enabled: boolean;
+      express_max_amount_paise: number;
+      express_system_cap_paise: number;
+      message: string;
+    }>("biometrics/express-preferences", "PATCH", body),
   cancelPayment: (session_id: string) =>
     request<import("@/types").PaymentSession>(
       `merchant/payments/${encodeURIComponent(session_id)}/cancel`,

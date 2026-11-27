@@ -28,6 +28,8 @@ class User(Base, TimestampMixin):
     privacy_notice_version: Mapped[str] = mapped_column(String(50), nullable=True)
     privacy_notice_accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     payment_eligible: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    express_checkout_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    express_max_amount_paise: Mapped[int] = mapped_column(Integer, default=200000, nullable=False)
     verification_code_hash: Mapped[str] = mapped_column(String(64), nullable=True)
     verification_code_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
     verification_attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

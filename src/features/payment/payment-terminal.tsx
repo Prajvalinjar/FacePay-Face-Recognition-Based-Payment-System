@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   CreditCard,
@@ -16,6 +16,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { api } from "@/lib/api/client";
+import { ApiError } from "@/lib/api/errors";
 import type { PaymentSession, Capture } from "@/types";
 import { CaptureStation } from "@/components/camera/capture-station";
 import { PageTitle, Loading, Badge } from "@/components/ui/common";
@@ -35,6 +36,13 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   const [session, setSession] = useState<PaymentSession | null>(null);
   const [countdown, setCountdown] = useState<number>(15);
   const [liveHint, setLiveHint] = useState<string | null>(null);
+  const [expressBufferedCount, setExpressBufferedCount] = useState<number>(0);
+  const [consentChecked, setConsentChecked] = useState<boolean>(false);
+  const expressBufferRef = useRef<Capture[]>([]);
+  const expressSubmittingRef = useRef<boolean>(false);
+  const expressFrameStartRef = useRef<number>(0);
+  const consentPendingRef = useRef<boolean>(false);
+  const latestConsentCaptureRef = useRef<Capture | null>(null);
 
   const scannersQuery = useQuery({
     queryKey: ["scanners"],
@@ -54,9 +62,112 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
       return api.createPayment(paise, selectedDeviceId);
     },
     onSuccess: (data) => {
+      expressBufferRef.current = [];
+      expressSubmittingRef.current = false;
+      consentPendingRef.current = false;
+      latestConsentCaptureRef.current = null;
+      setConsentChecked(false);
+      setExpressBufferedCount(0);
       setSession(data);
       setCountdown(15);
       setLiveHint(null);
+    },
+  });
+
+  const expressConsentMutation = useMutation({
+    mutationFn: ({ sessionId, capture }: { sessionId: string; capture: Capture }) =>
+      api.submitExpressConsent(sessionId, {
+        consent_given: true,
+        capture,
+      }),
+    onSuccess: (data) => {
+      consentPendingRef.current = false;
+      latestConsentCaptureRef.current = null;
+      expressBufferRef.current = [];
+      expressSubmittingRef.current = false;
+      setConsentChecked(false);
+      setExpressBufferedCount(0);
+      setSession(data);
+      setLiveHint(
+        data.express_eligible
+          ? data.express_challenge_prompt || "Perform the contactless gesture shown below to confirm payment."
+          : data.failure_reason || null,
+      );
+    },
+    onError: (err: unknown) => {
+      consentPendingRef.current = false;
+      setLiveHint(err instanceof Error ? err.message : "Could not record one-time biometric consent.");
+    },
+  });
+
+  const expressAuthorizeMutation = useMutation({
+    mutationFn: ({ targetSession, captures }: { targetSession: PaymentSession; captures: Capture[] }) =>
+      api.expressAuthorizePayment(targetSession.id, {
+        express_challenge_nonce: targetSession.express_challenge_nonce || "",
+        captures,
+        expected_amount_paise: targetSession.amount_paise,
+        expected_merchant_id: targetSession.merchant_user_id,
+        expected_store_id: targetSession.store_id,
+        idempotency_key: `EXP-${targetSession.id}-${crypto.randomUUID().slice(0, 8)}`,
+      }),
+    onSuccess: (data) => {
+      expressBufferRef.current = [];
+      expressSubmittingRef.current = false;
+      setExpressBufferedCount(0);
+      if (data.status === "SUCCEEDED") {
+        setSession(data);
+        setLiveHint(null);
+        void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+        void queryClient.invalidateQueries({ queryKey: ["records"] });
+      } else if (data.status === "AWAITING_AUTHORIZATION") {
+        setSession(data);
+        setLiveHint(
+          data.failure_reason?.replace(/^EXPRESS_GESTURE_NOT_DETECTED:\s*/i, "") ||
+            data.express_challenge_prompt ||
+            "Complete the requested head gesture clearly while looking at the camera.",
+        );
+      } else {
+        setSession(data);
+        setLiveHint(data.failure_reason || null);
+      }
+    },
+    onError: async (err: unknown, variables) => {
+      expressBufferRef.current = [];
+      expressSubmittingRef.current = false;
+      setExpressBufferedCount(0);
+      const msg = err instanceof Error ? err.message : "Express contactless authorization could not complete.";
+      const errCode = err instanceof ApiError ? err.code : undefined;
+      const shouldSwitchMobile = Boolean(
+        errCode &&
+          [
+            "EXPRESS_DISABLED_IN_CONFIG",
+            "EXPRESS_OPT_IN_REQUIRED",
+            "EXPRESS_AMOUNT_LIMIT_EXCEEDED",
+            "EXPRESS_CHALLENGE_EXPIRED",
+            "EXPRESS_CONSENT_REQUIRED",
+          ].includes(errCode),
+      );
+      try {
+        const latest = await api.getPayment(variables.targetSession.id);
+        if (latest.status !== "AWAITING_AUTHORIZATION") {
+          setSession(latest);
+          setLiveHint(latest.failure_reason || msg);
+          return;
+        }
+      } catch {
+        // Keep session in Express retry mode unless policy explicitly requires mobile fallback
+      }
+      if (shouldSwitchMobile) {
+        setSession((cur) =>
+          cur ? { ...cur, express_eligible: false, express_challenge_nonce: undefined } : cur,
+        );
+        setLiveHint(`${msg} Customer can still tap Approve & Pay from /user/dashboard.`);
+      } else {
+        setSession((cur) =>
+          cur ? { ...cur, express_eligible: true, express_challenge_nonce: undefined } : cur,
+        );
+        setLiveHint(`${msg} Keep facing the camera and tap Retry Contactless Verification below.`);
+      }
     },
   });
 
@@ -66,8 +177,15 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     },
     onSuccess: (data) => {
       if (data.status === "AWAITING_AUTHORIZATION" || data.status === "SUCCEEDED") {
+        expressBufferRef.current = [];
+        expressSubmittingRef.current = false;
+        setExpressBufferedCount(0);
         setSession(data);
-        setLiveHint(null);
+        setLiveHint(
+          data.status === "AWAITING_AUTHORIZATION" && data.express_eligible
+            ? data.express_challenge_prompt || "Perform the contactless gesture shown below to confirm payment."
+            : null,
+        );
       } else if (data.failure_reason?.includes("SPOOF_DETECTED") || data.liveness_status === "SPOOF_DETECTED" || data.liveness_status === "SPOOF") {
         setSession(data);
         const attack = data.attack_type && data.attack_type !== "NONE" ? ` [${data.attack_type}]` : "";
@@ -185,17 +303,31 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   }
 
   function handleReset() {
+    expressBufferRef.current = [];
+    expressSubmittingRef.current = false;
+    consentPendingRef.current = false;
+    latestConsentCaptureRef.current = null;
+    setConsentChecked(false);
+    setExpressBufferedCount(0);
     setSession(null);
     setCountdown(15);
     setLiveHint(null);
     setCancelError(null);
     createPaymentMutation.reset();
     scanMutation.reset();
+    expressConsentMutation.reset();
+    expressAuthorizeMutation.reset();
     cancelMutation.reset();
   }
 
   function handleRetryScan() {
     if (!session) return;
+    expressBufferRef.current = [];
+    expressSubmittingRef.current = false;
+    consentPendingRef.current = false;
+    latestConsentCaptureRef.current = null;
+    setConsentChecked(false);
+    setExpressBufferedCount(0);
     if (session.status === "EXPIRED") {
       const currentAmount = session.amount_rupees;
       handleReset();
@@ -205,6 +337,8 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     setLiveHint(null);
     setCountdown(15);
     scanMutation.reset();
+    expressConsentMutation.reset();
+    expressAuthorizeMutation.reset();
     setSession({
       ...session,
       status: "AWAITING_SCAN",
@@ -212,14 +346,86 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     });
   }
 
+  async function handleRestartExpress() {
+    if (!session || cancelMutation.isPending || createPaymentMutation.isPending) return;
+    expressBufferRef.current = [];
+    expressSubmittingRef.current = false;
+    consentPendingRef.current = false;
+    latestConsentCaptureRef.current = null;
+    setConsentChecked(false);
+    setExpressBufferedCount(0);
+    setLiveHint("Refreshing contactless FacePay Express session…");
+    try {
+      await api.cancelPayment(session.id);
+    } catch {
+      // Proceed cleanly even if session already expired
+    }
+    createPaymentMutation.mutate(activeAmount);
+  }
+
+  function handleAcceptExpressConsent() {
+    if (!session || !consentChecked || expressConsentMutation.isPending) return;
+    if (latestConsentCaptureRef.current) {
+      const cap = latestConsentCaptureRef.current;
+      latestConsentCaptureRef.current = null;
+      expressConsentMutation.mutate({ sessionId: session.id, capture: cap });
+      return;
+    }
+    consentPendingRef.current = true;
+    setLiveHint("Hold steady inside the live camera guide to record your one-time consent…");
+  }
+
   const handleCapture = useCallback(
     (cap: Capture) => {
-      if (scanMutation.isPending || !session || session.status !== "AWAITING_SCAN") {
+      if (!session) return;
+      if (session.status === "AWAITING_SCAN") {
+        if (scanMutation.isPending) return;
+        scanMutation.mutate(cap);
         return;
       }
-      scanMutation.mutate(cap);
+      if (session.status === "AWAITING_AUTHORIZATION" && session.express_consent_required) {
+        if (expressConsentMutation.isPending) return;
+        if (consentPendingRef.current) {
+          consentPendingRef.current = false;
+          expressConsentMutation.mutate({ sessionId: session.id, capture: cap });
+        } else {
+          latestConsentCaptureRef.current = cap;
+        }
+        return;
+      }
+      if (
+        session.status === "AWAITING_AUTHORIZATION" &&
+        session.express_eligible &&
+        session.express_challenge_nonce
+      ) {
+        if (expressSubmittingRef.current || expressAuthorizeMutation.isPending) return;
+        const now = Date.now();
+        if (expressBufferRef.current.length === 0) {
+          expressBufferRef.current = [cap];
+          expressFrameStartRef.current = now;
+          setExpressBufferedCount(1);
+          setLiveHint(
+            session.express_challenge_prompt
+              ? `${session.express_challenge_prompt} (frame 1/2 captured — perform movement now)`
+              : "Gesture frame 1/2 captured — perform your movement now.",
+          );
+          return;
+        }
+
+        const isMockOrTest = cap.source === "fixture" || typeof process !== "undefined" && process.env.NODE_ENV === "test";
+        if (!isMockOrTest && now - expressFrameStartRef.current < 250) {
+          return;
+        }
+
+        const burst = [expressBufferRef.current[0], cap];
+        expressBufferRef.current = [];
+        expressSubmittingRef.current = true;
+        setExpressBufferedCount(2);
+        setLiveHint("Verifying live liveness, identity continuity, and contactless consent gesture…");
+        expressAuthorizeMutation.mutate({ targetSession: session, captures: burst });
+      }
     },
-    [scanMutation, session]
+    [scanMutation, expressConsentMutation, expressAuthorizeMutation, session],
   );
 
   const devices = Array.from(
@@ -423,7 +629,9 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
                 Real-time WebSocket Synchronization Active (Multi-Tab Kiosk Telemetry)
               </div>
             </div>
-          ) : session.status === "AWAITING_SCAN" ? (
+          ) : session.status === "AWAITING_SCAN" ||
+            (session.status === "AWAITING_AUTHORIZATION" &&
+              (Boolean(session.express_eligible) || Boolean(session.express_consent_required))) ? (
             <div
               style={{
                 background: "linear-gradient(135deg, #090d16 0%, #0f172a 100%)",
@@ -435,24 +643,116 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
             >
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1rem" }}>
                 <div>
-                  <span style={{ fontSize: "0.75rem", color: "#94a3b8" }}>Order ID: {orderId}</span>
+                  <span style={{ fontSize: "0.75rem", color: "#94a3b8" }}>
+                    {session.store_name || "Merchant Store"} · Order {orderId}
+                  </span>
                   <div style={{ fontSize: "1.6rem", fontWeight: 800, color: "#34d399" }}>
                     ₹{session.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
                   </div>
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-                  <span style={{ fontSize: "0.8rem", fontWeight: 700, padding: "0.25rem 0.65rem", borderRadius: "1rem", background: countdown > 5 ? "rgba(16, 185, 129, 0.2)" : "rgba(239, 68, 68, 0.2)", color: countdown > 5 ? "#34d399" : "#f87171" }}>
-                    <Timer size={14} style={{ display: "inline", marginRight: "0.25rem" }} />
-                    {countdown}s
-                  </span>
-                  <Badge value="Awaiting Scan" />
+                  {session.status === "AWAITING_SCAN" ? (
+                    <span style={{ fontSize: "0.8rem", fontWeight: 700, padding: "0.25rem 0.65rem", borderRadius: "1rem", background: countdown > 5 ? "rgba(16, 185, 129, 0.2)" : "rgba(239, 68, 68, 0.2)", color: countdown > 5 ? "#34d399" : "#f87171" }}>
+                      <Timer size={14} style={{ display: "inline", marginRight: "0.25rem" }} />
+                      {countdown}s
+                    </span>
+                  ) : session.express_consent_required ? (
+                    <Badge value="One-Time Consent" />
+                  ) : (
+                    <span style={{ fontSize: "0.75rem", fontWeight: 700, padding: "0.25rem 0.65rem", borderRadius: "1rem", background: "rgba(59, 130, 246, 0.2)", color: "#93c5fd" }}>
+                      Gesture {expressBufferedCount}/2
+                    </span>
+                  )}
+                  <Badge
+                    value={
+                      session.status === "AWAITING_SCAN"
+                        ? "Awaiting Scan"
+                        : session.express_consent_required
+                          ? "Express Setup"
+                          : "FacePay Express"
+                    }
+                  />
                 </div>
               </div>
 
+              {session.status === "AWAITING_AUTHORIZATION" && session.express_consent_required && (
+                <div
+                  data-testid="terminal-express-consent"
+                  style={{
+                    padding: "0.95rem 1rem",
+                    borderRadius: "0.55rem",
+                    background: "rgba(16, 185, 129, 0.14)",
+                    border: "1px solid rgba(52, 211, 153, 0.45)",
+                    marginBottom: "0.85rem",
+                  }}
+                >
+                  <div style={{ fontSize: "0.72rem", fontWeight: 700, color: "#6ee7b7", letterSpacing: "0.04em" }}>
+                    ONE-TIME BIOMETRIC PAYMENT CONSENT · {(session.customer_name || "Customer").toUpperCase()}
+                  </div>
+                  <p style={{ fontSize: "0.82rem", color: "#e2e8f0", margin: "0.35rem 0 0.6rem", lineHeight: 1.45 }}>
+                    Confirm once on this terminal to enable contactless live-gesture verification for simulated FacePay bills up to ₹2,000.00.
+                  </p>
+                  <label style={{ display: "flex", alignItems: "flex-start", gap: "0.5rem", fontSize: "0.8rem", color: "#f8fafc", cursor: "pointer", marginBottom: "0.65rem" }}>
+                    <input
+                      type="checkbox"
+                      checked={consentChecked}
+                      onChange={(e) => setConsentChecked(e.target.checked)}
+                    />
+                    <span>I consent to live facial liveness &amp; contactless gesture verification at Checkout.</span>
+                  </label>
+                  <Button
+                    type="button"
+                    disabled={!consentChecked || expressConsentMutation.isPending}
+                    onClick={handleAcceptExpressConsent}
+                    style={{ width: "100%", background: "#059669", color: "#ffffff", fontWeight: 700 }}
+                  >
+                    {expressConsentMutation.isPending ? "Recording Consent…" : "Agree & Continue to Gesture Check"}
+                  </Button>
+                </div>
+              )}
+
+              {session.status === "AWAITING_AUTHORIZATION" && session.express_eligible && (
+                <div
+                  data-testid="terminal-express-prompt"
+                  style={{
+                    padding: "0.85rem 1rem",
+                    borderRadius: "0.55rem",
+                    background: "rgba(37, 99, 235, 0.22)",
+                    border: "1px solid rgba(147, 197, 253, 0.45)",
+                    marginBottom: "0.85rem",
+                  }}
+                >
+                  <div style={{ fontSize: "0.72rem", fontWeight: 700, color: "#93c5fd", letterSpacing: "0.04em" }}>
+                    CUSTOMER IDENTIFIED: {(session.customer_name || "Customer").toUpperCase()} · PAYING{" "}
+                    {(session.store_name || "MERCHANT").toUpperCase()} ₹{session.amount_rupees.toFixed(2)}
+                  </div>
+                  <div style={{ fontSize: "1rem", fontWeight: 700, color: "#ffffff", marginTop: "0.25rem" }}>
+                    {session.express_challenge_prompt || "Perform contactless head gesture to confirm payment"}
+                  </div>
+                  {!session.express_challenge_nonce && (
+                    <div style={{ marginTop: "0.65rem" }}>
+                      <Button
+                        type="button"
+                        onClick={() => void handleRestartExpress()}
+                        disabled={createPaymentMutation.isPending || cancelMutation.isPending}
+                        style={{ width: "100%", background: "#2563eb", color: "#ffffff", fontWeight: 700 }}
+                      >
+                        Retry Contactless Verification
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Live Hint */}
               <div style={{ padding: "0.6rem 0.85rem", borderRadius: "0.4rem", background: "rgba(255, 255, 255, 0.08)", fontSize: "0.8rem", color: "#cbd5e1", marginBottom: "1rem" }}>
-                {liveHint || "Position customer face within the biometric oval guide. Scanning is automatic."}
+                {liveHint ||
+                  (session.status === "AWAITING_AUTHORIZATION"
+                    ? session.express_consent_required
+                      ? "Tick the consent box above and stay in front of the live camera to proceed."
+                      : "Keep facing the camera and perform the requested gesture. No phone or PIN required."
+                    : "Position customer face within the biometric oval guide. Scanning is automatic.")}
               </div>
 
               <CaptureStation
@@ -465,8 +765,17 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
               />
 
               <div style={{ marginTop: "1rem" }}>
-                <Button variant="outline" onClick={handleReset} style={{ width: "100%", color: "#cbd5e1", borderColor: "rgba(255,255,255,0.2)" }}>
-                  Cancel Payment Session
+                <Button
+                  variant="outline"
+                  onClick={() =>
+                    session.status === "AWAITING_AUTHORIZATION"
+                      ? cancelMutation.mutate()
+                      : handleReset()
+                  }
+                  disabled={cancelMutation.isPending}
+                  style={{ width: "100%", color: "#cbd5e1", borderColor: "rgba(255,255,255,0.2)" }}
+                >
+                  {cancelMutation.isPending ? "Cancelling..." : "Cancel Payment Session"}
                 </Button>
               </div>
             </div>
@@ -474,8 +783,11 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
         </div>
       </div>
 
-        {/* Step 3: Customer Identified -> Awaiting Explicit Authorization */}
-        {session && session.status === "AWAITING_AUTHORIZATION" && (
+        {/* Step 3: Optional Mobile Session Approval (only when Express is capped/opted-out/disabled) */}
+        {session &&
+          session.status === "AWAITING_AUTHORIZATION" &&
+          !session.express_eligible &&
+          !session.express_consent_required && (
           <div className="card" style={{ padding: "2rem", textAlign: "center" }}>
             <div
               style={{
@@ -499,7 +811,10 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
                 value={`Liveness: ${session.liveness_status || "LIVE"} (${Math.round((session.liveness_score || 0.95) * 100)}%)`}
               />
             </div>
-            <h2 style={{ fontSize: "1.75rem", fontWeight: 700, margin: "0.5rem 0 0.25rem" }}>
+            <div style={{ fontSize: "0.85rem", fontWeight: 600, color: "#475569", marginTop: "0.35rem" }}>
+              Paying to {session.store_name || "Merchant Store"}
+            </div>
+            <h2 style={{ fontSize: "1.75rem", fontWeight: 700, margin: "0.25rem 0" }}>
               {session.customer_name || "Enrolled Customer"}
             </h2>
             <div style={{ fontSize: "2.5rem", fontWeight: 800, color: "#0f172a", margin: "0.75rem 0" }}>
@@ -508,7 +823,15 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
 
             <div style={{ padding: "1rem", background: "#f8fafc", borderRadius: "0.75rem", border: "1px solid #e2e8f0", maxWidth: "480px", margin: "1rem auto 1.25rem", fontSize: "0.875rem", color: "#475569" }}>
               <ShieldCheck style={{ width: "1.25rem", height: "1.25rem", color: "#14b8a6", display: "inline-block", verticalAlign: "middle", marginRight: "0.5rem" }} />
-              <strong>Customer Session Authorization Required:</strong> Biometric scan only identified the customer. Ask the customer to review this exact store &amp; amount and tap <strong>Approve &amp; Pay</strong> in their own signed-in FacePay session (<code>/user/dashboard</code>).
+              <strong>Customer Session Authorization Required:</strong> Ask the customer to review{" "}
+              <strong>{session.store_name || "this merchant"}</strong> &amp; ₹{session.amount_rupees.toFixed(2)}{" "}
+              and tap <strong>Approve &amp; Pay</strong> in their signed-in FacePay session (<code>/user/dashboard</code>).
+              {session.express_ineligible_reason === "EXPRESS_AMOUNT_LIMIT_EXCEEDED" && (
+                <> Amount exceeds FacePay Express contactless cap.</>
+              )}
+              {session.express_ineligible_reason === "EXPRESS_OPT_IN_REQUIRED" && (
+                <> FacePay Express contactless checkout is not enabled for this customer account.</>
+              )}
             </div>
 
             {cancelError && (
@@ -574,12 +897,24 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
               </div>
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem" }}>
                 <span style={{ color: "#64748b" }}>Store / Merchant:</span>
-                <span>{session.receipt?.merchant_name || "Central Market"}</span>
+                <span>{session.receipt?.merchant_name || session.store_name || "Central Market"}</span>
               </div>
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem" }}>
                 <span style={{ color: "#64748b" }}>Customer:</span>
-                <span>{session.customer_name || "Prajval Injar"}</span>
+                <span>{session.customer_name || "FacePay Customer"}</span>
               </div>
+              {session.updated_merchant_balance_rupees != null && (
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem" }}>
+                  <span style={{ color: "#64748b" }}>Merchant Balance:</span>
+                  <span>₹{session.updated_merchant_balance_rupees.toFixed(2)}</span>
+                </div>
+              )}
+              {session.updated_customer_balance_rupees != null && (
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem" }}>
+                  <span style={{ color: "#64748b" }}>Customer Balance:</span>
+                  <span>₹{session.updated_customer_balance_rupees.toFixed(2)}</span>
+                </div>
+              )}
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem" }}>
                 <span style={{ color: "#64748b" }}>Timestamp:</span>
                 <span>{session.receipt ? new Date(session.receipt.timestamp).toLocaleString("en-IN") : new Date().toLocaleString("en-IN")}</span>
@@ -588,8 +923,8 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
                 <span>TOTAL PAID:</span>
                 <span style={{ color: "#16a34a" }}>₹{session.amount_rupees.toFixed(2)}</span>
               </div>
-              <div style={{ textAlign: "center", fontSize: "0.75rem", color: "#94a3b8", marginTop: "0.5rem" }}>
-                Verified by Deep ArcFace Biometrics • FacePay System
+              <div style={{ textAlign: "center", fontSize: "0.75rem", color: "#64748b", marginTop: "0.5rem" }}>
+                Verified by Deep ArcFace Biometrics • Simulated Educational Wallet · No real bank transfers
               </div>
             </div>
 

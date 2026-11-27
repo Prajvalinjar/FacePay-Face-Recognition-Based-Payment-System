@@ -15,6 +15,8 @@ const person = z.object({
   identity_verification_level: z.string().optional(),
   privacy_notice_accepted: z.boolean().optional(),
   payment_eligible: z.boolean().optional(),
+  express_checkout_enabled: z.boolean().optional(),
+  express_max_amount_paise: z.number().optional(),
   has_active_biometric: z.boolean().optional(),
   biometric_status: z.string().nullish(),
   biometric_canonical_status: z.string().nullish(),
@@ -191,6 +193,18 @@ const paymentSessionSchema = z.object({
   capture_auth_token: z.string().nullish(),
   pos_invoice_id: z.string().nullish(),
   authorized_at: z.string().nullish(),
+  express_eligible: z.boolean().optional(),
+  express_consent_required: z.boolean().optional(),
+  express_ineligible_reason: z.string().nullish(),
+  express_challenge_type: z.string().nullish(),
+  express_challenge_prompt: z.string().nullish(),
+  express_challenge_nonce: z.string().nullish(),
+  express_challenge_expires_at: z.string().nullish(),
+  express_max_amount_paise: z.number().nullish(),
+  updated_customer_balance_paise: z.number().nullish(),
+  updated_customer_balance_rupees: z.number().nullish(),
+  updated_merchant_balance_paise: z.number().nullish(),
+  updated_merchant_balance_rupees: z.number().nullish(),
   expires_at: z.string(),
   created_at: z.string(),
 });
@@ -213,7 +227,7 @@ export function parseResponse(path: string, method: string, data: unknown) {
   else if (path === "dashboard") schema = dashboard;
   else if (path === "identification") schema = identified;
   else if (path.startsWith("enrollment/")) schema = job;
-  else if (path === "biometrics/status" || path === "biometrics/my-data") schema = z.record(z.string(), z.any());
+  else if (path === "biometrics/status" || path === "biometrics/my-data" || path === "biometrics/express-preferences") schema = z.record(z.string(), z.any());
   else if (path === "scanners") schema = z.array(scanner);
   else if (path.startsWith("scanners/")) schema = received;
   else if (path === "wallet") schema = walletSchema;

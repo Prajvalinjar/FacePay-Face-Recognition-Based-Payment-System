@@ -75,3 +75,52 @@ async def ensure_customer_approval_challenge(
 
     assert cur_exp is not None
     return compute_customer_approval_proof(payment), cur_exp
+
+
+EXPRESS_CHALLENGE_TYPES = ("HEAD_NOD", "HEAD_TURN", "HEAD_TILT")
+
+EXPRESS_CHALLENGE_PROMPTS = {
+    "HEAD_NOD": "Nod your head gently down once to confirm this payment",
+    "HEAD_TURN": "Slowly turn your head slightly to the side to confirm this payment",
+    "HEAD_TILT": "Tilt your head slightly sideward once to confirm this payment",
+}
+
+
+def express_challenge_prompt(challenge_type: Optional[str]) -> Optional[str]:
+    if not challenge_type:
+        return None
+    return EXPRESS_CHALLENGE_PROMPTS.get(
+        challenge_type,
+        "Complete the contactless head gesture shown above to confirm payment",
+    )
+
+
+def compute_express_challenge_proof(payment: PaymentSession) -> str:
+    """
+    Bind a FacePay Express contactless challenge cryptographically to:
+    - exact payment session ID,
+    - matched customer user ID,
+    - destination merchant & store ID,
+    - exact immutable amount in paise,
+    - exact server-assigned gesture type,
+    - exact challenge & session expiry UTC seconds,
+    - single-use express challenge seed stored in payment.express_challenge_nonce.
+    """
+    seed = payment.express_challenge_nonce or ""
+    cust = payment.customer_user_id or ""
+    gesture = payment.express_challenge_type or ""
+    ch_exp_ts = (
+        int(ensure_utc(payment.express_challenge_expires_at).replace(microsecond=0).timestamp())
+        if payment.express_challenge_expires_at
+        else 0
+    )
+    sess_exp_ts = int(ensure_utc(payment.expires_at).replace(microsecond=0).timestamp())
+    payload = (
+        f"express-consent:{payment.id}:{cust}:{payment.merchant_user_id}:"
+        f"{payment.store_id}:{payment.amount_paise}:{gesture}:{ch_exp_ts}:{sess_exp_ts}:{seed}"
+    )
+    return hmac.new(
+        settings.SECRET_KEY.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()

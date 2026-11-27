@@ -174,11 +174,15 @@
 .kioskBox label { font-size: 12px; font-weight: 700; color: #1f3d5b; display: grid; gap: 6px; }
 .kioskBox input[type="password"] { padding: 10px 12px; border: 1px solid #bfd0e2; border-radius: 8px; font-size: 14px; background: #ffffff; color: #0f2942; }
 .liveWaitPill { display: inline-flex; align-items: center; gap: 8px; padding: 8px 12px; border-radius: 999px; background: #eef6ff; border: 1px solid #bfd8fb; color: #194d8d; font-size: 12px; font-weight: 700; margin: 10px auto 4px; }
+.expressBox { background: linear-gradient(135deg, #eef6ff, #f5f9ff); border: 1.5px solid #93c5fd; border-radius: 12px; padding: 14px 16px; margin: 12px 0; text-align: left; }
+.expressTitle { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: #123e73; font-size: 12px; font-weight: 800; margin-bottom: 6px; }
+.expressPromptText { color: #0f2942; font-size: 15px; font-weight: 800; line-height: 1.35; margin: 0 0 6px; }
+.expressMeta { color: #3b5e85; font-size: 11px; margin: 0; }
 .modalActions { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 17px; }
 .secondaryButton { border: 1px solid #cfdbe9; background: #f7f9fc; color: #315372; border-radius: 10px; font-size: 12px; font-weight: 800; min-height: 48px; padding: 11px 15px; display: flex; align-items: center; justify-content: center; gap: 7px; }
 .secondaryButton:hover:not(:disabled) { background: #eaf0f8; }
 .paidAmount { font-size: 36px; font-weight: 850; letter-spacing: -.7px; color: #14734f; margin: 9px 0 8px; }
-.receiptBadge { color: #a06a25; background: #fff3dd; padding: 7px 11px; border-radius: 6px; display: inline-block; font-size: 10px; letter-spacing: .6px; font-weight: 800; }
+.receiptBadge { color: #3b536d; background: #eef3f9; border: 1px solid #d5e0ec; padding: 7px 11px; border-radius: 6px; display: inline-block; font-size: 10px; letter-spacing: .5px; font-weight: 700; }
 .receiptItems { border-top: 1px dashed #cad7e6; margin-top: 19px; padding-top: 15px; text-align: left; }
 .receiptItems > strong { display: block; margin-bottom: 8px; color: #24435f; font-size: 12px; }
 .receiptItems > div { display: flex; justify-content: space-between; padding: 7px 0; font-size: 12px; color: #657b92; }

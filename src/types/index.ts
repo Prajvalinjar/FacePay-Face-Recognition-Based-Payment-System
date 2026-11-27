@@ -24,6 +24,8 @@ export interface Person {
   identity_verification_level?: string;
   privacy_notice_accepted?: boolean;
   payment_eligible?: boolean;
+  express_checkout_enabled?: boolean;
+  express_max_amount_paise?: number;
   has_active_biometric?: boolean;
   biometric_status?: string | null;
   biometric_canonical_status?: string | null;
@@ -187,6 +189,18 @@ export interface PaymentSession {
   capture_auth_token?: string | null;
   pos_invoice_id?: string | null;
   authorized_at?: string | null;
+  express_eligible?: boolean;
+  express_consent_required?: boolean;
+  express_ineligible_reason?: string | null;
+  express_challenge_type?: string | null;
+  express_challenge_prompt?: string | null;
+  express_challenge_nonce?: string | null;
+  express_challenge_expires_at?: string | null;
+  express_max_amount_paise?: number | null;
+  updated_customer_balance_paise?: number | null;
+  updated_customer_balance_rupees?: number | null;
+  updated_merchant_balance_paise?: number | null;
+  updated_merchant_balance_rupees?: number | null;
   execution_mode?: string;
   expires_at: string;
   created_at: string;
@@ -520,6 +534,10 @@ export interface BiometricStatusResponse {
   reviewed_by?: string | null;
   retention_days?: number;
   payment_eligible?: boolean;
+  express_checkout_enabled?: boolean;
+  express_max_amount_paise?: number;
+  express_system_enabled?: boolean;
+  express_system_cap_paise?: number;
   email_verified?: boolean;
   phone_verified?: boolean;
   identity_verified?: boolean;

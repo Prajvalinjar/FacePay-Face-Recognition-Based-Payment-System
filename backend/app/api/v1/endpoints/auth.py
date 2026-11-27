@@ -69,6 +69,11 @@ async def _build_person_response(user: User, db: AsyncSession) -> PersonResponse
         identity_verification_level=getattr(user, "identity_verification_level", "seed_verified"),
         privacy_notice_accepted=bool(getattr(user, "privacy_notice_accepted_at", None) or getattr(user, "identity_verification_level", "") == "seed_verified"),
         payment_eligible=bool(getattr(user, "payment_eligible", True)) and bio_state["canonical_status"] == "ACTIVE",
+        express_checkout_enabled=bool(getattr(user, "express_checkout_enabled", True)) and settings.is_express_checkout_enabled(),
+        express_max_amount_paise=min(
+            settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE,
+            int(getattr(user, "express_max_amount_paise", settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE) or settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE),
+        ),
         has_active_biometric=bio_state["has_active"],
         biometric_status=tmpl.status if tmpl else bio_state["status"],
         biometric_canonical_status=bio_state["canonical_status"],

@@ -301,6 +301,7 @@ async def decide_biometric_review(
         tmpl.review_reason = note_text or "Verified and approved by administrator."
         if user:
             user.payment_eligible = True
+            user.express_checkout_enabled = True
             if user.identity_verification_level in ("none", "self_id_proofed"):
                 user.identity_verification_level = "admin_approved"
                 user.identity_verified = True
@@ -315,6 +316,7 @@ async def decide_biometric_review(
         tmpl.review_reason = note_text or "Administrator requested a fresh front-camera capture under clearer lighting."
         if user:
             user.payment_eligible = False
+            user.express_checkout_enabled = False
         action = "biometric.reenrollment_requested"
         notif_title = "Re-enrollment Required"
         notif_msg = f"Administrator requested a new face capture: {tmpl.review_reason}"
@@ -326,6 +328,7 @@ async def decide_biometric_review(
         tmpl.review_reason = note_text or "Biometric template revoked by administrator."
         if user:
             user.payment_eligible = False
+            user.express_checkout_enabled = False
         action = "biometric.review_revoked"
         notif_title = "Biometric Access Revoked"
         notif_msg = f"Your biometric payment access was revoked: {tmpl.review_reason}"
@@ -337,6 +340,7 @@ async def decide_biometric_review(
         tmpl.review_reason = note_text or "Rejected during administrator review."
         if user:
             user.payment_eligible = False
+            user.express_checkout_enabled = False
         action = "biometric.review_rejected"
         notif_title = "Enrollment Rejected"
         notif_msg = f"Your recent face enrollment was rejected: {tmpl.review_reason}"
