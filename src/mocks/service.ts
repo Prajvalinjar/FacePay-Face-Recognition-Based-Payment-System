@@ -618,6 +618,61 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
       },
     };
   }
+  if (route === "GET wallet/pending-approvals") {
+    guard(a, ["user"]);
+    return { data: [] };
+  }
+  if (route === "GET merchant/pos/catalog") {
+    guard(a, ["store", "admin"]);
+    return {
+      data: [
+        { sku: "DM-101", name: "Everyday Rice", subtitle: "5 kg bag", category: "Groceries", price_paise: 32000, symbol: "🌾" },
+        { sku: "DM-102", name: "Sunflower Oil", subtitle: "1 litre", category: "Groceries", price_paise: 15000, symbol: "🫗" },
+        { sku: "DM-103", name: "Tea Biscuits", subtitle: "Family pack", category: "Groceries", price_paise: 3000, symbol: "🍪" },
+      ],
+    };
+  }
+  if (route === "GET merchant/pos/invoices") {
+    guard(a, ["store", "admin"]);
+    return { data: [] };
+  }
+  if (route === "POST merchant/pos/invoices") {
+    guard(a, ["store", "admin"]);
+    const invId = "INV-" + crypto.randomUUID().slice(0, 8).toUpperCase();
+    const sessId = "PAY-" + crypto.randomUUID().slice(0, 8).toUpperCase();
+    return {
+      data: {
+        invoice: {
+          id: invId,
+          invoice_reference: "DM-MOCK-001",
+          store_id: "STR-101",
+          store_name: "Central Market",
+          device_id: "DEV-101",
+          merchant_user_id: a.id,
+          payment_session_id: sessId,
+          status: "CHECKOUT_ACTIVE",
+          currency: "INR",
+          subtotal_paise: 25000,
+          total_paise: 25000,
+          total_rupees: 250.0,
+          line_items: [],
+          created_at: stamp(),
+        },
+        payment_session: {
+          id: sessId,
+          store_id: "STR-101",
+          device_id: "DEV-101",
+          merchant_user_id: a.id,
+          amount_paise: 25000,
+          amount_rupees: 250.0,
+          status: "AWAITING_SCAN",
+          pos_invoice_id: invId,
+          expires_at: new Date(Date.now() + 120000).toISOString(),
+          created_at: stamp(),
+        },
+      },
+    };
+  }
   if (route === "POST merchant/payments") {
     guard(a, ["store", "admin"]);
     const v = z.object({ amount_paise: z.number().positive(), device_id: z.string() }).parse(body);
@@ -707,7 +762,7 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
       },
     };
   }
-  if (path.startsWith("merchant/payments/") && path.endsWith("/authorize")) {
+  if (path.startsWith("merchant/payments/") && (path.endsWith("/authorize") || path.endsWith("/customer-consent") || path.endsWith("/cancel"))) {
     guard(a, ["store", "admin", "user"]);
     const sessId = path.split("/")[2];
     const receiptNum = "RCP-" + new Date().toISOString().slice(0, 10).replace(/-/g, "") + "-001";

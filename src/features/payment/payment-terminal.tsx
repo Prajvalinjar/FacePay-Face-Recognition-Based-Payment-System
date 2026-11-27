@@ -30,7 +30,9 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   const [useCustom, setUseCustom] = useState(false);
   const [orderId, setOrderId] = useState<string>("DMART-2026-00128");
   const [itemNote, setItemNote] = useState<string>("D-Mart Retail Purchase");
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("DEV-101");
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
+  const [customerPassword, setCustomerPassword] = useState<string>("");
+  const [consentError, setConsentError] = useState<string | null>(null);
   const [session, setSession] = useState<PaymentSession | null>(null);
   const [countdown, setCountdown] = useState<number>(15);
   const [liveHint, setLiveHint] = useState<string | null>(null);
@@ -39,6 +41,13 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     queryKey: ["scanners"],
     queryFn: () => api.scanners(),
   });
+
+  useEffect(() => {
+    const owned = (scannersQuery.data || []).filter((d) => d?.id && d.id !== "DEV-VIRTUAL-01");
+    if (!selectedDeviceId && owned.length > 0) {
+      setSelectedDeviceId(owned[0].id);
+    }
+  }, [scannersQuery.data, selectedDeviceId]);
 
   const createPaymentMutation = useMutation({
     mutationFn: (amount: number) => {
@@ -68,13 +77,16 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
         setSession(data);
         setLiveHint("⚠️ Frame Replay Detected: Re-submitting identical video or photo frames is prohibited.");
       } else if (data.failure_reason?.includes("LIVENESS_INCONCLUSIVE") || data.liveness_status === "LIVENESS_INCONCLUSIVE" || data.liveness_status === "INCONCLUSIVE") {
+        setSession((cur) => cur ? { ...cur, challenge_nonce: data.challenge_nonce ?? cur.challenge_nonce } : data);
         setLiveHint("⚠️ Liveness Inconclusive: Optical reflection check failed. Please face the camera squarely in even lighting.");
       } else if (data.failure_reason?.includes("MODEL_UNAVAILABLE") || data.liveness_status === "MODEL_UNAVAILABLE") {
+        setSession((cur) => cur ? { ...cur, challenge_nonce: data.challenge_nonce ?? cur.challenge_nonce } : data);
         setLiveHint("⚠️ Anti-Spoofing Model Unavailable: Face verification declined for security.");
-      } else if (data.failure_reason?.includes("INSUFFICIENT_FUNDS")) {
+      } else if (data.failure_reason?.includes("INSUFFICIENT_FUNDS") || data.failure_reason?.includes("UNVALIDATED_BIOMETRIC")) {
         setSession(data);
         setLiveHint(null);
-      } else if (data.failure_reason?.includes("RETRY_REQUIRED") || data.failure_reason?.includes("VALIDATION_FAILED")) {
+      } else if (data.failure_reason?.includes("RETRY_REQUIRED") || data.failure_reason?.includes("VALIDATION_FAILED") || data.failure_reason?.includes("POOR_QUALITY") || data.failure_reason?.includes("NO_FACE") || data.failure_reason?.includes("MULTIPLE_FACES")) {
+        setSession((cur) => cur ? { ...cur, challenge_nonce: data.challenge_nonce ?? cur.challenge_nonce } : data);
         let msg = "Align face steadily inside the biometric oval guide";
         if (data.failure_reason.includes("MULTIPLE_FACES") || data.failure_reason.includes("Multiple faces")) {
           msg = "Multiple faces detected. Ensure only one person is in camera view.";
@@ -88,15 +100,17 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
           msg = "Move slightly closer to the center biometric oval guide.";
         } else if (data.failure_reason.includes("TOO_CLOSE") || data.failure_reason.includes("further")) {
           msg = "Step slightly back so your full face fits within the oval.";
-        } else if (data.failure_reason.includes("NO_FACE_DETECTED") || data.failure_reason.includes("No face")) {
+        } else if (data.failure_reason.includes("NO_FACE")) {
           msg = "Position your face clearly within the oval guide.";
         } else if (data.failure_reason.includes("LIVENESS_FAILED")) {
           msg = "Live face verification required. Please look naturally at the camera.";
         }
         setLiveHint(msg);
       } else if (data.failure_reason?.includes("UNKNOWN_USER")) {
+        setSession((cur) => cur ? { ...cur, challenge_nonce: data.challenge_nonce ?? cur.challenge_nonce } : data);
         setLiveHint("Searching registered FacePay customer profiles... Hold face steady");
       } else {
+        setSession((cur) => cur ? { ...cur, challenge_nonce: data.challenge_nonce ?? cur.challenge_nonce } : data);
         setLiveHint(data.failure_reason || "Scanning customer face...");
       }
     },
@@ -132,19 +146,48 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     return () => clearInterval(timer);
   }, [session?.id, session?.status]);
 
+  // Poll backend settlement status while waiting for customer's own session approval
+  useEffect(() => {
+    if (!session || session.status !== "AWAITING_AUTHORIZATION") return;
+    const sessionId = session.id;
+    const poll = setInterval(async () => {
+      try {
+        const latest = await api.getPayment(sessionId);
+        if (latest.status !== "AWAITING_AUTHORIZATION") {
+          setSession(latest);
+          void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
+          void queryClient.invalidateQueries({ queryKey: ["records"] });
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 1500);
+    return () => clearInterval(poll);
+  }, [session?.id, session?.status, queryClient]);
+
   const authorizeMutation = useMutation({
-    mutationFn: (confirmed: boolean) => {
-      return api.authorizePayment(
-        session!.id,
-        confirmed,
-        undefined,
-        session?.capture_auth_token || undefined
-      );
+    mutationFn: (payload: { confirmed: boolean; password?: string }) => {
+      if (!payload.confirmed) {
+        return api.cancelPayment(session!.id);
+      }
+      return api.customerConsent(session!.id, {
+        confirmed: true,
+        password: payload.password || "",
+        expected_amount_paise: session!.amount_paise,
+        expected_merchant_id: session!.merchant_user_id,
+        idempotency_key: `TERM-K-${session!.id}-${crypto.randomUUID().slice(0, 8)}`,
+      });
     },
     onSuccess: (data) => {
+      setConsentError(null);
+      setCustomerPassword("");
       setSession(data);
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["records"] });
+    },
+    onError: (err: unknown) => {
+      setCustomerPassword("");
+      setConsentError(err instanceof Error ? err.message : "Customer verification failed.");
     },
   });
 
@@ -218,7 +261,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
               PAYMENT PARAMETERS
             </span>
             <span style={{ fontSize: "0.7rem", fontWeight: 700, padding: "0.2rem 0.55rem", borderRadius: "0.35rem", background: "rgba(16, 185, 129, 0.15)", color: "#059669" }}>
-              ZERO-CONFIRM FLOW
+              CUSTOMER APPROVAL REQUIRED
             </span>
           </div>
 
@@ -303,8 +346,17 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
               onChange={(e) => setSelectedDeviceId(e.target.value)}
               style={{ width: "100%", padding: "0.65rem 0.75rem", borderRadius: "0.5rem", border: "1px solid var(--line, #cbd5e1)", fontSize: "0.9rem" }}
             >
-              <option value="DEV-101">FACEPAY TERMINAL #001 (Counter 1 - Main)</option>
-              <option value="DEV-102">FACEPAY TERMINAL #002 (Express Kiosk 2)</option>
+              {devices.filter((d) => d.id !== "DEV-VIRTUAL-01").length === 0 ? (
+                <option value="">No registered merchant terminal</option>
+              ) : (
+                devices
+                  .filter((d) => d.id !== "DEV-VIRTUAL-01")
+                  .map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name} ({d.id})
+                    </option>
+                  ))
+              )}
             </select>
           </div>
 
@@ -323,7 +375,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
 
           <Button
             onClick={handleCreate}
-            disabled={createPaymentMutation.isPending || activeAmount <= 0}
+            disabled={createPaymentMutation.isPending || activeAmount <= 0 || !selectedDeviceId}
             style={{ width: "100%", padding: "0.85rem", background: "#059669", color: "#ffffff", fontWeight: 700, fontSize: "1rem" }}
           >
             {createPaymentMutation.isPending ? "Connecting to Terminal..." : `Request Contactless Payment of ₹${activeAmount.toLocaleString("en-IN")}`}
@@ -467,27 +519,43 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
               ₹{session.amount_rupees.toFixed(2)}
             </div>
 
-            <div style={{ padding: "1rem", background: "#f8fafc", borderRadius: "0.75rem", border: "1px solid #e2e8f0", maxWidth: "450px", margin: "1rem auto 1.5rem", fontSize: "0.875rem", color: "#475569" }}>
+            <div style={{ padding: "1rem", background: "#f8fafc", borderRadius: "0.75rem", border: "1px solid #e2e8f0", maxWidth: "480px", margin: "1rem auto 1.25rem", fontSize: "0.875rem", color: "#475569" }}>
               <ShieldCheck style={{ width: "1.25rem", height: "1.25rem", color: "#14b8a6", display: "inline-block", verticalAlign: "middle", marginRight: "0.5rem" }} />
-              <strong>Customer Authorization Required:</strong> Biometric scan only identified identity. Explicit approval is mandatory before debiting wallet funds.
+              <strong>Customer Authorization Required:</strong> Biometric scan only identified the customer. Ask the customer to tap <strong>Approve &amp; Pay</strong> on their FacePay account (<code>/user/dashboard</code>), or verify their FacePay demo password below.
             </div>
 
-            <div style={{ display: "flex", gap: "1rem", justifyContent: "center", maxWidth: "400px", margin: "0 auto" }}>
-              <Button
-                onClick={() => authorizeMutation.mutate(true)}
-                disabled={authorizeMutation.isPending}
-                style={{ flex: 1, padding: "0.85rem", fontSize: "1rem" }}
-              >
-                {authorizeMutation.isPending ? "Debiting Wallet..." : "Authorize & Pay"}
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => authorizeMutation.mutate(false)}
-                disabled={authorizeMutation.isPending}
-                style={{ flex: 1 }}
-              >
-                Decline
-              </Button>
+            {consentError && (
+              <p style={{ color: "#dc2626", fontSize: "0.85rem", fontWeight: 600, marginBottom: "0.75rem" }}>
+                {consentError}
+              </p>
+            )}
+
+            <div style={{ maxWidth: "420px", margin: "0 auto", display: "grid", gap: "0.75rem" }}>
+              <input
+                type="password"
+                autoComplete="off"
+                placeholder="Customer FacePay demo password (for single-device checkout)"
+                value={customerPassword}
+                onChange={(e) => setCustomerPassword(e.target.value)}
+                style={{ width: "100%", padding: "0.7rem 0.9rem", borderRadius: "0.5rem", border: "1px solid #cbd5e1", fontSize: "0.9rem" }}
+              />
+              <div style={{ display: "flex", gap: "1rem", justifyContent: "center" }}>
+                <Button
+                  onClick={() => authorizeMutation.mutate({ confirmed: true, password: customerPassword })}
+                  disabled={authorizeMutation.isPending || !customerPassword.trim()}
+                  style={{ flex: 1, padding: "0.85rem", fontSize: "1rem" }}
+                >
+                  {authorizeMutation.isPending ? "Verifying & Settling..." : "Verify Password & Pay"}
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => authorizeMutation.mutate({ confirmed: false })}
+                  disabled={authorizeMutation.isPending}
+                  style={{ flex: 1 }}
+                >
+                  Cancel Checkout
+                </Button>
+              </div>
             </div>
           </div>
         )}

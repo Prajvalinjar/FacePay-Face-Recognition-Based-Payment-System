@@ -174,6 +174,7 @@ const receiptSchema = z.object({
 const paymentSessionSchema = z.object({
   id: z.string(),
   store_id: z.string(),
+  store_name: z.string().nullish(),
   device_id: z.string(),
   merchant_user_id: z.string(),
   customer_user_id: z.string().nullish(),
@@ -183,6 +184,13 @@ const paymentSessionSchema = z.object({
   status: z.string(),
   failure_reason: z.string().nullish(),
   receipt: receiptSchema.nullish(),
+  challenge_nonce: z.string().nullish(),
+  liveness_status: z.string().nullish(),
+  liveness_score: z.number().nullish(),
+  attack_type: z.string().nullish(),
+  capture_auth_token: z.string().nullish(),
+  pos_invoice_id: z.string().nullish(),
+  authorized_at: z.string().nullish(),
   expires_at: z.string(),
   created_at: z.string(),
 });
@@ -209,6 +217,7 @@ export function parseResponse(path: string, method: string, data: unknown) {
   else if (path === "scanners") schema = z.array(scanner);
   else if (path.startsWith("scanners/")) schema = received;
   else if (path === "wallet") schema = walletSchema;
+  else if (path === "wallet/pending-approvals") schema = z.array(z.any());
   else if (path === "wallet/topups" || path === "wallet/transfers") schema = transactionSchema;
   else if (path === "wallet/transactions") schema = walletHistorySchema;
   else if (
@@ -220,6 +229,12 @@ export function parseResponse(path: string, method: string, data: unknown) {
     path.startsWith("wallet/cashfree/orders/")
   )
     schema = z.union([z.record(z.string(), z.any()), z.array(z.any())]);
+  else if (path === "merchant/pos/catalog") schema = z.array(z.any());
+  else if (path === "merchant/pos/invoices")
+    schema = method === "GET" ? z.array(z.any()) : z.record(z.string(), z.any());
+  else if (path.startsWith("merchant/pos/invoices/")) schema = z.record(z.string(), z.any());
+  else if (path.startsWith("merchant/payments/") && path.endsWith("/approval-challenge"))
+    schema = z.record(z.string(), z.any());
   else if (path.startsWith("merchant/payments")) schema = paymentSessionSchema;
   else if (path === "merchant/transactions") schema = z.array(z.any());
   else if (path === "merchant/analytics" || path === "merchant/refunds") schema = z.record(z.string(), z.any());

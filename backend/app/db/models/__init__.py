@@ -5,7 +5,7 @@ from backend.app.db.models.store import Store, Device
 from backend.app.db.models.identification import IdentificationLog
 from backend.app.db.models.wallet import Wallet
 from backend.app.db.models.ledger import LedgerTransaction, LedgerEntry
-from backend.app.db.models.payment import PaymentSession, Receipt
+from backend.app.db.models.payment import PaymentSession, Receipt, POSInvoice
 from backend.app.db.models.audit import PaymentAuditLog, AuditLog
 from backend.app.db.models.registration import RegistrationCenter, RegistrationAppointment, AgentProfile
 from backend.app.db.models.notification import Notification
@@ -28,6 +28,7 @@ __all__ = [
     "LedgerEntry",
     "PaymentSession",
     "Receipt",
+    "POSInvoice",
     "PaymentAuditLog",
     "AuditLog",
     "RegistrationCenter",

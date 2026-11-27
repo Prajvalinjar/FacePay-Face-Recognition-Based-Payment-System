@@ -13,7 +13,7 @@ from backend.app.db.init_db import ensure_sqlite_columns
 from backend.app.db.models import (
     User, UserSession, PasswordResetToken, BiometricTemplate, BiometricSample, BiometricConsentRecord,
     Enrollment, PaymentSession, LedgerEntry, LedgerTransaction,
-    IdentificationLog, Receipt, PaymentAuditLog, Wallet, Notification,
+    IdentificationLog, Receipt, POSInvoice, PaymentAuditLog, Wallet, Notification,
     CashfreeTopupOrder, DemoPaymentAttempt,
 )
 
@@ -53,6 +53,7 @@ async def _do_cleanup():
         await db.execute(delete(Enrollment))
         await db.execute(delete(PaymentAuditLog))
         await db.execute(delete(Receipt))
+        await db.execute(delete(POSInvoice))
         await db.execute(delete(LedgerEntry))
         await db.execute(delete(LedgerTransaction))
         await db.execute(delete(PaymentSession))

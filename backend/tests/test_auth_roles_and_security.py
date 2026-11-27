@@ -482,7 +482,9 @@ async def test_scanners_fallback_and_fail_closed_biometric_payment(seeded_role_a
             assert scan_res.json()["status"] == "FAILED"
             assert "UNVALIDATED_BIOMETRIC" in (scan_res.json().get("failure_reason") or "")
 
-            # 3. Direct /authorize checks: (a) payment_eligible=False, (b) payment_eligible=True but no Active template
+            # 3. Direct /authorize checks:
+            #    (a) Merchant cookie alone MUST fail with CUSTOMER_AUTHORIZATION_REQUIRED
+            #    (b) Ineligible or unapproved customer session fails with BIOMETRIC_PAYMENT_NOT_ELIGIBLE
             now = datetime.now(timezone.utc)
             async with AsyncSessionLocal() as db:
                 db.add_all([
@@ -509,8 +511,22 @@ async def test_scanners_fallback_and_fail_closed_biometric_payment(seeded_role_a
                 ])
                 await db.commit()
 
-            for sid in ("PAY-AUTH-INELIG-01", "PAY-AUTH-NOTMPL-01"):
-                auth_res = await client.post(f"/merchant/payments/{sid}/authorize", json={"confirmed": True})
+            merch_auth = await client.post("/merchant/payments/PAY-AUTH-INELIG-01/authorize", json={"confirmed": True})
+            assert merch_auth.status_code == 403
+            assert merch_auth.json()["code"] == "CUSTOMER_AUTHORIZATION_REQUIRED"
+
+            for sid, cust_email in [
+                ("PAY-AUTH-INELIG-01", "ineligible.user@facepay.test"),
+                ("PAY-AUTH-NOTMPL-01", "reviewonly.user@facepay.test"),
+            ]:
+                cust_login = await client.post("/auth/login", json={"email": cust_email, "password": "CustTest#2026"})
+                assert cust_login.status_code == 200
+                client.cookies.set("facepay_session", cust_login.cookies["facepay_session"])
+                chal = (await client.get(f"/merchant/payments/{sid}/approval-challenge")).json()
+                auth_res = await client.post(
+                    f"/merchant/payments/{sid}/authorize",
+                    json={"confirmed": True, "capture_auth_token": chal["capture_auth_token"]},
+                )
                 assert auth_res.status_code == 403
                 assert auth_res.json()["code"] == "BIOMETRIC_PAYMENT_NOT_ELIGIBLE"
 

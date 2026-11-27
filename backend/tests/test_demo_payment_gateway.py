@@ -309,14 +309,31 @@ async def test_demo_gateway_multi_step_tests_1_through_12(monkeypatch):
         merch_login = await client.post("/auth/login", json={"email": merch_email, "password": "merch123456"})
         client.cookies.set("facepay_session", merch_login.cookies["facepay_session"])
         pay = (await client.post("/merchant/payments", json={"amount_paise": 25000, "device_id": device_id})).json()
-        scan = (await client.post(f"/merchant/payments/{pay['id']}/scan", json={"capture": {"image": _encode_b64(frames[0]), "source": "browser-rgb", "sampleId": str(uuid.uuid4())}})).json()
+        scan = (
+            await client.post(
+                f"/merchant/payments/{pay['id']}/scan",
+                json={
+                    "capture": {"image": _encode_b64(frames[0]), "source": "browser-rgb", "sampleId": str(uuid.uuid4())},
+                    "challenge_nonce": pay["challenge_nonce"],
+                },
+            )
+        ).json()
         assert scan["status"] == "AWAITING_AUTHORIZATION"
         assert scan["customer_user_id"] == cust_a_id
 
-        auth_res = (await client.post(f"/merchant/payments/{pay['id']}/authorize", json={"confirmed": True})).json()
+        # Customer authorizes from authenticated customer session
+        client.cookies.set("facepay_session", a_cookie)
+        chal = (await client.get(f"/merchant/payments/{pay['id']}/approval-challenge")).json()
+        auth_res = (
+            await client.post(
+                f"/merchant/payments/{pay['id']}/authorize",
+                json={"confirmed": True, "capture_auth_token": chal["capture_auth_token"]},
+            )
+        ).json()
         assert auth_res["status"] == "SUCCEEDED"
         pay_receipt = auth_res["receipt"]["receipt_number"]
 
+        client.cookies.set("facepay_session", merch_login.cookies["facepay_session"])
         m_hist = (await client.get("/wallet/transactions")).json()
         assert m_hist["balance_paise"] == 25000
         assert m_hist["transactions"][0]["direction"] == "credit"

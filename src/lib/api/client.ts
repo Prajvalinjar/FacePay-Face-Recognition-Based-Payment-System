@@ -246,10 +246,11 @@ export const api = {
       "POST",
       {},
     ),
-  createPayment: (amount_paise: number, device_id: string) =>
+  createPayment: (amount_paise: number, device_id: string, pos_invoice_id?: string) =>
     request<import("@/types").PaymentSession>("merchant/payments", "POST", {
       amount_paise,
       device_id,
+      ...(pos_invoice_id ? { pos_invoice_id } : {}),
     }),
   scanPayment: (session_id: string, capture: Capture, challenge_nonce?: string) =>
     request<import("@/types").PaymentSession>(
@@ -257,12 +258,77 @@ export const api = {
       "POST",
       { capture, challenge_nonce },
     ),
-  authorizePayment: (session_id: string, confirmed: boolean, pin?: string, capture_auth_token?: string) =>
+  authorizePayment: (
+    session_id: string,
+    confirmed: boolean,
+    pin?: string,
+    capture_auth_token?: string,
+    opts?: {
+      expected_amount_paise?: number;
+      expected_merchant_id?: string;
+      idempotency_key?: string;
+    },
+  ) =>
     request<import("@/types").PaymentSession>(
       `merchant/payments/${encodeURIComponent(session_id)}/authorize`,
       "POST",
-      { confirmed, pin, capture_auth_token },
+      {
+        confirmed,
+        ...(pin !== undefined ? { pin } : {}),
+        ...(capture_auth_token !== undefined ? { capture_auth_token } : {}),
+        ...(opts?.expected_amount_paise !== undefined
+          ? { expected_amount_paise: opts.expected_amount_paise }
+          : {}),
+        ...(opts?.expected_merchant_id !== undefined
+          ? { expected_merchant_id: opts.expected_merchant_id }
+          : {}),
+        ...(opts?.idempotency_key !== undefined
+          ? { idempotency_key: opts.idempotency_key }
+          : {}),
+      },
     ),
+  customerConsent: (
+    session_id: string,
+    body: {
+      confirmed: boolean;
+      password: string;
+      email?: string;
+      expected_amount_paise: number;
+      expected_merchant_id?: string;
+      idempotency_key?: string;
+    },
+  ) =>
+    request<import("@/types").PaymentSession>(
+      `merchant/payments/${encodeURIComponent(session_id)}/customer-consent`,
+      "POST",
+      body,
+    ),
+  cancelPayment: (session_id: string) =>
+    request<import("@/types").PaymentSession>(
+      `merchant/payments/${encodeURIComponent(session_id)}/cancel`,
+      "POST",
+      {},
+    ),
+  pendingApprovals: () =>
+    request<import("@/types").PendingPaymentApproval[]>("wallet/pending-approvals"),
+  paymentApprovalChallenge: (session_id: string) =>
+    request<import("@/types").PendingPaymentApproval>(
+      `merchant/payments/${encodeURIComponent(session_id)}/approval-challenge`,
+    ),
+  posCatalog: () =>
+    request<import("@/types").POSCatalogItem[]>("merchant/pos/catalog"),
+  createPosInvoiceCheckout: (
+    device_id: string,
+    items: Array<{ sku: string; quantity: number }>,
+    invoice_reference?: string,
+  ) =>
+    request<import("@/types").POSCheckoutResponse>("merchant/pos/invoices", "POST", {
+      device_id,
+      items,
+      ...(invoice_reference ? { invoice_reference } : {}),
+    }),
+  posInvoices: () =>
+    request<import("@/types").POSInvoice[]>("merchant/pos/invoices"),
   getPayment: (session_id: string) =>
     request<import("@/types").PaymentSession>(
       `merchant/payments/${encodeURIComponent(session_id)}`,

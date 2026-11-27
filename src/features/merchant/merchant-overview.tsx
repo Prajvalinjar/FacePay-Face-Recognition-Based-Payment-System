@@ -82,25 +82,45 @@ export function MerchantOverviewFeature() {
             Outer Ring Road, Bellandur • FacePay Biometric POS Node Connected
           </p>
         </div>
-        <Link
-          href="/store/payments?amount=850"
-          style={{
-            padding: "0.65rem 1.25rem",
-            background: "#ffffff",
-            color: "#065f46",
-            borderRadius: "0.5rem",
-            fontWeight: 700,
-            fontSize: "0.875rem",
-            display: "inline-flex",
-            alignItems: "center",
-            gap: "0.4rem",
-            textDecoration: "none",
-            boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
-          }}
-        >
-          <QrCode size={16} />
-          <span>Generate ₹850 Request</span>
-        </Link>
+        <div style={{ display: "flex", gap: "0.65rem", flexWrap: "wrap", alignItems: "center" }}>
+          <Link
+            href="/demo-pos"
+            style={{
+              padding: "0.65rem 1.25rem",
+              background: "#f59e0b",
+              color: "#111827",
+              borderRadius: "0.5rem",
+              fontWeight: 700,
+              fontSize: "0.875rem",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "0.4rem",
+              textDecoration: "none",
+              boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
+            }}
+          >
+            <span>Open DemoMart POS</span>
+          </Link>
+          <Link
+            href="/store/payments?amount=850"
+            style={{
+              padding: "0.65rem 1.25rem",
+              background: "#ffffff",
+              color: "#065f46",
+              borderRadius: "0.5rem",
+              fontWeight: 700,
+              fontSize: "0.875rem",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "0.4rem",
+              textDecoration: "none",
+              boxShadow: "0 2px 8px rgba(0,0,0,0.15)",
+            }}
+          >
+            <QrCode size={16} />
+            <span>Generate ₹850 Request</span>
+          </Link>
+        </div>
       </div>
 
       {/* 5 Metric Cards */}

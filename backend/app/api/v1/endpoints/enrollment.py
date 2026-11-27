@@ -19,7 +19,7 @@ from backend.app.db.models.user import User
 from backend.app.db.models.biometric import (
     Enrollment, BiometricTemplate, BiometricSample, BiometricConsentRecord,
 )
-from backend.app.db.models.store import Device
+from backend.app.db.models.store import Device, Store
 from backend.app.db.models.audit import AuditLog
 from backend.app.schemas.biometric import (
     Job, EnrollmentStartRequest, EnrollmentCaptureRequest, ScannerItem, Capture
@@ -172,8 +172,15 @@ async def list_scanners(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """List available scanners for capture stations."""
-    result = await db.execute(select(Device).where(Device.status == "Active"))
+    """List available active scanners scoped to the merchant's owned active stores when role='store'."""
+    stmt = (
+        select(Device)
+        .join(Store, Device.store_id == Store.id)
+        .where(Device.status == "Active", Store.status == "Active")
+    )
+    if current_user.role == "store":
+        stmt = stmt.where(Store.owner_id == current_user.id)
+    result = await db.execute(stmt)
     devices = result.scalars().all()
 
     seen_ids = set()

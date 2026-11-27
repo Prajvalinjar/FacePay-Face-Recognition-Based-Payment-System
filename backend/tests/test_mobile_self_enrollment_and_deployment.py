@@ -310,7 +310,8 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
                     "image": _encode_b64(live_frames[0]),
                     "source": "browser-rgb",
                     "sampleId": str(uuid.uuid4()),
-                }
+                },
+                "challenge_nonce": p1["challenge_nonce"],
             },
         )
         assert blocked_scan.status_code == 200
@@ -346,7 +347,7 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
         assert approve_res.json()["status"] == "Active"
         assert approve_res.json()["payment_eligible"] is True
 
-        # 9. Now merchant FacePay checkout succeeds with real live face & authorized debit
+        # 9. Now merchant FacePay checkout succeeds with real live face & customer-authenticated debit
         client.cookies.set("facepay_session", m_login.cookies["facepay_session"])
         p2 = (await client.post("/merchant/payments", json={"amount_paise": 15000, "device_id": device_id})).json()
         ok_scan = await client.post(
@@ -356,7 +357,8 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
                     "image": _encode_b64(live_frames[1]),
                     "source": "browser-rgb",
                     "sampleId": str(uuid.uuid4()),
-                }
+                },
+                "challenge_nonce": p2["challenge_nonce"],
             },
         )
         assert ok_scan.status_code == 200
@@ -365,7 +367,12 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
         assert scan_ok["customer_user_id"] == cust_id
         assert scan_ok["liveness_status"] == "LIVE"
 
-        auth_res = await client.post(f"/merchant/payments/{p2['id']}/authorize", json={"confirmed": True})
+        client.cookies.set("facepay_session", cust_cookie)
+        chal = (await client.get(f"/merchant/payments/{p2['id']}/approval-challenge")).json()
+        auth_res = await client.post(
+            f"/merchant/payments/{p2['id']}/authorize",
+            json={"confirmed": True, "capture_auth_token": chal["capture_auth_token"]},
+        )
         assert auth_res.status_code == 200
         assert auth_res.json()["status"] == "SUCCEEDED"
 

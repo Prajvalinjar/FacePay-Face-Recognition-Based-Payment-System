@@ -292,11 +292,24 @@ async def test_cashfree_sandbox_successful_topup_idempotent_webhook_failure_and_
         m_login = await client.post("/auth/login", json={"email": merch_email, "password": "merch123456"})
         client.cookies.set("facepay_session", m_login.cookies["facepay_session"])
         pay = (await client.post("/merchant/payments", json={"amount_paise": 35000, "device_id": device_id})).json()
-        scan = (await client.post(f"/merchant/payments/{pay['id']}/scan", json={"capture": {"image": _encode_b64(frames[0]), "source": "browser-rgb", "sampleId": str(uuid.uuid4())}})).json()
+        scan = (
+            await client.post(
+                f"/merchant/payments/{pay['id']}/scan",
+                json={
+                    "capture": {"image": _encode_b64(frames[0]), "source": "browser-rgb", "sampleId": str(uuid.uuid4())},
+                    "challenge_nonce": pay["challenge_nonce"],
+                },
+            )
+        ).json()
         assert scan["status"] == "AWAITING_AUTHORIZATION"
         assert scan["customer_user_id"] == cust_id
 
-        auth_ok = await client.post(f"/merchant/payments/{pay['id']}/authorize", json={"confirmed": True})
+        client.cookies.set("facepay_session", cust_cookie)
+        chal = (await client.get(f"/merchant/payments/{pay['id']}/approval-challenge")).json()
+        auth_ok = await client.post(
+            f"/merchant/payments/{pay['id']}/authorize",
+            json={"confirmed": True, "capture_auth_token": chal["capture_auth_token"]},
+        )
         assert auth_ok.status_code == 200
         assert auth_ok.json()["status"] == "SUCCEEDED"
 
