@@ -1,0 +1,74 @@
+{
+  "customer_a_standard": {
+    "is_live": true,
+    "pad_status": "LIVE",
+    "attack_type": "NONE",
+    "liveness_score": 0.9985,
+    "match_status": "MATCHED",
+    "matched_user_id": "USR-A-ENROLLED",
+    "similarity_score": 1.0
+  },
+  "customer_a_bright": {
+    "is_live": true,
+    "pad_status": "LIVE",
+    "attack_type": "NONE",
+    "liveness_score": 0.9977,
+    "match_status": "MATCHED",
+    "matched_user_id": "USR-A-ENROLLED",
+    "similarity_score": 0.9947
+  },
+  "customer_a_dim": {
+    "is_live": true,
+    "pad_status": "LIVE",
+    "attack_type": "NONE",
+    "liveness_score": 0.9978,
+    "match_status": "MATCHED",
+    "matched_user_id": "USR-A-ENROLLED",
+    "similarity_score": 0.9839
+  },
+  "customer_b": {
+    "is_live": true,
+    "pad_status": "LIVE",
+    "attack_type": "NONE",
+    "liveness_score": 0.9996,
+    "match_status": "MATCHED",
+    "matched_user_id": "USR-B-ENROLLED",
+    "similarity_score": 1.0
+  },
+  "multi_face": {
+    "is_live": true,
+    "pad_status": "LIVE",
+    "attack_type": "NONE",
+    "liveness_score": 0.9785,
+    "match_status": "MULTIPLE_FACES",
+    "matched_user_id": null,
+    "similarity_score": 0.0
+  },
+  "spoof_screen_f1": {
+    "is_live": false,
+    "pad_status": "SPOOF",
+    "attack_type": "SCREEN",
+    "liveness_score": 0.2728,
+    "match_status": "SPOOF",
+    "matched_user_id": null,
+    "similarity_score": 0.0
+  },
+  "spoof_screen_f2": {
+    "is_live": false,
+    "pad_status": "SPOOF",
+    "attack_type": "SCREEN",
+    "liveness_score": 0.0031,
+    "match_status": "SPOOF",
+    "matched_user_id": null,
+    "similarity_score": 0.0
+  },
+  "wall_no_face": {
+    "is_live": false,
+    "pad_status": "SPOOF",
+    "attack_type": "PRINT",
+    "liveness_score": 0.411,
+    "match_status": "NO_FACE_DETECTED",
+    "matched_user_id": null,
+    "similarity_score": 0.0
+  }
+}
