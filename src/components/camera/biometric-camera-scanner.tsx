@@ -31,13 +31,23 @@ export function BiometricCameraScanner({
   onCancelScan,
 }: BiometricCameraScannerProps) {
   const [frameQuality, setFrameQuality] = useState<FrameQuality | null>(null);
+  const [facePresence, setFacePresence] = useState<{ detected: boolean; centered: boolean } | null>(null);
   const [flashActive, setFlashActive] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
+  const [pipelineState, setPipelineState] = useState<
+    "waiting" | "detecting" | "quality_check" | "stable" | "verifying"
+  >("waiting");
+
   const lastCaptureTimeRef = useRef(0);
   const inFlightRef = useRef(isScanning);
+  const consecutiveStableRef = useRef(0);
+  const isAnalyzingRef = useRef(false);
 
   useEffect(() => {
     inFlightRef.current = isScanning;
+    if (isScanning) {
+      setPipelineState("verifying");
+    }
   }, [isScanning]);
 
   const {
@@ -50,9 +60,10 @@ export function BiometricCameraScanner({
     stopCamera,
     switchDevice,
     captureCurrentFrame,
+    analyzeVideoFrame,
   } = useBiometricCamera({
-    idealWidth: 1280,
-    idealHeight: 720,
+    idealWidth: 640,
+    idealHeight: 480,
     facingMode: "user",
     onFrameQuality: (q) => setFrameQuality(q),
   });
@@ -75,54 +86,127 @@ export function BiometricCameraScanner({
     } else if (!isActive && (status === "streaming" || status === "ready" || status === "requesting")) {
       stopCamera();
       setIsPaused(false);
+      consecutiveStableRef.current = 0;
+      setPipelineState("waiting");
     }
   }, [isActive, startCamera, status, stopCamera]);
 
-  // Frame processing loop when camera is streaming
+  // Real-time detection loop with stable-face gating (160ms cadence, single in-flight detection)
   useEffect(() => {
     if (!isActive || status !== "streaming" || isPaused) return;
 
-    const interval = setInterval(() => {
-      // Don't capture if another scan request is currently in-flight on backend
-      if (inFlightRef.current) return;
+    let isDisposed = false;
+    let rVFC_id: number | null = null;
+    let rAF_id: number | null = null;
+    let timer_id: ReturnType<typeof setTimeout> | null = null;
+    let lastAnalysisTime = 0;
 
-      const now = Date.now();
-      // Enforce at least 650ms between capture attempts
-      if (now - lastCaptureTimeRef.current < 650) return;
+    const processFrame = () => {
+      if (isDisposed) return;
 
-      const { imageDataUrl, quality } = captureCurrentFrame();
-      if (!imageDataUrl || !quality) return;
+      const now = performance.now();
+      const elapsed = now - lastAnalysisTime;
 
-      setFrameQuality(quality);
+      // Target ~160ms interval between analysis steps
+      if (elapsed >= 160) {
+        lastAnalysisTime = now;
 
-      // Only submit frame if quality passes gating
-      if (quality.isAcceptable) {
-        lastCaptureTimeRef.current = now;
+        if (!inFlightRef.current && !isAnalyzingRef.current) {
+          isAnalyzingRef.current = true;
+          const analysis = analyzeVideoFrame();
+          isAnalyzingRef.current = false;
 
-        // Visual flash trigger
-        setFlashActive(true);
-        setTimeout(() => setFlashActive(false), 120);
+          if (analysis) {
+            const { presence, quality } = analysis;
+            setFrameQuality(quality);
+            setFacePresence({ detected: presence.detected, centered: presence.centered });
 
-        onCaptureFrame({
-          source: "browser-rgb",
-          image: imageDataUrl,
-          sampleId: crypto.randomUUID(),
-          client_channel: typeof window !== "undefined" && window.innerWidth < 768 ? "mobile_browser" : "desktop_browser",
-        });
+            if (!presence.detected) {
+              consecutiveStableRef.current = 0;
+              setPipelineState("waiting");
+            } else if (!presence.centered) {
+              consecutiveStableRef.current = 0;
+              setPipelineState("detecting");
+            } else if (!quality.isAcceptable) {
+              consecutiveStableRef.current = 0;
+              setPipelineState("quality_check");
+            } else {
+              // Face detected, centered, acceptable quality
+              consecutiveStableRef.current += 1;
+              setPipelineState("stable");
+
+              // Gated trigger: require at least 3 consecutive stable frames (~450ms)
+              const captureElapsed = Date.now() - lastCaptureTimeRef.current;
+              if (consecutiveStableRef.current >= 3 && captureElapsed >= 500) {
+                consecutiveStableRef.current = 0;
+                lastCaptureTimeRef.current = Date.now();
+
+                // High-resolution capture for ArcFace feature extraction
+                const { imageDataUrl } = captureCurrentFrame();
+                if (imageDataUrl) {
+                  setFlashActive(true);
+                  setTimeout(() => setFlashActive(false), 120);
+
+                  onCaptureFrame({
+                    source: "browser-rgb",
+                    image: imageDataUrl,
+                    sampleId: crypto.randomUUID(),
+                    client_channel:
+                      typeof window !== "undefined" && window.innerWidth < 768
+                        ? "mobile_browser"
+                        : "desktop_browser",
+                  });
+                }
+              }
+            }
+          }
+        }
       }
-    }, 300);
 
-    return () => clearInterval(interval);
-  }, [isActive, status, captureCurrentFrame, onCaptureFrame]);
+      // Schedule next frame check using requestVideoFrameCallback if available, else rAF
+      const videoEl = videoRef.current;
+      if (videoEl && "requestVideoFrameCallback" in videoEl) {
+        rVFC_id = (videoEl as unknown as { requestVideoFrameCallback: (cb: () => void) => number }).requestVideoFrameCallback(processFrame);
+      } else {
+        rAF_id = requestAnimationFrame(processFrame);
+      }
+    };
 
-  // Guidance text determination
+    // Kick off loop
+    const videoEl = videoRef.current;
+    if (videoEl && "requestVideoFrameCallback" in videoEl) {
+      rVFC_id = (videoEl as unknown as { requestVideoFrameCallback: (cb: () => void) => number }).requestVideoFrameCallback(processFrame);
+    } else {
+      rAF_id = requestAnimationFrame(processFrame);
+    }
+
+    return () => {
+      isDisposed = true;
+      if (rVFC_id !== null && videoEl && "cancelVideoFrameCallback" in videoEl) {
+        (videoEl as unknown as { cancelVideoFrameCallback: (id: number) => void }).cancelVideoFrameCallback(rVFC_id);
+      }
+      if (rAF_id !== null) {
+        cancelAnimationFrame(rAF_id);
+      }
+      if (timer_id !== null) {
+        clearTimeout(timer_id);
+      }
+    };
+  }, [isActive, status, isPaused, analyzeVideoFrame, captureCurrentFrame, onCaptureFrame, videoRef]);
+
+  // Dynamic guidance text determination
   const guidanceText =
     liveHint ||
-    frameQuality?.guidance ||
     (status === "streaming"
       ? isScanning
-        ? "Verifying face and optical liveness…"
-        : "Center your face inside the biometric guide"
+        ? "Verifying physical optical liveness & customer identity…"
+        : pipelineState === "waiting"
+          ? "Position your face inside the biometric oval guide"
+          : pipelineState === "detecting"
+            ? "Move your face toward the center of the guide"
+            : pipelineState === "quality_check"
+              ? frameQuality?.guidance || "Hold steady in even lighting"
+              : "Face aligned — hold steady for verification"
       : status === "requesting"
         ? "Initializing front webcam…"
         : status === "error"
@@ -405,14 +489,18 @@ export function BiometricCameraScanner({
                 borderRadius: "50%",
                 border: isScanning
                   ? "2px solid #0D9488"
-                  : frameQuality?.isAcceptable
-                    ? "2px dashed #0D9488"
-                    : "2px dashed rgba(255, 255, 255, 0.4)",
+                  : pipelineState === "stable"
+                    ? "2px solid #10B981"
+                    : pipelineState === "detecting" || pipelineState === "quality_check"
+                      ? "2px dashed #0D9488"
+                      : "2px dashed rgba(255, 255, 255, 0.4)",
                 boxShadow: isScanning
                   ? "0 0 15px rgba(13, 148, 136, 0.5), inset 0 0 15px rgba(13, 148, 136, 0.2)"
-                  : "none",
+                  : pipelineState === "stable"
+                    ? "0 0 10px rgba(16, 185, 129, 0.4)"
+                    : "none",
                 pointerEvents: "none",
-                transition: "all 0.25s ease",
+                transition: "all 0.2s ease",
               }}
             >
               {/* Laser Scanning Line when scanning */}
@@ -440,10 +528,12 @@ export function BiometricCameraScanner({
                 left: "50%",
                 transform: "translateX(-50%)",
                 background: isScanning
-                  ? "rgba(13, 148, 136, 0.9)"
-                  : frameQuality && !frameQuality.isAcceptable
+                  ? "rgba(13, 148, 136, 0.95)"
+                  : pipelineState === "quality_check" && frameQuality && !frameQuality.isAcceptable
                     ? "rgba(220, 38, 38, 0.9)"
-                    : "rgba(15, 23, 42, 0.85)",
+                    : pipelineState === "stable"
+                      ? "rgba(16, 185, 129, 0.9)"
+                      : "rgba(15, 23, 42, 0.85)",
                 backdropFilter: "blur(4px)",
                 color: "#FFFFFF",
                 fontSize: "0.76rem",

@@ -750,6 +750,7 @@ async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: A
         enrollment.status = "completed"
         enrollment.message = final_msg
         await db.commit()
+        ml_adapter.invalidate_template_cache()
     except Exception as e:
         await db.rollback()
         try:
@@ -1150,6 +1151,7 @@ async def delete_my_biometric_data(
         details={"deleted_at": now.isoformat(), "reason": "user_self_deletion"}
     ))
     await db.commit()
+    ml_adapter.invalidate_template_cache()
 
     return {
         "deleted": True,

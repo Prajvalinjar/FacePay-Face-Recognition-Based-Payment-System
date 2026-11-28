@@ -91,36 +91,20 @@ async def identify_face(
             score=0.0
         )
     
-    # Load all active enrolled templates
-    stmt = (
-        select(BiometricTemplate, User)
-        .join(User, BiometricTemplate.user_id == User.id)
-        .where(BiometricTemplate.status == "Active", User.status == "active")
-    )
-    templates_result = await db.execute(stmt)
-    rows = templates_result.all()
-    
-    enrolled_data = [
-        {
-            "template_id": tmpl.id,
-            "user_id": tmpl.user_id,
-            "username": u.name,
-            "encrypted_template": tmpl.template_data,
-            "model_version": getattr(tmpl, "model_version", "sface_arcface_v1"),
-            "preprocessing_version": getattr(tmpl, "preprocessing_version", "face_align_112_v1"),
-        }
-        for tmpl, u in rows
-    ]
+    # Load all active enrolled templates via high-performance vector cache
+    enrolled_data, enrolled_matrix, enrolled_meta = await ml_adapter.get_enrolled_templates_cached(db)
     
     req_input_mode = getattr(req.capture, "input_mode", None)
     input_mode = str(req_input_mode) if req_input_mode else "RAW_RGB"
 
-    # Perform open-set 1:N identification
+    # Perform open-set 1:N identification (BLAS accelerated)
     match_outcome = ml_adapter.identify(
         query_image=img,
         enrolled_templates=enrolled_data,
         threshold=settings.BIOMETRIC_MATCH_THRESHOLD,
         input_mode=input_mode,
+        enrolled_matrix=enrolled_matrix,
+        enrolled_meta=enrolled_meta,
     )
     
     score = match_outcome.get("similarity_score", 0.0)

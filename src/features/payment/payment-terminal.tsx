@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   CreditCard,
@@ -46,6 +46,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   const [countdown, setCountdown] = useState<number>(120);
   const [liveHint, setLiveHint] = useState<string | null>(null);
   const [clientError, setClientError] = useState<string | null>(null);
+  const scanGenTokenRef = useRef(0);
 
   const activeAmount = useCustom ? Number(customAmount) || 0 : amountRupees;
 
@@ -68,6 +69,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
       return api.createPayment(paise, selectedDeviceId);
     },
     onSuccess: (data) => {
+      scanGenTokenRef.current += 1;
       setSession(data);
       setClientError(null);
       setLiveHint(null);
@@ -96,6 +98,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     },
     onSuccess: (data) => {
       if (data.status === "AWAITING_AUTHORIZATION" || data.status === "SUCCEEDED") {
+        scanGenTokenRef.current += 1;
         setSession(data);
         setLiveHint(null);
         if (data.status === "AWAITING_AUTHORIZATION" && data.customer_name) {
@@ -218,6 +221,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   }
 
   function handleReset() {
+    scanGenTokenRef.current += 1;
     setSession(null);
     setCountdown(120);
     setLiveHint(null);

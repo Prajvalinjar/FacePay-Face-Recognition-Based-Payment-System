@@ -41,6 +41,57 @@ export function isLocalHostname(host: string): boolean {
   );
 }
 
+export function detectFacePresence(
+  pixels: Uint8ClampedArray,
+  width: number,
+  height: number,
+): { detected: boolean; skinRatio: number; centered: boolean } {
+  if (width < 20 || height < 20) return { detected: false, skinRatio: 0, centered: false };
+  const boxX1 = Math.round(width * 0.25);
+  const boxX2 = Math.round(width * 0.75);
+  const boxY1 = Math.round(height * 0.15);
+  const boxY2 = Math.round(height * 0.85);
+  let total = 0;
+  let skinCount = 0;
+  let centerTotal = 0;
+  let centerSkin = 0;
+
+  const cx1 = Math.round(width * 0.35);
+  const cx2 = Math.round(width * 0.65);
+  const cy1 = Math.round(height * 0.25);
+  const cy2 = Math.round(height * 0.75);
+
+  for (let y = boxY1; y < boxY2; y += 4) {
+    for (let x = boxX1; x < boxX2; x += 4) {
+      const idx = (y * width + x) * 4;
+      const r = pixels[idx];
+      const g = pixels[idx + 1];
+      const b = pixels[idx + 2];
+      total++;
+      const isSkin =
+        r > 65 &&
+        g > 30 &&
+        b > 15 &&
+        r > g &&
+        r > b &&
+        Math.max(r, g, b) - Math.min(r, g, b) > 12 &&
+        Math.abs(r - g) > 10;
+      if (isSkin) skinCount++;
+      if (x >= cx1 && x <= cx2 && y >= cy1 && y <= cy2) {
+        centerTotal++;
+        if (isSkin) centerSkin++;
+      }
+    }
+  }
+  const skinRatio = total > 0 ? skinCount / total : 0;
+  const centerRatio = centerTotal > 0 ? centerSkin / centerTotal : 0;
+  return {
+    detected: skinRatio >= 0.08,
+    skinRatio,
+    centered: centerRatio >= 0.12,
+  };
+}
+
 export function evaluateFrameQuality(
   pixels: Uint8ClampedArray,
   width: number,
@@ -158,8 +209,8 @@ export function mapCameraError(err: unknown): string {
 
 export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
   const {
-    idealWidth = 1280,
-    idealHeight = 720,
+    idealWidth = 640,
+    idealHeight = 480,
     facingMode = "user",
     preferredDeviceId = "",
     onFrameQuality,
@@ -170,6 +221,7 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
   const streamRef = useRef<MediaStream | null>(null);
   const generationRef = useRef(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const analysisCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const isCleaningUpRef = useRef(false);
 
   const [status, setStatus] = useState<CameraStatus>("idle");
@@ -264,13 +316,13 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
 
       const targetDeviceId = deviceIdOverride !== undefined ? deviceIdOverride : selectedDeviceId;
 
-      // Progressive constraint list: ideal HD -> ideal SD -> fallback true
+      // Progressive constraint list: ideal SD (640x480) -> ideal HD (1280x720) -> fallback true
       const constraintAttempts: MediaStreamConstraints[] = targetDeviceId
         ? [
             {
               audio: false,
               video: {
-                deviceId: { exact: targetDeviceId },
+                deviceId: { ideal: targetDeviceId },
                 width: { ideal: idealWidth },
                 height: { ideal: idealHeight },
                 frameRate: { ideal: 30, min: 15 },
@@ -279,14 +331,14 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
             {
               audio: false,
               video: {
-                deviceId: { exact: targetDeviceId },
-                width: { ideal: 640 },
-                height: { ideal: 480 },
+                deviceId: { ideal: targetDeviceId },
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
               },
             },
             {
               audio: false,
-              video: { deviceId: { exact: targetDeviceId } },
+              video: { deviceId: { ideal: targetDeviceId } },
             },
             {
               audio: false,
@@ -307,8 +359,8 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
               audio: false,
               video: {
                 facingMode,
-                width: { ideal: 640 },
-                height: { ideal: 480 },
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
               },
             },
             {
@@ -497,6 +549,37 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
     return { imageDataUrl, quality };
   }, [onFrameQuality]);
 
+  // High-performance lightweight frame analyzer (runs at ~150-200ms on 320x240 without allocating new canvases)
+  const analyzeVideoFrame = useCallback((): {
+    presence: { detected: boolean; skinRatio: number; centered: boolean };
+    quality: FrameQuality;
+  } | null => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight || video.readyState < 2) {
+      return null;
+    }
+    if (!analysisCanvasRef.current) {
+      analysisCanvasRef.current = document.createElement("canvas");
+    }
+    const canvas = analysisCanvasRef.current;
+    const aW = 320;
+    const aH = 240;
+    if (canvas.width !== aW || canvas.height !== aH) {
+      canvas.width = aW;
+      canvas.height = aH;
+    }
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+
+    ctx.drawImage(video, 0, 0, aW, aH);
+    const imgData = ctx.getImageData(0, 0, aW, aH);
+    const quality = evaluateFrameQuality(imgData.data, aW, aH);
+    const presence = detectFacePresence(imgData.data, aW, aH);
+
+    onFrameQuality?.(quality);
+    return { presence, quality };
+  }, [onFrameQuality]);
+
   // Clean hardware tracks on page unmount or tab hidden
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -527,5 +610,6 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
     stopCamera,
     switchDevice,
     captureCurrentFrame,
+    analyzeVideoFrame,
   };
 }

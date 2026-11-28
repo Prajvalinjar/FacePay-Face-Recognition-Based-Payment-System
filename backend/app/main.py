@@ -25,10 +25,12 @@ async def lifespan(app: FastAPI):
         await bootstrap_initial_admin_if_configured()
     except Exception as exc:
         logger.warning("Startup admin bootstrap skipped: %s", exc)
-    # Verify biometric ML models at startup
+    # Verify biometric ML models at startup and warm up inference graphs
     scrfd_ok = ml_adapter.detector.is_available()
     arcface_ok = ml_adapter.recognizer.is_available()
     pad_ok = ml_adapter.pad.is_available()
+    if scrfd_ok and arcface_ok and pad_ok:
+        ml_adapter.warm_up()
     if settings.ENV == "production":
         if settings.SECRET_KEY == DEFAULT_DEV_SECRET_KEY or len(settings.SECRET_KEY) < 32:
             print("[FACEPAY-SECURITY-WARNING] Production mode active without strong SECRET_KEY (>=32 chars).")

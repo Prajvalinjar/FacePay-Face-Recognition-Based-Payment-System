@@ -48,6 +48,101 @@ class MLBiometricAdapter:
         )
 
         self.validation_status: str = "VALIDATED_INSIGHTFACE_BUFFALO_S"
+        self._cache_timestamp: float = 0.0
+        self._cache_ttl_seconds: float = 60.0
+        self._cached_templates: List[Dict[str, Any]] = []
+        self._cached_matrix: Optional[np.ndarray] = None
+        self._cached_meta: List[Dict[str, Any]] = []
+
+    def warm_up(self) -> None:
+        """
+        Execute one dry-run inference pass across all models to trigger
+        ONNX runtime execution provider and PyTorch graph compilation.
+        """
+        try:
+            dummy_face = np.full((112, 112, 3), 128, dtype=np.uint8)
+            dummy_frame = np.full((480, 640, 3), 128, dtype=np.uint8)
+            # 1. Warm SCRFD detector
+            _ = self.detector.detect(dummy_frame)
+            # 2. Warm ArcFace recognizer
+            _ = self.recognizer.extract_feature(dummy_face)
+            # 3. Warm MiniFASNet PAD
+            _ = self.pad.evaluate(dummy_face, dummy_frame)
+            print("[FACEPAY-WARMUP] Biometric inference graphs successfully warmed up.")
+        except Exception as e:
+            print(f"[FACEPAY-WARMUP-WARNING] Warmup exception (non-fatal): {e}")
+
+    def invalidate_template_cache(self) -> None:
+        """Invalidate the in-memory decrypted enrolled templates cache."""
+        self._cache_timestamp = 0.0
+        self._cached_templates = []
+        self._cached_matrix = None
+        self._cached_meta = []
+
+    async def get_enrolled_templates_cached(
+        self,
+        db: Any,
+        force_refresh: bool = False,
+    ) -> Tuple[List[Dict[str, Any]], Optional[np.ndarray], List[Dict[str, Any]]]:
+        """
+        Return cached decrypted templates and normalized BLAS vector matrix.
+        Reloads from database and decrypts with AES-GCM only when cache is expired or invalidated.
+        """
+        import time
+        from sqlalchemy import select
+        from backend.app.db.models.user import User
+        from backend.app.db.models.biometric import BiometricTemplate
+
+        now = time.time()
+        if (
+            not force_refresh
+            and (now - self._cache_timestamp < self._cache_ttl_seconds)
+            and self._cached_matrix is not None
+        ):
+            return self._cached_templates, self._cached_matrix, self._cached_meta
+
+        stmt = (
+            select(BiometricTemplate, User)
+            .join(User, BiometricTemplate.user_id == User.id)
+            .where(BiometricTemplate.status.in_(["Active", "ReviewRequired"]), User.status == "active")
+        )
+        res = await db.execute(stmt)
+        rows = res.all()
+
+        templates = []
+        vectors = []
+        meta = []
+
+        for tmpl, u in rows:
+            vec = self.decrypt_template_to_vector(tmpl.template_data)
+            if vec is not None:
+                v_arr = np.array(vec, dtype=np.float32)
+                v_norm = float(np.linalg.norm(v_arr)) + 1e-8
+                unit_v = v_arr / v_norm
+                vectors.append(unit_v)
+                m = {
+                    "template_id": tmpl.id,
+                    "user_id": tmpl.user_id,
+                    "username": u.name,
+                    "template_status": tmpl.status,
+                    "model_version": getattr(tmpl, "model_version", self.model_version),
+                    "preprocessing_version": getattr(tmpl, "preprocessing_version", self.preprocessing_version),
+                }
+                meta.append(m)
+                templates.append({
+                    **m,
+                    "vector": vec,
+                    "encrypted_template": tmpl.template_data,
+                })
+
+        matrix = np.vstack(vectors) if vectors else None
+
+        self._cache_timestamp = now
+        self._cached_templates = templates
+        self._cached_matrix = matrix
+        self._cached_meta = meta
+
+        return templates, matrix, meta
 
     def evaluate_liveness(
         self,
@@ -370,6 +465,8 @@ class MLBiometricAdapter:
         enrolled_templates: List[Dict[str, Any]],
         threshold: Optional[float] = None,
         input_mode: str = "RAW_RGB",
+        enrolled_matrix: Optional[np.ndarray] = None,
+        enrolled_meta: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Open-set 1:N face identification against actively enrolled FacePay templates.
@@ -430,30 +527,37 @@ class MLBiometricAdapter:
                 "metrics": diag.get("metrics", {}),
             }
 
-        # Step 4: Decrypt active templates
-        decrypted_enrolled = []
-        for item in enrolled_templates:
-            try:
-                vec = item.get("vector")
-                if vec is None and "encrypted_template" in item:
-                    vec = self.decrypt_template_to_vector(item["encrypted_template"])
-                if vec is not None:
-                    decrypted_enrolled.append({
-                        "user_id": item["user_id"],
-                        "username": item.get("username", "Customer"),
-                        "template_id": item.get("template_id"),
-                        "template_status": item.get("template_status", "Active"),
-                        "vector": vec,
-                    })
-            except Exception as e:
-                print(f"[!] Error decrypting template {item.get('template_id')}: {e}")
+        # Step 4: Decrypt active templates (skip AES-GCM loop if pre-vectorized matrix provided)
+        if enrolled_matrix is not None and enrolled_meta is not None:
+            decrypted_enrolled = []
+            candidate_count = len(enrolled_meta)
+        else:
+            decrypted_enrolled = []
+            for item in enrolled_templates:
+                try:
+                    vec = item.get("vector")
+                    if vec is None and "encrypted_template" in item:
+                        vec = self.decrypt_template_to_vector(item["encrypted_template"])
+                    if vec is not None:
+                        decrypted_enrolled.append({
+                            "user_id": item["user_id"],
+                            "username": item.get("username", "Customer"),
+                            "template_id": item.get("template_id"),
+                            "template_status": item.get("template_status", "Active"),
+                            "vector": vec,
+                        })
+                except Exception as e:
+                    print(f"[!] Error decrypting template {item.get('template_id')}: {e}")
+            candidate_count = len(decrypted_enrolled)
 
-        # Step 5: Calibrated open-set 1:N matching
+        # Step 5: Calibrated open-set 1:N matching (vectorized BLAS if matrix provided)
         match_res = self.matcher.match(
             query_vector=query_vec,
             enrolled_templates=decrypted_enrolled,
             threshold=active_thresh,
             candidate_margin=self.candidate_separation_margin,
+            enrolled_matrix=enrolled_matrix,
+            enrolled_meta=enrolled_meta,
         )
         match_res["metrics"] = diag.get("metrics", {})
         match_res["model_version"] = self.model_version
@@ -465,13 +569,14 @@ class MLBiometricAdapter:
         top_cand = match_res["candidates"][0] if match_res.get("candidates") else None
         second_cand = match_res["candidates"][1] if len(match_res.get("candidates", [])) > 1 else None
         print(
-            f"[FACEPAY-DIAG] model={self.model_version} candidates={len(decrypted_enrolled)} "
+            f"[FACEPAY-DIAG] model={self.model_version} candidates={candidate_count} "
             f"query_norm={float(np.linalg.norm(query_vec)):.4f} decision={match_res.get('status')} "
             f"top_score={match_res.get('similarity_score', 0):.4f} "
             f"separation={match_res.get('candidate_separation', 0):.4f} "
             f"top_candidate={top_cand.get('user_id') if top_cand else None} "
             f"second_candidate={second_cand.get('user_id') if second_cand else None}"
         )
+        return match_res
         return match_res
 
 

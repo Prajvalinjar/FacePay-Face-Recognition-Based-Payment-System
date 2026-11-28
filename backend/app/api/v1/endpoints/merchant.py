@@ -265,39 +265,22 @@ async def scan_customer_face(
         # Consume single-use challenge nonce
         payment.challenge_nonce = None
         
-    # Load actively enrolled and ReviewRequired FacePay customer templates
-    stmt = (
-        select(BiometricTemplate, User)
-        .join(User, BiometricTemplate.user_id == User.id)
-        .where(BiometricTemplate.status.in_(["Active", "ReviewRequired"]), User.status == "active")
-    )
-    templates_res = await db.execute(stmt)
-    rows = templates_res.all()
-    
-    enrolled_data = [
-        {
-            "template_id": tmpl.id,
-            "user_id": tmpl.user_id,
-            "username": u.name,
-            "encrypted_template": tmpl.template_data,
-            "template_status": tmpl.status,
-            "model_version": getattr(tmpl, "model_version", "insightface_buffalo_s_mbf_v1"),
-            "preprocessing_version": getattr(tmpl, "preprocessing_version", "insightface_5pt_align_112_v1"),
-        }
-        for tmpl, u in rows
-    ]
+    # Load actively enrolled FacePay customer templates via high-performance vector cache
+    enrolled_data, enrolled_matrix, enrolled_meta = await ml_adapter.get_enrolled_templates_cached(db)
 
     req_input_mode = getattr(req.capture, "input_mode", None)
     req_source = getattr(req.capture, "source", None)
     input_mode = f"{req_input_mode or ''} {req_source or ''}".strip() or "RAW_RGB"
     
     # Run sequential biometric pipeline:
-    # Detection -> Quality Gate -> PAD / Liveness Gate -> ArcFace MobileFaceNet -> 1:N Match
+    # Detection -> Quality Gate -> PAD / Liveness Gate -> ArcFace MobileFaceNet -> 1:N Vector Match
     match_outcome = ml_adapter.identify(
         query_image=img,
         enrolled_templates=enrolled_data,
         threshold=settings.BIOMETRIC_MATCH_THRESHOLD,
         input_mode=input_mode,
+        enrolled_matrix=enrolled_matrix,
+        enrolled_meta=enrolled_meta,
     )
     
     log_id = f"ID-{uuid.uuid4().hex[:10].upper()}"
