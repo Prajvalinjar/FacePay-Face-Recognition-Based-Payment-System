@@ -271,7 +271,7 @@ export function EnrollmentReviewQueue() {
                     </strong>
                     {r.accepted_samples != null && (
                       <div style={{ fontSize: "0.72rem", color: "var(--muted)" }}>
-                        {r.accepted_samples}/{r.required_samples ?? 25} frames · {r.enrollment_validation_status || "VALIDATED"}
+                        {r.accepted_samples}/{r.required_samples ?? 12} frames · {r.enrollment_validation_status || "VALIDATED"}
                       </div>
                     )}
                   </div>

@@ -1,6 +1,9 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import base64
 import sqlite3
+import cv2
+import numpy as np
 import pytest
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy import select, delete
@@ -14,8 +17,12 @@ from backend.app.core.security import (
 )
 from backend.app.db.models import (
     AgentProfile,
+    BiometricTemplate,
     Device,
+    IdentificationLog,
     PasswordResetToken,
+    PaymentAuditLog,
+    PaymentSession,
     Store,
     User,
     UserSession,
@@ -359,3 +366,168 @@ async def test_one_time_admin_bootstrap_rejects_weak_and_is_idempotent(monkeypat
             assert verify_password("OperatorBoot#2026Strong", u.password_hash) is True
     finally:
         await boot_engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_scanners_fallback_and_fail_closed_biometric_payment(seeded_role_accounts, monkeypatch):
+    """Verify scanner readiness never falsely reports connected hardware and payment endpoints fail closed without eligibility and an active template."""
+    from backend.app.ml.adapter import ml_adapter
+
+    ok_enc, buf = cv2.imencode(".png", np.full((16, 16, 3), 180, dtype=np.uint8))
+    assert ok_enc
+    tiny_png_data_url = "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+
+    extra_user_ids = ["ROLE-INELIG-01", "ROLE-REVIEW-ONLY-01"]
+    session_ids = ["PAY-AUTH-INELIG-01", "PAY-AUTH-NOTMPL-01"]
+
+    async with AsyncSessionLocal() as db:
+        # Remove seeded active device first to test empty-table fallback cleanly
+        await db.execute(delete(Device))
+        for uid, email, eligible in [
+            ("ROLE-INELIG-01", "ineligible.user@facepay.test", False),
+            ("ROLE-REVIEW-ONLY-01", "reviewonly.user@facepay.test", True),
+        ]:
+            if not await db.get(User, uid):
+                db.add(User(
+                    id=uid,
+                    name=uid,
+                    email=email,
+                    phone="+919876543219",
+                    password_hash=hash_password("CustTest#2026"),
+                    role="user",
+                    status="active",
+                    workspace="Customer Workspace",
+                    email_verified=True,
+                    identity_verified=True,
+                    payment_eligible=eligible,
+                ))
+        await db.flush()
+        if not await db.get(Wallet, "WLT-ROLE-INELIG-01"):
+            db.add(Wallet(id="WLT-ROLE-INELIG-01", user_id="ROLE-INELIG-01", balance_paise=50_000, wallet_type="customer", status="active"))
+        if not await db.get(Wallet, "WLT-ROLE-REVIEW-ONLY-01"):
+            db.add(Wallet(id="WLT-ROLE-REVIEW-ONLY-01", user_id="ROLE-REVIEW-ONLY-01", balance_paise=50_000, wallet_type="customer", status="active"))
+        if not await db.get(BiometricTemplate, "TMPL-REVIEW-ONLY-01"):
+            db.add(BiometricTemplate(
+                id="TMPL-REVIEW-ONLY-01",
+                user_id="ROLE-REVIEW-ONLY-01",
+                template_data="enc-dummy-review-only",
+                status="ReviewRequired",
+            ))
+        await db.commit()
+
+    transport = ASGITransport(app=app)
+    try:
+        async with AsyncClient(transport=transport, base_url="https://test.facepay.local") as client:
+            login_res = await client.post("/auth/login", json={"email": "role.store@facepay.test", "password": "StorePass#2026"})
+            assert login_res.status_code == 200
+
+            # 1. Empty Device table -> fallback scanner must report ready=False
+            fallback_res = await client.get("/scanners")
+            assert fallback_res.status_code == 200
+            scanners_empty = fallback_res.json()
+            assert scanners_empty == [{
+                "id": "DEV-VIRTUAL-01",
+                "name": "Integrated Camera (Browser WebRTC)",
+                "ready": False,
+                "message": "No dedicated hardware scanner connected; use Webcam RGB camera",
+            }]
+
+            # Insert Stage-1-shaped inactive hardware device -> still ready=False
+            async with AsyncSessionLocal() as db:
+                db.add(Device(
+                    id="DEV-ROLE-01",
+                    store_id="STR-ROLE-01",
+                    name="Counter 01 — Front Desk",
+                    device_type="browser-rgb",
+                    hardware_id="HW-STAGE1-01",
+                    status="Active",
+                    ready=False,
+                    message="Registered POS terminal (use Webcam RGB camera; external scanner not connected)",
+                ))
+                await db.commit()
+
+            stage1_dev_res = await client.get("/scanners")
+            assert stage1_dev_res.status_code == 200
+            scanners_populated = stage1_dev_res.json()
+            assert all(item["ready"] is False for item in scanners_populated)
+            assert any(item["id"] == "DEV-ROLE-01" and "not connected" in item["message"].lower() for item in scanners_populated)
+
+            # 2. Scan matching payment_eligible=False customer -> must FAIL closed with zero debit
+            create_res = await client.post("/merchant/payments", json={"device_id": "DEV-ROLE-01", "amount_paise": 15_000})
+            assert create_res.status_code == 200
+            scan_session = create_res.json()
+            session_ids.append(scan_session["id"])
+
+            monkeypatch.setattr(
+                ml_adapter,
+                "identify",
+                lambda **_kwargs: {
+                    "status": "MATCH",
+                    "matched_user_id": "ROLE-INELIG-01",
+                    "matched_username": "Ineligible Customer",
+                    "similarity_score": 0.94,
+                    "liveness_status": "LIVE",
+                    "liveness_score": 0.96,
+                    "attack_type": "NONE",
+                },
+            )
+            scan_res = await client.post(
+                f"/merchant/payments/{scan_session['id']}/scan",
+                json={
+                    "capture": {"source": "browser-rgb", "image": tiny_png_data_url, "sampleId": "SMP-INELIG-01"},
+                    "challenge_nonce": scan_session["challenge_nonce"],
+                },
+            )
+            assert scan_res.status_code == 200
+            assert scan_res.json()["status"] == "FAILED"
+            assert "UNVALIDATED_BIOMETRIC" in (scan_res.json().get("failure_reason") or "")
+
+            # 3. Direct /authorize checks: (a) payment_eligible=False, (b) payment_eligible=True but no Active template
+            now = datetime.now(timezone.utc)
+            async with AsyncSessionLocal() as db:
+                db.add_all([
+                    PaymentSession(
+                        id="PAY-AUTH-INELIG-01",
+                        store_id="STR-ROLE-01",
+                        device_id="DEV-ROLE-01",
+                        merchant_user_id="ROLE-STORE-01",
+                        customer_user_id="ROLE-INELIG-01",
+                        amount_paise=12_000,
+                        status="AWAITING_AUTHORIZATION",
+                        expires_at=now + timedelta(minutes=5),
+                    ),
+                    PaymentSession(
+                        id="PAY-AUTH-NOTMPL-01",
+                        store_id="STR-ROLE-01",
+                        device_id="DEV-ROLE-01",
+                        merchant_user_id="ROLE-STORE-01",
+                        customer_user_id="ROLE-REVIEW-ONLY-01",
+                        amount_paise=12_000,
+                        status="AWAITING_AUTHORIZATION",
+                        expires_at=now + timedelta(minutes=5),
+                    ),
+                ])
+                await db.commit()
+
+            for sid in ("PAY-AUTH-INELIG-01", "PAY-AUTH-NOTMPL-01"):
+                auth_res = await client.post(f"/merchant/payments/{sid}/authorize", json={"confirmed": True})
+                assert auth_res.status_code == 403
+                assert auth_res.json()["code"] == "BIOMETRIC_PAYMENT_NOT_ELIGIBLE"
+
+        async with AsyncSessionLocal() as db:
+            for sid in ("PAY-AUTH-INELIG-01", "PAY-AUTH-NOTMPL-01"):
+                ps = await db.get(PaymentSession, sid)
+                assert ps is not None and ps.status == "FAILED"
+            w_inelig = await db.get(Wallet, "WLT-ROLE-INELIG-01")
+            w_review = await db.get(Wallet, "WLT-ROLE-REVIEW-ONLY-01")
+            assert w_inelig is not None and w_inelig.balance_paise == 50_000
+            assert w_review is not None and w_review.balance_paise == 50_000
+    finally:
+        async with AsyncSessionLocal() as db:
+            await db.execute(delete(IdentificationLog).where(IdentificationLog.user_id.in_(extra_user_ids)))
+            await db.execute(delete(PaymentAuditLog).where(PaymentAuditLog.payment_session_id.in_(session_ids)))
+            await db.execute(delete(PaymentSession).where(PaymentSession.id.in_(session_ids)))
+            await db.execute(delete(BiometricTemplate).where(BiometricTemplate.user_id.in_(extra_user_ids)))
+            await db.execute(delete(Wallet).where(Wallet.user_id.in_(extra_user_ids)))
+            await db.execute(delete(User).where(User.id.in_(extra_user_ids)))
+            await db.commit()

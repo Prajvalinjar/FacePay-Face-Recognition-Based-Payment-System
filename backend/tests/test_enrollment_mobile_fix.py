@@ -391,10 +391,11 @@ async def test_two_new_users_isolated_ml_enrollment_db_hydration_and_review_gate
             ).scalars().all()
             if last_job and last_job["status"] == "completed":
                 assert len(tmpls_a) == 1
-                assert tmpls_a[0].status == "ReviewRequired"
+                assert tmpls_a[0].status == "Active"
+                assert last_job["template_status"] == "Active"
                 assert last_job["payment_eligible"] is False
 
-            # User A remains payment-ineligible prior to admin/agent review
+            # User A remains payment-ineligible prior to admin/agent payment authorization
             user_a_row = (await db.execute(select(User).where(User.id == uid_a))).scalar_one()
             assert user_a_row.payment_eligible is False
             assert user_a_row.identity_document_last4 == "driving_license:7890"

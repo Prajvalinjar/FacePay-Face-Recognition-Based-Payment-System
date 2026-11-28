@@ -183,6 +183,7 @@ async def readiness_check():
         "security_flags": {
             "automatic_wallet_settlement_enabled": settings.AUTOMATIC_WALLET_SETTLEMENT_ENABLED,
             "remote_auto_activate_eligibility": settings.REMOTE_AUTO_ACTIVATE_ELIGIBILITY,
+            "demo_auto_activate_template": settings.is_demo_template_auto_activation_enabled(),
             "cookie_secure": settings.COOKIE_SECURE,
         },
         "version": settings.VERSION,

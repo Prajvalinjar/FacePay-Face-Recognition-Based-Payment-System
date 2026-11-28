@@ -51,22 +51,22 @@ export function BiometricIdFeature({ me }: { me: Person | null }) {
   const canonicalStatus: string =
     bio?.canonical_status || me?.biometric_canonical_status || "NOT_ENROLLED";
   const displayLabel: string =
-    bio?.display_label ||
-    (canonicalStatus === "ACTIVE"
-      ? "Face identity active"
-      : canonicalStatus === "PENDING_REVIEW"
-        ? "Enrollment successful — Verification pending"
-        : canonicalStatus === "REJECTED"
-          ? "Enrollment rejected"
-          : canonicalStatus === "REVOKED"
-            ? "Enrollment revoked"
-            : canonicalStatus === "SUSPENDED"
-              ? "Biometric Access Suspended"
-              : canonicalStatus === "RE_ENROLLMENT_REQUIRED"
-                ? "Re-enrollment required"
-                : canonicalStatus === "ENROLLMENT_IN_PROGRESS"
-                  ? "Enrollment in Progress"
-                  : "Enroll Your Face");
+    canonicalStatus === "ACTIVE"
+      ? "Face Enrollment Successful"
+      : bio?.display_label ||
+        (canonicalStatus === "PENDING_REVIEW"
+          ? "Enrollment successful — Verification pending"
+          : canonicalStatus === "REJECTED"
+            ? "Enrollment rejected"
+            : canonicalStatus === "REVOKED"
+              ? "Enrollment revoked"
+              : canonicalStatus === "SUSPENDED"
+                ? "Biometric Access Suspended"
+                : canonicalStatus === "RE_ENROLLMENT_REQUIRED"
+                  ? "Re-enrollment required"
+                  : canonicalStatus === "ENROLLMENT_IN_PROGRESS"
+                    ? "Enrollment in Progress"
+                    : "Enroll Your Face");
 
   const isActive = canonicalStatus === "ACTIVE";
   const isErrorState =

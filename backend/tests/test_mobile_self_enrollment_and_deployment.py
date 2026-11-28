@@ -278,21 +278,23 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
 
         assert final_job is not None
         assert final_job["status"] == "completed", f"Enrollment did not complete: {final_job}"
-        assert final_job["template_status"] == "ReviewRequired"
+        assert final_job["template_status"] == "Active"
+        assert "Face Enrollment Successful" in (final_job.get("message") or "")
         assert final_job["payment_eligible"] is False
 
-        # Customer biometric status confirms ReviewRequired and non-null retention expiry
+        # Customer biometric status confirms demo-active template with protected payment_eligible=False
         bio_status = await client.get("/biometrics/status")
         assert bio_status.status_code == 200
         bs = bio_status.json()
         assert bs["has_template"] is True
-        assert bs["status"] == "ReviewRequired"
+        assert bs["status"] == "Active"
+        assert bs["canonical_status"] == "ACTIVE"
         assert bs["payment_eligible"] is False
         assert bs["capture_channel"] == "mobile_browser"
         assert bs["retention_expires_at"] is not None
         template_id = bs["template_id"]
 
-        # 7. Merchant scan MUST block payment while customer is ReviewRequired (Zero wallet debit)
+        # 7. Merchant scan MUST block payment while user.payment_eligible is False (Zero wallet debit)
         m_login = await client.post(
             "/auth/login",
             json={"email": f"merchant.{suffix}@facepay.local", "password": "merchantpass123"},

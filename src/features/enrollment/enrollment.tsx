@@ -87,6 +87,13 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
   const preAcquiredStreamRef = useRef<MediaStream | null>(null);
   const startRunIdRef = useRef(0);
   const activeJobIdRef = useRef<string | null>(null);
+  const jobRef = useRef<Job | null>(null);
+  const pendingQueueRef = useRef<Capture[]>([]);
+  const inFlightBatchRef = useRef(false);
+  const flushTimerRef = useRef<number | null>(null);
+  const retryCountRef = useRef(0);
+  const [bufferedCount, setBufferedCount] = useState(0);
+  const [uploadingBatch, setUploadingBatch] = useState(false);
   const cache = useQueryClient();
 
   // Real-time camera telemetry received from PalmCamera / CaptureStation
@@ -102,6 +109,18 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
     statusLabel: "Ready to Enroll",
   });
 
+  const clearPendingPipeline = useCallback(() => {
+    pendingQueueRef.current = [];
+    inFlightBatchRef.current = false;
+    retryCountRef.current = 0;
+    setBufferedCount(0);
+    setUploadingBatch(false);
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+  }, []);
+
   const releasePreAcquiredStream = useCallback(() => {
     const existing = preAcquiredStreamRef.current;
     if (existing) {
@@ -115,11 +134,16 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
   }, []);
 
   useEffect(() => {
+    jobRef.current = job;
+  }, [job]);
+
+  useEffect(() => {
     return () => {
       startRunIdRef.current += 1;
+      clearPendingPipeline();
       releasePreAcquiredStream();
     };
-  }, [releasePreAcquiredStream]);
+  }, [clearPendingPipeline, releasePreAcquiredStream]);
 
   const sessionQuery = useQuery({
     queryKey: ["session-enrollment", me?.id],
@@ -172,11 +196,14 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
         setFeedbackMsg(j.message);
       }
       if (j.status === "processing") {
+        clearPendingPipeline();
         setUiState("PROCESSING");
       } else if (j.status === "completed") {
+        clearPendingPipeline();
         releasePreAcquiredStream();
         setUiState(j.template_status === "ReviewRequired" ? "PENDING_REVIEW" : "COMPLETED");
       } else if (j.status === "failed" || j.status === "expired") {
+        clearPendingPipeline();
         releasePreAcquiredStream();
         setErrorState({
           source: "backend",
@@ -197,6 +224,7 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
           apiErr.status === 503 ||
           apiErr.status >= 500)
       ) {
+        clearPendingPipeline();
         releasePreAcquiredStream();
         activeJobIdRef.current = null;
         setJob(null);
@@ -210,6 +238,130 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
       }
     },
   });
+
+  const flushBatchQueue = useCallback(async () => {
+    const currentJob = jobRef.current;
+    if (
+      !currentJob ||
+      activeJobIdRef.current !== currentJob.id ||
+      currentJob.status !== "capturing" ||
+      inFlightBatchRef.current ||
+      pendingQueueRef.current.length === 0
+    ) {
+      return;
+    }
+
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+
+    const batchSize = mock ? Math.min(3, Math.max(1, currentJob.required - currentJob.count)) : 3;
+    const batch = pendingQueueRef.current.splice(0, batchSize);
+    setBufferedCount(pendingQueueRef.current.length);
+    if (batch.length === 0) return;
+
+    inFlightBatchRef.current = true;
+    setUploadingBatch(true);
+
+    try {
+      const updated = await api.batchEnrollment(
+        currentJob.id,
+        batch,
+        currentJob.challenge_nonce || undefined,
+      );
+      if (activeJobIdRef.current !== updated.id) return;
+
+      retryCountRef.current = 0;
+      jobRef.current = updated;
+      setJob(updated);
+      setSample(null);
+
+      if (updated.last_rejection && (!updated.accepted_in_batch || updated.accepted_in_batch === 0)) {
+        setFeedbackMsg(updated.last_rejection);
+      } else if (updated.message) {
+        setFeedbackMsg(updated.message);
+      }
+
+      if (updated.status === "processing") {
+        clearPendingPipeline();
+        setUiState("PROCESSING");
+      } else if (updated.status === "completed") {
+        clearPendingPipeline();
+        releasePreAcquiredStream();
+        setUiState(updated.template_status === "ReviewRequired" ? "PENDING_REVIEW" : "COMPLETED");
+      } else if (updated.status === "failed" || updated.status === "expired") {
+        clearPendingPipeline();
+        releasePreAcquiredStream();
+        setErrorState({
+          source: "backend",
+          code: updated.status === "expired" ? "SESSION_EXPIRED" : "ENROLLMENT_CAPTURE_FAILED",
+          message: updated.message || "Enrollment session could not be completed.",
+        });
+        setUiState("ERROR");
+      }
+    } catch (err) {
+      const apiErr = err instanceof ApiError ? err : null;
+      const isTransient =
+        !apiErr ||
+        apiErr.status === 0 ||
+        apiErr.status === 502 ||
+        apiErr.status === 503 ||
+        apiErr.status === 504 ||
+        apiErr.code === "NETWORK_ERROR" ||
+        apiErr.code === "BACKEND_UNREACHABLE";
+
+      if (isTransient && retryCountRef.current < 3 && activeJobIdRef.current === currentJob.id) {
+        retryCountRef.current += 1;
+        // Re-queue unsent frames if queue is currently empty so transient slow-network retries recover automatically
+        if (pendingQueueRef.current.length === 0) {
+          pendingQueueRef.current.push(...batch);
+          setBufferedCount(pendingQueueRef.current.length);
+        }
+        setFeedbackMsg(
+          `Slow mobile network detected — saved ${currentJob.count}/${currentJob.required} samples, retrying cleanly…`,
+        );
+      } else {
+        const msg = (err as Error).message || "Capture batch failed.";
+        clearPendingPipeline();
+        releasePreAcquiredStream();
+        activeJobIdRef.current = null;
+        setJob(null);
+        setErrorState({
+          source: "backend",
+          code: apiErr?.code || "ENROLLMENT_CAPTURE_FAILED",
+          message: msg,
+          requestId: apiErr?.requestId,
+        });
+        setUiState("ERROR");
+      }
+    } finally {
+      inFlightBatchRef.current = false;
+      setUploadingBatch(false);
+      const latest = jobRef.current;
+      if (
+        latest &&
+        latest.status === "capturing" &&
+        activeJobIdRef.current === latest.id &&
+        pendingQueueRef.current.length > 0
+      ) {
+        const remaining = Math.max(1, latest.required - latest.count);
+        if (pendingQueueRef.current.length >= Math.min(3, remaining)) {
+          if (retryCountRef.current > 0) {
+            flushTimerRef.current = window.setTimeout(() => {
+              void flushBatchQueue();
+            }, 650);
+          } else {
+            void flushBatchQueue();
+          }
+        } else if (flushTimerRef.current === null) {
+          flushTimerRef.current = window.setTimeout(() => {
+            void flushBatchQueue();
+          }, 500);
+        }
+      }
+    }
+  }, [clearPendingPipeline, mock, releasePreAcquiredStream]);
 
   const poll = useQuery({
     queryKey: ["enrollment-status", job?.id],
@@ -258,6 +410,7 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
 
   function resetToIdle(preserveConsent = false) {
     startRunIdRef.current += 1;
+    clearPendingPipeline();
     releasePreAcquiredStream();
     activeJobIdRef.current = null;
     setJob(null);
@@ -277,6 +430,7 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
 
   function handleCancel() {
     startRunIdRef.current += 1;
+    clearPendingPipeline();
     releasePreAcquiredStream();
     const cancellingJobId = job?.id;
     activeJobIdRef.current = null;
@@ -339,6 +493,7 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
         return;
       }
       activeJobIdRef.current = data.id;
+      jobRef.current = data;
       setJob(data);
       setFeedbackMsg(data.message || "");
       setUiState("CAPTURING");
@@ -365,22 +520,37 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
 
   const handleCapture = useCallback(
     (cap: Capture) => {
-      if (!job || activeJobIdRef.current !== job.id || job.status !== "capturing") {
+      const currentJob = jobRef.current;
+      if (!currentJob || activeJobIdRef.current !== currentJob.id || currentJob.status !== "capturing") {
         setSample(cap);
         return;
       }
       if (autoMode) {
-        if (!submit.isPending) {
-          submit.mutate(cap);
+        if (pendingQueueRef.current.length >= 6) {
+          // Drop oldest stale queued frame so mobile upload stays focused on freshest pose frames
+          pendingQueueRef.current.shift();
+        }
+        pendingQueueRef.current.push(cap);
+        setBufferedCount(pendingQueueRef.current.length);
+        const remaining = Math.max(1, currentJob.required - currentJob.count);
+        const targetBatch = Math.min(3, remaining);
+        if (!inFlightBatchRef.current && pendingQueueRef.current.length >= targetBatch) {
+          void flushBatchQueue();
+        } else if (!inFlightBatchRef.current && flushTimerRef.current === null) {
+          flushTimerRef.current = window.setTimeout(() => {
+            void flushBatchQueue();
+          }, 500);
         }
       } else {
         setSample(cap);
       }
     },
-    [autoMode, submit, job],
+    [autoMode, flushBatchQueue],
   );
 
-  const percent = job ? Math.min(100, Math.round((job.count / job.required) * 100)) : 0;
+  const percent = job
+    ? Math.min(100, Math.round(((job.count + (uploadingBatch ? Math.min(1, bufferedCount + 1) : 0)) / job.required) * 100))
+    : 0;
   const currentCanonical = bio?.canonical_status || person?.biometric_canonical_status || "NOT_ENROLLED";
   const currentLabel = bio?.display_label || person?.biometric_label || "Enroll Your Face";
   const isStarting =
@@ -531,6 +701,7 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
                 <span className="progress-header-title">Enrollment Progress</span>
                 <span className="progress-header-percent">
                   {job ? `${job.count} / ${job.required} (${percent}%)` : "0 / 25 (0%)"}
+                  {uploadingBatch ? " · Verifying batch…" : bufferedCount > 0 ? ` (${bufferedCount} queued)` : ""}
                 </span>
               </div>
 
@@ -763,15 +934,15 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
                     padding: "0.65rem 0.85rem",
                     borderRadius: "8px",
                     background:
-                      feedbackMsg.includes("SPOOF") || feedbackMsg.includes("rejected") || feedbackMsg.includes("failed")
+                      feedbackMsg.includes("SPOOF") || feedbackMsg.includes("RETRY_REQUIRED") || feedbackMsg.includes("rejected") || feedbackMsg.includes("failed") || feedbackMsg.includes("Near-duplicate") || feedbackMsg.includes("Slow mobile")
                         ? "#FEF2F2"
                         : "#E7F8F5",
                     border:
-                      feedbackMsg.includes("SPOOF") || feedbackMsg.includes("rejected") || feedbackMsg.includes("failed")
+                      feedbackMsg.includes("SPOOF") || feedbackMsg.includes("RETRY_REQUIRED") || feedbackMsg.includes("rejected") || feedbackMsg.includes("failed") || feedbackMsg.includes("Near-duplicate") || feedbackMsg.includes("Slow mobile")
                         ? "1px solid #FECACA"
                         : "1px solid rgba(13, 183, 168, 0.3)",
                     color:
-                      feedbackMsg.includes("SPOOF") || feedbackMsg.includes("rejected") || feedbackMsg.includes("failed")
+                      feedbackMsg.includes("SPOOF") || feedbackMsg.includes("RETRY_REQUIRED") || feedbackMsg.includes("rejected") || feedbackMsg.includes("failed") || feedbackMsg.includes("Near-duplicate") || feedbackMsg.includes("Slow mobile")
                         ? "#991B1B"
                         : "#079E91",
                     fontSize: "0.82rem",
@@ -853,7 +1024,6 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
                       <option value="HighSensitivity">High-Sensitivity Verification</option>
                     </select>
                   </label>
-
                   <label
                     style={{
                       display: "flex",
@@ -963,9 +1133,38 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
                       : "Face Identity Active"}
                   </h3>
                   <p style={{ margin: 0, fontSize: "0.84rem", color: "#64748B", lineHeight: 1.5 }}>
-                    {status?.message ||
-                      "Your facial biometric template has been securely created and encrypted in the FacePay vault."}
+                    {status?.template_status === "ReviewRequired" || uiState === "PENDING_REVIEW"
+                      ? status?.message ||
+                        "Face enrollment submitted successfully. Your biometric identity requires supervised review before it can be activated."
+                      : status?.message ||
+                        "Your facial biometric template is active and AES-256-GCM encrypted in the FacePay vault."}
                   </p>
+
+                  {/* Retail Payment Eligibility Callout */}
+                  <div
+                    style={{
+                      padding: "0.75rem 1rem",
+                      background: status?.payment_eligible ? "#ECFDF5" : "#FEFCE8",
+                      borderRadius: "10px",
+                      border: status?.payment_eligible ? "1px solid #A7F3D0" : "1px solid #FDE047",
+                      color: status?.payment_eligible ? "#065F46" : "#713F12",
+                      fontSize: "0.82rem",
+                      lineHeight: 1.5,
+                      textAlign: "left",
+                    }}
+                  >
+                    <div>
+                      <strong>Retail Payment Eligibility:</strong>{" "}
+                      {status?.payment_eligible
+                        ? "Active — you can pay phone-free at FacePay merchant terminals."
+                        : "Protected — Live biometric wallet debits remain disabled until explicitly authorized by an administrator."}
+                    </div>
+                    {!status?.payment_eligible && (
+                      <div style={{ fontSize: "0.78rem", marginTop: "4px" }}>
+                        Ordinary wallet features (Add Money, Send Money, and Transaction History) remain available immediately while retail biometric checkout stays protected.
+                      </div>
+                    )}
+                  </div>
 
                   <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.5rem", flexWrap: "wrap" }}>
                     <Link

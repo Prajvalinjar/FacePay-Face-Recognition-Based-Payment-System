@@ -247,14 +247,16 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
             <strong style={{ fontSize: "0.92rem", display: "flex", alignItems: "center", gap: "0.4rem" }}>
               {bioCanonical === "ACTIVE" ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
               {bioCanonical === "ACTIVE"
-                ? "Face identity active"
+                ? "Face Enrollment Successful"
                 : bioCanonical === "PENDING_REVIEW"
                   ? "Enrollment successful — Verification pending"
                   : bioLabel}
             </strong>
             <span style={{ fontSize: "0.82rem", lineHeight: 1.5 }}>
               {bioCanonical === "ACTIVE"
-                ? `Linked biometric identity ${bio?.masked_id || ""} is verified. Biometric retail checkout is authorized alongside standard wallet features.`
+                ? paymentEligible
+                  ? `Linked biometric identity ${bio?.masked_id || ""} is active. Biometric retail checkout is authorized alongside standard wallet features.`
+                  : `Face Enrollment Successful. Linked biometric template ${bio?.masked_id || ""} is Active and AES-256-GCM encrypted. Retail biometric wallet debits remain separately protected until administrator authorization; standard wallet top-ups, transfers, and ledger history are available.`
                 : bioCanonical === "PENDING_REVIEW"
                   ? "Face enrollment submitted successfully. Supervised administrator approval is reviewing quality and anti-spoofing before retail payments are unlocked."
                   : bio?.review_reason || "Complete face enrollment to activate biometric payments."}

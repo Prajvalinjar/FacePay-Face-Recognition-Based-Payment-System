@@ -197,8 +197,8 @@ async def test_final_acceptance_two_independent_customers_wallet_debit_credit_an
                 break
 
         b_rev = (await client.get("/biometrics/status")).json()
-        assert b_rev["canonical_status"] == "PENDING_REVIEW"
-        assert b_rev["display_label"] == "Face Enrollment Under Review"
+        assert b_rev["canonical_status"] == "ACTIVE"
+        assert b_rev["display_label"] == "Face Enrollment Active"
         assert b_rev["payment_eligible"] is False
         template_id = b_rev["template_id"]
 

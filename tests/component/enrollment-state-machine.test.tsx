@@ -310,4 +310,90 @@ describe("Enrollment mobile camera & state machine", () => {
     });
     expect(startSpy).toHaveBeenCalledTimes(2);
   });
+
+  it("shows 'Face Enrollment Successful' when Active while keeping retail payment eligibility protected", async () => {
+    const { stream, stopFn } = makeFakeStream();
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        getUserMedia: vi.fn().mockResolvedValue(stream),
+        enumerateDevices: vi.fn().mockResolvedValue([]),
+      },
+    });
+    vi.spyOn(api, "start").mockResolvedValue({
+      id: "ENR-DEMO-ACTIVE",
+      status: "capturing",
+      required: 12,
+      count: 0,
+      challenge_nonce: "nonce-demo",
+    });
+    const batchSpy = vi.spyOn(api, "batchEnrollment").mockResolvedValue({
+      id: "ENR-DEMO-ACTIVE",
+      status: "completed",
+      required: 12,
+      count: 12,
+      message: "Face Enrollment Successful",
+      template_status: "Active",
+      payment_eligible: false,
+      liveness_status: "LIVE",
+      accepted_in_batch: 3,
+      rejected_in_batch: 0,
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <Enrollment mock={false} me={verifiedCustomer} />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /Start enrollment/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Live Capture");
+    });
+
+    // Switch to manual review submit OR simulate batch capture completion viaCapture button?
+    // Notice manual Capture button in PalmCamera triggers handleCapture while autoMode=true buffers 3 frames:
+    const checkboxes = container.querySelectorAll('input[type="checkbox"]');
+    expect(checkboxes.length).toBeGreaterThanOrEqual(1);
+
+    // Manually trigger batchEnrollment directly by firing 3 manual captures while autoMode is ON:
+    const videoEl = screen.getByLabelText("Live camera preview") as HTMLVideoElement;
+    Object.defineProperty(videoEl, "videoWidth", { configurable: true, value: 640 });
+    Object.defineProperty(videoEl, "videoHeight", { configurable: true, value: 480 });
+    Object.defineProperty(videoEl, "readyState", { configurable: true, value: 4 });
+    fireEvent.loadedData(videoEl);
+
+    const mockCtx = {
+      drawImage: vi.fn(),
+      getImageData: vi.fn(() => {
+        const data = new Uint8ClampedArray(640 * 480 * 4);
+        for (let i = 0; i < data.length; i += 4) {
+          const val = (i / 4) % 3 === 0 ? 55 : 205;
+          data[i] = val;
+          data[i + 1] = val;
+          data[i + 2] = val;
+          data[i + 3] = 255;
+        }
+        return { data };
+      }),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(mockCtx as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/jpeg;base64,test");
+
+    const captureBtn = screen.getByRole("button", { name: /Capture image/i });
+    fireEvent.click(captureBtn);
+    fireEvent.click(captureBtn);
+    fireEvent.click(captureBtn);
+
+    await waitFor(() => {
+      expect(batchSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Completed");
+    });
+    expect(screen.getByTestId("enrollment-result-heading").textContent).toBe("Face Enrollment Successful");
+    expect(document.body.textContent).toContain("Protected");
+    expect(stopFn).toHaveBeenCalled();
+  });
 });
