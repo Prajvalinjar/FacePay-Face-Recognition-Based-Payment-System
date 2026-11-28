@@ -169,6 +169,12 @@ async def send_otp(
             "Resend rejected OTP email to %s: HTTP %s — %s",
             to, resp.status_code, provider_msg
         )
+        if resp.status_code == 403:
+            raise EmailDeliveryError(
+                "Email delivery was rejected by the email provider (HTTP 403). "
+                "Verify your sending domain in Resend or use an authorized recipient address.",
+                status_code=resp.status_code,
+            )
         raise EmailDeliveryError(
             f"Email provider rejected the delivery request (HTTP {resp.status_code}). "
             "Please try again or contact support.",

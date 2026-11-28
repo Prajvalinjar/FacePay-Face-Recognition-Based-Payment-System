@@ -274,7 +274,13 @@ async def send_verification_code(
     db: AsyncSession = Depends(get_db),
 ):
     """Issue a 6-digit short-lived OTP and deliver it via transactional email (or SMS when available)."""
-    rate_limiter.check("auth_otp_issue", client_identifier(request, current_user.id), 10, 300)
+    # Capture plain Python values before any flush/rollback so post-rollback
+    # attribute expiration on the async session never triggers MissingGreenlet.
+    user_id = str(current_user.id)
+    user_name = current_user.name or "FacePay User"
+    destination = current_user.email or ""
+
+    rate_limiter.check("auth_otp_issue", client_identifier(request, user_id), 10, 300)
 
     # ------------------------------------------------------------------ #
     # Channel guard                                                        #
@@ -289,26 +295,27 @@ async def send_verification_code(
             ),
         )
 
-    destination = current_user.email
     if not destination:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No email address on file.",
         )
 
+    masked_destination = _mask_destination(destination, req.channel)
+
     # ------------------------------------------------------------------ #
     # Generate and persist OTP (hash only — plaintext never stored)       #
     # ------------------------------------------------------------------ #
     otp = f"{secrets.randbelow(900000) + 100000}"
-    current_user.verification_code_hash = hash_otp_code(otp, current_user.id)
+    current_user.verification_code_hash = hash_otp_code(otp, user_id)
     current_user.verification_code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
     current_user.verification_attempts = 0
 
     db.add(AuditLog(
-        actor_id=current_user.id,
+        actor_id=user_id,
         action="verification.otp_issued",
         resource_type="user",
-        resource_id=current_user.id,
+        resource_id=user_id,
         details={"channel": req.channel}
     ))
     # Flush so the OTP hash is durable before we attempt delivery.
@@ -327,7 +334,7 @@ async def send_verification_code(
             await email_service.send_otp(
                 to=destination,
                 otp=otp,
-                user_name=current_user.name or "FacePay User",
+                user_name=user_name,
                 api_key=settings.RESEND_API_KEY,
                 from_address=settings.EMAIL_FROM,
             )
@@ -335,7 +342,7 @@ async def send_verification_code(
             return SendVerificationResponse(
                 sent=True,
                 channel=req.channel,
-                destination_masked=_mask_destination(destination, req.channel),
+                destination_masked=masked_destination,
                 expires_in_seconds=600,
                 dev_otp_preview=dev_otp_preview,
             )
@@ -344,12 +351,12 @@ async def send_verification_code(
             # Existing valid codes are unaffected because we used flush(), not commit().
             await db.rollback()
             logger.warning(
-                "OTP email delivery failed for user %s: %s", current_user.id, exc
+                "OTP email delivery failed for user %s: %s", user_id, exc
             )
             return SendVerificationResponse(
                 sent=False,
                 channel=req.channel,
-                destination_masked=_mask_destination(destination, req.channel),
+                destination_masked=masked_destination,
                 expires_in_seconds=0,
                 dev_otp_preview=None,  # never expose OTP on failure path
                 error_message=str(exc),
@@ -368,7 +375,7 @@ async def send_verification_code(
             return SendVerificationResponse(
                 sent=True,
                 channel=req.channel,
-                destination_masked=_mask_destination(destination, req.channel),
+                destination_masked=masked_destination,
                 expires_in_seconds=600,
                 dev_otp_preview=dev_otp_preview,
             )
@@ -382,7 +389,7 @@ async def send_verification_code(
             return SendVerificationResponse(
                 sent=False,
                 channel=req.channel,
-                destination_masked=_mask_destination(destination, req.channel),
+                destination_masked=masked_destination,
                 expires_in_seconds=0,
                 dev_otp_preview=None,
                 error_message=(

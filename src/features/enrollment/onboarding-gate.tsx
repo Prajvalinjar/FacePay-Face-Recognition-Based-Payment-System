@@ -47,8 +47,9 @@ export function OnboardingGate({
         setOtpSentInfo({ destination: res.destination_masked, preview: res.dev_otp_preview });
       } else {
         // Delivery failed — backend returned sent=false with an error_message.
-        // Do NOT advance to the OTP entry form; surface the error in the UI.
-        setOtpSentInfo(null);
+        // Preserve any previously sent code info so the user can still enter an
+        // existing valid code, while surfacing the delivery error banner.
+        setOtpSentInfo((prev) => prev ?? null);
       }
     },
   });

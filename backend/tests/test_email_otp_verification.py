@@ -487,3 +487,128 @@ async def test_production_no_api_key_returns_sent_false(monkeypatch):
     assert data["sent"] is False
     assert data["dev_otp_preview"] is None
     assert data["error_message"] is not None
+
+
+@pytest.mark.anyio
+async def test_send_otp_raises_on_provider_403_domain_restriction():
+    """
+    When Resend returns HTTP 403 (e.g., test sender restricted to account owner's email),
+    send_otp() must raise EmailDeliveryError with status_code=403 and a clear message
+    without exposing any API key or OTP.
+    """
+    mock_response = MagicMock()
+    mock_response.status_code = 403
+    mock_response.json.return_value = {
+        "statusCode": 403,
+        "name": "validation_error",
+        "message": "You can only send testing emails to your own email address.",
+    }
+
+    with patch("backend.app.services.email_service.httpx.AsyncClient") as MockClient:
+        instance = AsyncMock()
+        MockClient.return_value.__aenter__ = AsyncMock(return_value=instance)
+        MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+        instance.post.return_value = mock_response
+
+        with pytest.raises(EmailDeliveryError) as exc_info:
+            await send_otp(
+                to="customer@gmail.com",
+                otp="998877",
+                user_name="Customer",
+                api_key="re_secret_test_key",
+                from_address="FacePay <onboarding@resend.dev>",
+            )
+
+    err = exc_info.value
+    assert err.status_code == 403
+    assert "403" in str(err)
+    assert "998877" not in str(err)
+    assert "re_secret_test_key" not in str(err)
+
+
+@pytest.mark.anyio
+async def test_send_verification_403_attached_async_session_rollback_no_missing_greenlet(monkeypatch):
+    """
+    Regression test for HTTP 500 MissingGreenlet on async session rollback:
+    - current_user is loaded from the SAME AsyncSession used by the endpoint, so
+      await db.rollback() expires all ORM attributes on current_user.
+    - Resend returns HTTP 403.
+    - Endpoint must NOT access expired ORM attributes after rollback (no MissingGreenlet),
+      must return a controlled sent=False response with error_message, must preserve any
+      existing valid OTP hash, and must never expose secrets or OTPs.
+    """
+    from fastapi import Depends, FastAPI
+    from sqlalchemy import select as sa_select
+    from starlette.testclient import TestClient
+
+    import backend.app.core.config as _cfg
+    from backend.app.api.v1.endpoints.auth import router as auth_router
+    from backend.app.core.deps import get_current_user
+    from backend.app.db.session import get_db
+
+    engine, Session = _make_session_factory()
+    await _init_schema(engine)
+
+    email = f"gmail-user-{uuid.uuid4().hex[:8]}@gmail.com"
+    user = _new_user(email)
+    existing_otp = "445566"
+    user.verification_code_hash = hash_otp_code(existing_otp, user.id)
+    user.verification_code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=8)
+    user.verification_attempts = 0
+    original_hash = user.verification_code_hash
+    user_id = user.id
+
+    async with Session() as db:
+        db.add(user)
+        await db.commit()
+
+    monkeypatch.setattr(_cfg.settings, "RESEND_API_KEY", "re_secret_key")
+    monkeypatch.setattr(_cfg.settings, "EMAIL_FROM", "FacePay <onboarding@resend.dev>")
+    monkeypatch.setattr(_cfg.settings, "EXPOSE_DEV_OTP", False)
+
+    mock_response = MagicMock()
+    mock_response.status_code = 403
+    mock_response.json.return_value = {
+        "statusCode": 403,
+        "name": "validation_error",
+        "message": "You can only send testing emails to your own email address.",
+    }
+
+    app = FastAPI()
+    app.include_router(auth_router)
+
+    async def _override_db():
+        async with Session() as s:
+            yield s
+
+    async def _override_current_user(db: AsyncSession = Depends(get_db)):
+        # Load User on the exact same session so await db.rollback() expires it!
+        return (await db.execute(sa_select(User).where(User.id == user_id))).scalar_one()
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_current_user] = _override_current_user
+
+    with patch("backend.app.services.email_service.httpx.AsyncClient") as MockClient:
+        instance = AsyncMock()
+        MockClient.return_value.__aenter__ = AsyncMock(return_value=instance)
+        MockClient.return_value.__aexit__ = AsyncMock(return_value=False)
+        instance.post.return_value = mock_response
+
+        with TestClient(app, raise_server_exceptions=True) as client:
+            resp = client.post("/auth/send-verification", json={"channel": "email"})
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["sent"] is False
+    assert data["expires_in_seconds"] == 0
+    assert data["dev_otp_preview"] is None
+    assert data["error_message"] is not None
+    assert "403" in data["error_message"]
+    assert "re_secret_key" not in data["error_message"]
+
+    # Existing valid OTP hash must remain intact after rollback
+    async with Session() as db:
+        refreshed = (await db.execute(sa_select(User).where(User.id == user_id))).scalar_one()
+        assert refreshed.verification_code_hash == original_hash
+
+    await engine.dispose()
