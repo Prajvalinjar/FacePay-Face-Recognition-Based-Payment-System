@@ -79,4 +79,15 @@ describe("Admin Merchant Approvals UI", () => {
       /STR-1234ABCD.*DEV-5678EFGH/,
     );
   });
+
+  it("displays API error without showing empty-state message when fetch fails", async () => {
+    vi.mocked(api.adminMerchants).mockRejectedValueOnce(new Error("Endpoint unavailable."));
+
+    renderWithQuery(<MerchantApprovalsFeature />);
+
+    expect(await screen.findByText("Endpoint unavailable.")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/No pending merchant registrations found\./i),
+    ).not.toBeInTheDocument();
+  });
 });

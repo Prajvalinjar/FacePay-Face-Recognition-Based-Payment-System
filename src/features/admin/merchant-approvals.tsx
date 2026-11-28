@@ -160,7 +160,7 @@ export function MerchantApprovalsFeature() {
 
         {merchantsQuery.isLoading ? (
           <Loading label="Loading merchant registrations…" />
-        ) : items.length === 0 ? (
+        ) : merchantsQuery.isError ? null : items.length === 0 ? (
           <div
             style={{
               padding: "2rem 1rem",

@@ -2,6 +2,7 @@ import { expect, it, describe, vi, afterEach } from "vitest";
 import { NextRequest } from "next/server";
 import { GET, POST, PATCH } from "@/app/api/[...path]/route";
 import { callService } from "@/lib/api/server";
+import { parseResponse } from "@/lib/api/protocol";
 const base = "http://localhost:3000";
 async function req(
   method: "GET" | "POST" | "PATCH",
@@ -284,6 +285,94 @@ describe("proposed FastAPI adapter contract", () => {
     await expect(
       callService({ ...call, body: { capture: sample() } }),
     ).rejects.toMatchObject({ status: 422 });
+  });
+
+  it("permits admin/merchants routes in proxy allowlist without loosening invalid routes or methods", async () => {
+    vi.stubEnv("PALMPASS_MODE", "fastapi");
+    vi.stubEnv("FASTAPI_BASE_URL", "https://api.example.test/api/v1");
+    const merchantRow = {
+      user_id: "USR-STORE_01",
+      name: "Sunrise Mart",
+      email: "sunrise@facepay.local",
+      status: "pending",
+      store_id: null,
+      device_id: null,
+    };
+    const decisionResult = {
+      user_id: "USR-STORE_01",
+      name: "Sunrise Mart",
+      email: "sunrise@facepay.local",
+      status: "active",
+      store_id: "STR-1234",
+      store_name: "Sunrise Mart",
+      store_status: "Active",
+      device_id: "DEV-5678",
+      device_name: "Sunrise Mart - POS Terminal #01",
+      device_status: "Active",
+      wallet_id: "WLT-1",
+      store_provisioned: true,
+      device_provisioned: true,
+      idempotent: false,
+    };
+
+    const fetcher = vi.fn().mockImplementation((input: string | URL) => {
+      const url = String(input);
+      if (url.includes("/admin/merchants/USR-STORE_01/decision")) {
+        return Promise.resolve(Response.json(decisionResult));
+      }
+      return Promise.resolve(Response.json([merchantRow]));
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const listRes = await req("GET", "admin/merchants?status_filter=pending", undefined, "facepay_session=adm");
+    expect(listRes.status).toBe(200);
+    expect(await listRes.json()).toHaveLength(1);
+
+    const decRes = await req(
+      "POST",
+      "admin/merchants/USR-STORE_01/decision",
+      { decision: "approve", notes: "Verified" },
+      "facepay_session=adm",
+    );
+    expect(decRes.status).toBe(200);
+    expect((await decRes.json()).store_id).toBe("STR-1234");
+
+    // Disallowed methods / paths remain blocked
+    expect((await req("POST", "admin/merchants", {}, "facepay_session=adm")).status).toBe(405);
+    expect((await req("GET", "admin/merchants/USR-STORE_01/decision", undefined, "facepay_session=adm")).status).toBe(405);
+    expect((await req("GET", "admin/merchants/USR-STORE_01/extra", undefined, "facepay_session=adm")).status).toBe(404);
+    expect((await req("GET", "admin/unknown", undefined, "facepay_session=adm")).status).toBe(404);
+  });
+
+  it("validates admin/merchants and admin/merchants/{id}/decision response contracts", () => {
+    const parsedList = parseResponse("admin/merchants", "GET", [
+      {
+        user_id: "USR-1",
+        name: "Demo Store",
+        email: "store@facepay.local",
+        status: "pending",
+        store_id: null,
+        device_id: null,
+      },
+    ]);
+    expect(Array.isArray(parsedList)).toBe(true);
+    expect(() => parseResponse("admin/merchants", "GET", { invalid: true })).toThrow();
+
+    const parsedDecision = parseResponse("admin/merchants/USR-1/decision", "POST", {
+      user_id: "USR-1",
+      name: "Demo Store",
+      email: "store@facepay.local",
+      status: "rejected",
+      store_id: null,
+      device_id: null,
+      store_provisioned: false,
+      device_provisioned: false,
+      idempotent: false,
+    });
+    expect(parsedDecision).toMatchObject({ user_id: "USR-1", status: "rejected" });
+    expect(() =>
+      parseResponse("admin/merchants/USR-1/decision", "POST", { status: "active" }),
+    ).toThrow();
   });
 });
 it("keeps failed processing out of the active template inventory", async () => {

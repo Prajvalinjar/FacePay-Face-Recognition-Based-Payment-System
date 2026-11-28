@@ -208,6 +208,42 @@ const paymentSessionSchema = z.object({
   expires_at: z.string(),
   created_at: z.string(),
 });
+const adminMerchantApprovalItemSchema = z.object({
+  user_id: z.string(),
+  name: z.string(),
+  email: z.string(),
+  phone: z.string().nullish(),
+  workspace: z.string().nullish(),
+  status: z.string(),
+  email_verified: z.boolean().optional(),
+  store_id: z.string().nullish(),
+  store_name: z.string().nullish(),
+  store_status: z.string().nullish(),
+  device_id: z.string().nullish(),
+  device_name: z.string().nullish(),
+  device_status: z.string().nullish(),
+  device_count: z.number().optional(),
+  wallet_id: z.string().nullish(),
+  wallet_status: z.string().nullish(),
+  wallet_balance_paise: z.number().optional(),
+  created_at: z.string().nullish(),
+});
+const merchantApprovalDecisionResultSchema = z.object({
+  user_id: z.string(),
+  name: z.string(),
+  email: z.string(),
+  status: z.string(),
+  store_id: z.string().nullish(),
+  store_name: z.string().nullish(),
+  store_status: z.string().nullish(),
+  device_id: z.string().nullish(),
+  device_name: z.string().nullish(),
+  device_status: z.string().nullish(),
+  wallet_id: z.string().nullish(),
+  store_provisioned: z.boolean(),
+  device_provisioned: z.boolean(),
+  idempotent: z.boolean(),
+});
 export function parseResponse(path: string, method: string, data: unknown) {
   let schema: z.ZodType | undefined;
   if (["auth/login", "auth/session", "profile", "auth/verify-contact", "auth/consent", "auth/identity-verify"].includes(path)) schema = person;
@@ -259,6 +295,10 @@ export function parseResponse(path: string, method: string, data: unknown) {
   else if (path === "admin/overview") schema = z.record(z.string(), z.any());
   else if (path === "admin/transactions" || path === "admin/security-events" || path === "admin/reviews") schema = z.array(z.any());
   else if (path.startsWith("admin/reviews/")) schema = z.record(z.string(), z.any());
+  else if (path === "admin/merchants" && method === "GET")
+    schema = z.array(adminMerchantApprovalItemSchema);
+  else if (/^admin\/merchants\/[a-zA-Z0-9_-]+\/decision$/.test(path) && method === "POST")
+    schema = merchantApprovalDecisionResultSchema;
   else if (path === "events") schema = z.any();
   if (!schema) throw new ApiError(502, "Unrecognized service contract.");
   const parsed = schema.safeParse(data);
