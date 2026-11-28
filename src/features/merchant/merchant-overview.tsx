@@ -56,6 +56,19 @@ export function MerchantOverviewFeature() {
 
   return (
     <>
+      {analyticsQuery.data?.approval_notification && (
+        <div
+          className="notice success"
+          style={{ marginBottom: "1rem" }}
+          data-testid="merchant-approval-notification"
+        >
+          <CheckCircle2 size={16} />
+          <div>
+            <strong>{analyticsQuery.data.approval_notification.title}:</strong>{" "}
+            <span>{analyticsQuery.data.approval_notification.message}</span>
+          </div>
+        </div>
+      )}
       {/* Emerald Green Hero Banner */}
       <div
         className="hero-banner"
@@ -77,9 +90,12 @@ export function MerchantOverviewFeature() {
               COUNTER #01
             </span>
           </div>
-          <h1 style={{ fontSize: "clamp(1.35rem, 3vw, 1.85rem)", fontWeight: 800, margin: "0.25rem 0 0.35rem" }}>D-Mart — Store 001</h1>
+          <h1 style={{ fontSize: "clamp(1.35rem, 3vw, 1.85rem)", fontWeight: 800, margin: "0.25rem 0 0.35rem" }}>
+            {analyticsQuery.data?.store?.name || "D-Mart — Store 001"}
+          </h1>
           <p style={{ margin: 0, fontSize: "0.85rem", color: "#d1fae5" }}>
-            Outer Ring Road, Bellandur • FacePay Biometric POS Node Connected
+            {analyticsQuery.data?.store?.id ? `Store ${analyticsQuery.data.store.id} • ` : ""}
+            Terminal {a.terminal_node?.device_id || "PALMPAY-TERM-001"} • FacePay Biometric POS Node Connected
           </p>
         </div>
         <div style={{ display: "flex", gap: "0.65rem", flexWrap: "wrap", alignItems: "center" }}>

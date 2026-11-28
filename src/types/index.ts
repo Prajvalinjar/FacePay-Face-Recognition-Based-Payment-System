@@ -426,6 +426,17 @@ export interface MerchantAnalytics {
   successful_transactions: number;
   failed_transactions: number;
   average_txn_rupees: number;
+  store?: {
+    id: string;
+    name: string;
+    status: string;
+  } | null;
+  approval_notification?: {
+    id: string;
+    title: string;
+    message: string;
+    created_at: string;
+  } | null;
   terminal_node?: {
     device_id?: string;
     esp32_controller?: string;
@@ -602,4 +613,44 @@ export interface AdminReviewDecisionResult {
   review_reason?: string | null;
   payment_eligible?: boolean;
   message?: string;
+}
+
+export type MerchantApprovalDecisionAction = "approve" | "reject";
+
+export interface AdminMerchantApprovalItem {
+  user_id: string;
+  name: string;
+  email: string;
+  phone?: string;
+  workspace?: string;
+  status: string;
+  email_verified?: boolean;
+  store_id?: string | null;
+  store_name?: string | null;
+  store_status?: string | null;
+  device_id?: string | null;
+  device_name?: string | null;
+  device_status?: string | null;
+  device_count?: number;
+  wallet_id?: string | null;
+  wallet_status?: string | null;
+  wallet_balance_paise?: number;
+  created_at?: string | null;
+}
+
+export interface MerchantApprovalDecisionResult {
+  user_id: string;
+  name: string;
+  email: string;
+  status: string;
+  store_id?: string | null;
+  store_name?: string | null;
+  store_status?: string | null;
+  device_id?: string | null;
+  device_name?: string | null;
+  device_status?: string | null;
+  wallet_id?: string | null;
+  store_provisioned: boolean;
+  device_provisioned: boolean;
+  idempotent: boolean;
 }

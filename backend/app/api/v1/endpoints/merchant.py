@@ -2781,6 +2781,37 @@ async def get_merchant_analytics(
             }
         )
 
+    owned_store = (
+        await db.execute(
+            select(Store)
+            .where(Store.owner_id == current_user.id)
+            .order_by(Store.created_at.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    owned_device = None
+    if owned_store:
+        owned_device = (
+            await db.execute(
+                select(Device)
+                .where(Device.store_id == owned_store.id)
+                .order_by(Device.created_at.asc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+    latest_notif = (
+        await db.execute(
+            select(Notification)
+            .where(
+                Notification.user_id == current_user.id,
+                Notification.type == "merchant_approval",
+            )
+            .order_by(Notification.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
     return {
         "today_sales_rupees": today_sales_paise / 100.0,
         "total_transactions": total_count,
@@ -2788,8 +2819,19 @@ async def get_merchant_analytics(
         "failed_transactions": fail_count,
         "average_txn_rupees": avg_txn,
         "feed": feed_items,
+        "store": {
+            "id": owned_store.id,
+            "name": owned_store.name,
+            "status": owned_store.status,
+        } if owned_store else None,
+        "approval_notification": {
+            "id": latest_notif.id,
+            "title": latest_notif.title,
+            "message": latest_notif.message,
+            "created_at": ensure_utc(latest_notif.created_at).isoformat(),
+        } if latest_notif else None,
         "terminal_node": {
-            "device_id": "PALMPAY-TERM-001",
+            "device_id": owned_device.id if owned_device else "PALMPAY-TERM-001",
             "esp32_controller": "Connected (COM4)",
             "tof_sensor": "112mm Calibrated",
             "camera_stream": "30 FPS Stream OK",

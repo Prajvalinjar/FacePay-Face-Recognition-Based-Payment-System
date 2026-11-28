@@ -23,6 +23,7 @@ import { AdminOverviewFeature } from "@/features/admin/admin-overview";
 import { BiometricTrainingFeature } from "@/features/admin/biometric-training";
 import { EnrollmentReviewFeature } from "@/features/admin/enrollment-reviews";
 import { AdminTransactionsFeature } from "@/features/admin/admin-transactions";
+import { MerchantApprovalsFeature } from "@/features/admin/merchant-approvals";
 
 export const dynamic = "force-dynamic";
 
@@ -86,6 +87,7 @@ export default async function Workspace({
     }
   } else if (role === "admin") {
     if (section === "dashboard" || section === "fraud-radar") content = <AdminOverviewFeature />;
+    else if (section === "merchant-approvals") content = <MerchantApprovalsFeature />;
     else if (section === "enrollment-reviews") content = <EnrollmentReviewFeature />;
     else if (section === "biometric-training") content = <BiometricTrainingFeature />;
     else if (section === "transactions") content = <AdminTransactionsFeature />;

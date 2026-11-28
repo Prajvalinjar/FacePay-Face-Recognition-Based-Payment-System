@@ -425,4 +425,22 @@ export const api = {
       decision,
       notes,
     }),
+  adminMerchants: (statusFilter: "pending" | "active" | "rejected" | "all" = "pending") =>
+    request<import("@/types").AdminMerchantApprovalItem[]>(
+      `admin/merchants?status_filter=${encodeURIComponent(statusFilter)}`,
+    ),
+  decideMerchantApproval: (
+    userId: string,
+    body: {
+      decision: import("@/types").MerchantApprovalDecisionAction;
+      notes?: string;
+      store_name?: string;
+      store_address?: string;
+    },
+  ) =>
+    request<import("@/types").MerchantApprovalDecisionResult>(
+      `admin/merchants/${encodeURIComponent(userId)}/decision`,
+      "POST",
+      body,
+    ),
 };
