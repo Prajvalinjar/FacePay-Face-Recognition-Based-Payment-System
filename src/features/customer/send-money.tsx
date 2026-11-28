@@ -2,11 +2,13 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, AlertCircle } from "lucide-react";
+import { CheckCircle2, AlertCircle, ArrowRight, ShieldCheck, Wallet, Send } from "lucide-react";
 import { api } from "@/lib/api/client";
 import type { Person } from "@/types";
 import { PageTitle, Loading, Failure } from "@/components/ui/common";
 import { Button } from "@/components/ui/button";
+
+const PRESET_AMOUNTS = [100, 500, 1000, 2000, 5000];
 
 export function SendMoneyFeature({ me }: { me?: Person | null }) {
   const router = useRouter();
@@ -28,11 +30,12 @@ export function SendMoneyFeature({ me }: { me?: Person | null }) {
     mutationFn: (data: { recipient_email: string; amount_paise: number; note: string }) =>
       api.transfer(data.recipient_email, data.amount_paise, data.note),
     onSuccess: (data) => {
-      setSuccess(`Successfully sent ₹${data.amount_rupees.toFixed(2)} to ${recipient}!`);
+      setSuccess(`Successfully transferred ₹${data.amount_rupees.toFixed(2)} to ${recipient}!`);
       setErrorMsg(null);
       setAmountRupees("");
       void queryClient.invalidateQueries({ queryKey: ["wallet"] });
       void queryClient.invalidateQueries({ queryKey: ["walletHistory"] });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       router.refresh();
       setTimeout(() => setSuccess(null), 5000);
     },
@@ -63,40 +66,102 @@ export function SendMoneyFeature({ me }: { me?: Person | null }) {
   return (
     <>
       <PageTitle
-        tag="Customer workspace"
+        tag="Customer Workspace"
         title="Send Money"
-        subtitle="Transfer simulated demo funds to another registered FacePay wallet with atomic double-entry ledger settlement."
+        subtitle="Transfer funds to any registered FacePay account with instant double-entry ledger settlement."
       />
 
-      <div style={{ maxWidth: "600px", margin: "0 auto" }}>
-        <div className="card" style={{ padding: "1.75rem", borderRadius: "1rem" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", marginBottom: "1.5rem", paddingBottom: "1rem", borderBottom: "1px solid var(--line)" }}>
-            <div>
-              <span style={{ fontSize: "0.75rem", color: "var(--muted)", textTransform: "uppercase" }}>Available Wallet Balance</span>
+      <div style={{ maxWidth: "680px", margin: "0 auto", display: "grid", gap: "1.5rem" }}>
+        {/* Available Balance Header Card */}
+        <div
+          className="fintech-card"
+          style={{
+            background: "linear-gradient(135deg, #0b1120 0%, #1e1b4b 60%, #312e81 100%)",
+            color: "#ffffff",
+            padding: "1.5rem 1.75rem",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: "1rem",
+            border: "1px solid rgba(255, 255, 255, 0.1)",
+          }}
+        >
+          <div>
+            <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", color: "#c4b5fd", fontSize: "0.75rem", textTransform: "uppercase", letterSpacing: "0.06em", fontWeight: 700 }}>
+              <Wallet size={14} />
+              <span>Available Wallet Balance</span>
+            </div>
+            <div style={{ fontSize: "clamp(1.75rem, 4vw, 2.35rem)", fontWeight: 800, marginTop: "0.35rem", letterSpacing: "-0.02em" }}>
               {walletQuery.isLoading ? (
                 <Loading label="Loading balance…" />
               ) : walletQuery.isError ? (
-                <Failure error={walletQuery.error} retry={() => walletQuery.refetch()} />
+                <span style={{ fontSize: "1rem" }}>Error loading balance</span>
               ) : (
-                <div style={{ fontSize: "1.5rem", fontWeight: 700, color: "#7c3aed" }}>
-                  ₹{wallet!.balance_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </div>
+                `₹${wallet!.balance_rupees.toLocaleString("en-IN", {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}`
               )}
-            </div>
-            <div style={{ padding: "0.4rem 0.8rem", background: "rgba(124, 58, 237, 0.1)", borderRadius: "9999px", color: "#7c3aed", fontSize: "0.75rem", fontWeight: 600 }}>
-              P2P Ledger Transfer
             </div>
           </div>
 
+          <div
+            style={{
+              padding: "0.4rem 0.85rem",
+              borderRadius: "9999px",
+              background: "rgba(124, 58, 237, 0.25)",
+              border: "1px solid rgba(124, 58, 237, 0.4)",
+              color: "#c4b5fd",
+              fontSize: "0.75rem",
+              fontWeight: 700,
+              display: "flex",
+              alignItems: "center",
+              gap: "0.35rem",
+            }}
+          >
+            <ShieldCheck size={14} />
+            <span>P2P Double-Entry Settlement</span>
+          </div>
+        </div>
+
+        {/* Transfer Form Card */}
+        <div className="fintech-card" style={{ padding: "1.75rem" }}>
           {success && (
-            <div style={{ padding: "0.85rem 1rem", background: "rgba(16, 185, 129, 0.1)", border: "1px solid #10b981", borderRadius: "0.5rem", color: "#059669", fontSize: "0.875rem", display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "1.25rem" }}>
+            <div
+              style={{
+                padding: "0.85rem 1rem",
+                background: "rgba(16, 185, 129, 0.1)",
+                border: "1px solid #10b981",
+                borderRadius: "0.5rem",
+                color: "#059669",
+                fontSize: "0.875rem",
+                display: "flex",
+                alignItems: "center",
+                gap: "0.5rem",
+                marginBottom: "1.25rem",
+              }}
+            >
               <CheckCircle2 size={18} />
               <span>{success}</span>
             </div>
           )}
 
           {errorMsg && (
-            <div style={{ padding: "0.85rem 1rem", background: "rgba(239, 68, 68, 0.1)", border: "1px solid #ef4444", borderRadius: "0.5rem", color: "#dc2626", fontSize: "0.875rem", display: "flex", alignItems: "center", gap: "0.5rem", marginBottom: "1.25rem" }}>
+            <div
+              style={{
+                padding: "0.85rem 1rem",
+                background: "rgba(239, 68, 68, 0.1)",
+                border: "1px solid #ef4444",
+                borderRadius: "0.5rem",
+                color: "#dc2626",
+                fontSize: "0.875rem",
+                display: "flex",
+                alignItems: "center",
+                gap: "0.5rem",
+                marginBottom: "1.25rem",
+              }}
+            >
               <AlertCircle size={18} />
               <span>{errorMsg}</span>
             </div>
@@ -104,18 +169,18 @@ export function SendMoneyFeature({ me }: { me?: Person | null }) {
 
           <form onSubmit={handleSend} style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
             <div>
-              <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--muted)", display: "block", marginBottom: "0.35rem" }}>
-                Recipient User Email
+              <label style={{ fontSize: "0.82rem", fontWeight: 700, color: "var(--text)", display: "block", marginBottom: "0.4rem" }}>
+                Recipient FacePay Email
               </label>
               <input
                 type="email"
                 required
-                placeholder="e.g. user@facepay.local"
+                placeholder="e.g. shreyash@facepay.local or customer@email.com"
                 value={recipient}
                 onChange={(e) => setRecipient(e.target.value)}
                 style={{
                   width: "100%",
-                  padding: "0.75rem",
+                  padding: "0.75rem 0.9rem",
                   borderRadius: "0.5rem",
                   border: "1px solid var(--line)",
                   fontSize: "0.95rem",
@@ -126,7 +191,7 @@ export function SendMoneyFeature({ me }: { me?: Person | null }) {
             </div>
 
             <div>
-              <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--muted)", display: "block", marginBottom: "0.35rem" }}>
+              <label style={{ fontSize: "0.82rem", fontWeight: 700, color: "var(--text)", display: "block", marginBottom: "0.4rem" }}>
                 Amount to Send (₹)
               </label>
               <input
@@ -134,25 +199,49 @@ export function SendMoneyFeature({ me }: { me?: Person | null }) {
                 min="1"
                 step="any"
                 required
-                placeholder="e.g. 500"
+                placeholder="0.00"
                 value={amountRupees}
                 onChange={(e) => setAmountRupees(e.target.value)}
                 style={{
                   width: "100%",
-                  padding: "0.75rem",
+                  padding: "0.8rem 1rem",
                   borderRadius: "0.5rem",
                   border: "1px solid var(--line)",
-                  fontSize: "1.1rem",
-                  fontWeight: 600,
+                  fontSize: "1.4rem",
+                  fontWeight: 800,
                   background: "var(--panel)",
                   color: "var(--text)",
                 }}
               />
+
+              {/* Quick Amount Chips */}
+              <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "0.6rem" }}>
+                {PRESET_AMOUNTS.map((amt) => (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => setAmountRupees(amt.toString())}
+                    style={{
+                      padding: "0.35rem 0.75rem",
+                      borderRadius: "0.4rem",
+                      border: Number(amountRupees) === amt ? "1px solid #7c3aed" : "1px solid var(--line)",
+                      background: Number(amountRupees) === amt ? "rgba(124, 58, 237, 0.1)" : "var(--hover)",
+                      color: Number(amountRupees) === amt ? "#7c3aed" : "var(--muted)",
+                      fontSize: "0.82rem",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      transition: "all 0.15s ease",
+                    }}
+                  >
+                    +₹{amt.toLocaleString("en-IN")}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div>
-              <label style={{ fontSize: "0.8rem", fontWeight: 600, color: "var(--muted)", display: "block", marginBottom: "0.35rem" }}>
-                Description or Note
+              <label style={{ fontSize: "0.82rem", fontWeight: 700, color: "var(--text)", display: "block", marginBottom: "0.4rem" }}>
+                Payment Purpose / Note
               </label>
               <input
                 type="text"
@@ -160,10 +249,10 @@ export function SendMoneyFeature({ me }: { me?: Person | null }) {
                 onChange={(e) => setNote(e.target.value)}
                 style={{
                   width: "100%",
-                  padding: "0.75rem",
+                  padding: "0.75rem 0.9rem",
                   borderRadius: "0.5rem",
                   border: "1px solid var(--line)",
-                  fontSize: "0.95rem",
+                  fontSize: "0.9rem",
                   background: "var(--panel)",
                   color: "var(--text)",
                 }}
@@ -174,15 +263,20 @@ export function SendMoneyFeature({ me }: { me?: Person | null }) {
               type="submit"
               disabled={transferMutation.isPending || walletQuery.isError || !recipient || Number(amountRupees) <= 0}
               style={{
-                padding: "0.85rem",
+                width: "100%",
+                padding: "0.9rem",
                 fontSize: "1rem",
-                fontWeight: 600,
+                fontWeight: 700,
                 background: "#7c3aed",
                 color: "#fff",
                 borderRadius: "0.5rem",
+                marginTop: "0.5rem",
               }}
             >
-              {transferMutation.isPending ? "Processing Ledger Transfer..." : `Send ₹${Number(amountRupees || 0).toFixed(2)} →`}
+              <Send size={16} />
+              {transferMutation.isPending
+                ? "Processing Ledger Transfer..."
+                : `Transfer ₹${Number(amountRupees || 0).toFixed(2)} →`}
             </Button>
           </form>
         </div>

@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { sessionResult } from "@/lib/auth/server";
 import { mockMode } from "@/lib/api/server";
-import { Shell } from "@/components/layout/shell";
+import { AdminLayout } from "@/components/layout/portals";
 import { Overview } from "@/components/dashboard/overview";
 import { createFixtures } from "@/mocks/fixtures";
 import { overview } from "@/mocks/metrics";
@@ -12,8 +12,8 @@ export default async function Home() {
   if (backendUnavailable) redirect("/login?unavailable=1");
   if (!mockMode()) redirect("/login");
   return (
-    <Shell role="admin" section="dashboard" me={null} mock>
+    <AdminLayout section="dashboard" me={null} mock>
       <Overview role="admin" preview initial={overview(createFixtures(), 7)} />
-    </Shell>
+    </AdminLayout>
   );
 }

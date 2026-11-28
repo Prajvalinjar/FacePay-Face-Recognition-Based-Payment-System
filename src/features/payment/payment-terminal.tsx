@@ -1,5 +1,5 @@
 "use client";
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   CreditCard,
@@ -14,17 +14,27 @@ import {
   Scan,
   Store,
   RefreshCw,
+  Camera,
+  QrCode,
+  ArrowRight,
+  Sparkles,
+  Download,
+  Check,
+  Cpu,
+  Volume2,
 } from "lucide-react";
 import { api } from "@/lib/api/client";
 import type { PaymentSession, Capture } from "@/types";
 import { CaptureStation } from "@/components/camera/capture-station";
 import { PageTitle, Loading, Badge } from "@/components/ui/common";
 import { Button } from "@/components/ui/button";
+import { usePaymentAudio } from "@/context/payment-audio-context";
 
 const PRESET_AMOUNTS = [500, 850, 5000, 50000];
 
 export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   const queryClient = useQueryClient();
+  const { soundEnabled, audioUnlocked, enableSound, setSettingsOpen } = usePaymentAudio();
   const [amountRupees, setAmountRupees] = useState<number>(50000);
   const [customAmount, setCustomAmount] = useState<string>("50000");
   const [useCustom, setUseCustom] = useState(false);
@@ -38,7 +48,15 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   const scannersQuery = useQuery({
     queryKey: ["scanners"],
     queryFn: () => api.scanners(),
+    refetchInterval: 10000,
   });
+
+  const terminalOnline = useMemo(() => {
+    if (scannersQuery.isLoading) return "connecting";
+    if (scannersQuery.isError) return "offline";
+    const devs = scannersQuery.data || [];
+    return devs.length > 0 || !mock ? "online" : "offline";
+  }, [scannersQuery.isLoading, scannersQuery.isError, scannersQuery.data, mock]);
 
   const createPaymentMutation = useMutation({
     mutationFn: (amount: number) => {
@@ -60,14 +78,24 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
       if (data.status === "AWAITING_AUTHORIZATION" || data.status === "SUCCEEDED") {
         setSession(data);
         setLiveHint(null);
-      } else if (data.failure_reason?.includes("SPOOF_DETECTED") || data.liveness_status === "SPOOF_DETECTED" || data.liveness_status === "SPOOF") {
+      } else if (
+        data.failure_reason?.includes("SPOOF_DETECTED") ||
+        data.liveness_status === "SPOOF_DETECTED" ||
+        data.liveness_status === "SPOOF"
+      ) {
         setSession(data);
         const attack = data.attack_type && data.attack_type !== "NONE" ? ` [${data.attack_type}]` : "";
-        setLiveHint(`⚠️ Presentation Attack Detected${attack}: Physical live face required. Printed photos and electronic screen displays are strictly prohibited.`);
+        setLiveHint(
+          `⚠️ Presentation Attack Detected${attack}: Physical live face required. Printed photos and electronic screens are strictly prohibited.`,
+        );
       } else if (data.failure_reason?.includes("REPLAY_ATTACK_DETECTED")) {
         setSession(data);
         setLiveHint("⚠️ Frame Replay Detected: Re-submitting identical video or photo frames is prohibited.");
-      } else if (data.failure_reason?.includes("LIVENESS_INCONCLUSIVE") || data.liveness_status === "LIVENESS_INCONCLUSIVE" || data.liveness_status === "INCONCLUSIVE") {
+      } else if (
+        data.failure_reason?.includes("LIVENESS_INCONCLUSIVE") ||
+        data.liveness_status === "LIVENESS_INCONCLUSIVE" ||
+        data.liveness_status === "INCONCLUSIVE"
+      ) {
         setLiveHint("⚠️ Liveness Inconclusive: Optical reflection check failed. Please face the camera squarely in even lighting.");
       } else if (data.failure_reason?.includes("MODEL_UNAVAILABLE") || data.liveness_status === "MODEL_UNAVAILABLE") {
         setLiveHint("⚠️ Anti-Spoofing Model Unavailable: Face verification declined for security.");
@@ -116,12 +144,12 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
           setSession((cur) =>
             cur && cur.status === "AWAITING_SCAN"
               ? {
-                  ...cur,
-                  status: "FAILED",
-                  failure_reason:
-                    "UNKNOWN_USER: No registered user found matching the presented face. Please verify biometric enrollment or align face squarely within the oval guide.",
-                }
-              : cur
+                ...cur,
+                status: "FAILED",
+                failure_reason:
+                  "UNKNOWN_USER: No registered user found matching the presented face. Please verify biometric enrollment or align face squarely within the oval guide.",
+              }
+              : cur,
           );
           return 0;
         }
@@ -138,11 +166,13 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
         session!.id,
         confirmed,
         undefined,
-        session?.capture_auth_token || undefined
+        session?.capture_auth_token || undefined,
       );
     },
     onSuccess: (data) => {
       setSession(data);
+      void queryClient.invalidateQueries({ queryKey: ["merchantAnalytics"] });
+      void queryClient.invalidateQueries({ queryKey: ["merchantTransactions"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: ["records"] });
     },
@@ -189,496 +219,773 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
       }
       scanMutation.mutate(cap);
     },
-    [scanMutation, session]
+    [scanMutation, session],
   );
 
-  const devices = Array.from(
-    new Map((scannersQuery.data || []).filter((d) => Boolean(d?.id)).map((d) => [d.id, d])).values()
-  );
+  function handleDownloadReceipt() {
+    if (!session) return;
+    const rc = session.receipt;
+    const text = `
+========================================
+       FACEPAY OFFICIAL PAYMENT RECEIPT
+========================================
+Receipt Number: ${rc?.receipt_number || "RCP-" + session.id.slice(0, 8).toUpperCase()}
+Order ID:       ${orderId}
+Store:          ${rc?.merchant_name || "D-Mart - Store 001"}
+Terminal ID:    ${session.device_id || selectedDeviceId}
+Customer:       ${session.customer_name || "Enrolled Customer"}
+Date & Time:    ${rc ? new Date(rc.timestamp).toLocaleString("en-IN") : new Date().toLocaleString("en-IN")}
+----------------------------------------
+AMOUNT PAID:    INR ${session.amount_rupees.toFixed(2)}
+STATUS:         COMPLETED (Biometric Verified)
+========================================
+Thank you for using FacePay contactless payments!
+    `.trim();
+
+    const blob = new Blob([text], { type: "text/plain" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `FacePay_Receipt_${session.id.slice(0, 8)}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  // Determine current button label and state
+  const buttonStateLabel = useMemo(() => {
+    if (createPaymentMutation.isPending) return "Creating Contactless Request...";
+    if (session?.status === "AWAITING_SCAN") return "Waiting for Customer Scan...";
+    if (session?.status === "AWAITING_AUTHORIZATION") return "Awaiting Customer Authorization";
+    if (authorizeMutation.isPending) return "Debiting Wallet Funds...";
+    if (session?.status === "SUCCEEDED") return "Payment Completed";
+    if (session?.status === "FAILED") return `Retry Payment of ₹${activeAmount.toLocaleString("en-IN")}`;
+    return `Request Contactless Payment of ₹${activeAmount.toLocaleString("en-IN")}`;
+  }, [createPaymentMutation.isPending, session?.status, authorizeMutation.isPending, activeAmount]);
+
+  const isButtonDisabled =
+    createPaymentMutation.isPending ||
+    authorizeMutation.isPending ||
+    activeAmount <= 0 ||
+    session?.status === "AWAITING_SCAN" ||
+    session?.status === "AWAITING_AUTHORIZATION";
 
   return (
-    <>
-      <div style={{ marginBottom: "1.75rem" }}>
-        <span style={{ fontSize: "0.75rem", fontWeight: 700, color: "#059669", letterSpacing: "0.08em", textTransform: "uppercase" }}>
-          MERCHANT POS BILLING DESK
-        </span>
-        <h1 style={{ fontSize: "1.85rem", fontWeight: 800, margin: "0.35rem 0 0.4rem", color: "var(--text)" }}>
-          Create Contactless Payment Request
-        </h1>
-        <p style={{ color: "var(--muted)", fontSize: "0.9rem", margin: 0 }}>
-          Create an invoice session. The customer terminal will automatically capture and authorize the biometric scan with zero clicks.
-        </p>
-      </div>
+    <div className="payment-terminal-container">
+      {/* 1. COMPACT PAGE HEADING */}
+      <div className="payment-page-head">
+        <div style={{ minWidth: 0, flex: "1 1 480px" }}>
+          <div className="payment-kicker">
+            <CreditCard size={13} />
+            <span>Merchant Billing &amp; POS Desk</span>
+          </div>
+          <h1 className="payment-title">
+            Payment Requests
+          </h1>
+          <p className="payment-desc">
+            Create and manage contactless payment requests for your customers using FacePay biometric authentication.
+          </p>
+        </div>
 
-      <div className="split-grid-equal">
-        {/* Left Column: Payment Parameters */}
-        <div className="card" style={{ padding: "1.75rem" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.25rem" }}>
-            <span style={{ fontSize: "0.75rem", fontWeight: 700, color: "var(--muted)", letterSpacing: "0.06em", textTransform: "uppercase" }}>
-              PAYMENT PARAMETERS
-            </span>
-            <span style={{ fontSize: "0.7rem", fontWeight: 700, padding: "0.2rem 0.55rem", borderRadius: "0.35rem", background: "rgba(16, 185, 129, 0.15)", color: "#059669" }}>
-              ZERO-CONFIRM FLOW
+        {/* Live Terminal & Soundbox Connection Status Badges */}
+        <div className="payment-head-badges">
+          <div
+            className="payment-status-pill"
+            style={{
+              background:
+                terminalOnline === "online"
+                  ? "rgba(16, 185, 129, 0.12)"
+                  : terminalOnline === "connecting"
+                    ? "rgba(245, 158, 11, 0.12)"
+                    : "rgba(239, 68, 68, 0.12)",
+              border:
+                terminalOnline === "online"
+                  ? "1px solid rgba(16, 185, 129, 0.3)"
+                  : terminalOnline === "connecting"
+                    ? "1px solid rgba(245, 158, 11, 0.3)"
+                    : "1px solid rgba(239, 68, 68, 0.3)",
+              color:
+                terminalOnline === "online"
+                  ? "#059669"
+                  : terminalOnline === "connecting"
+                    ? "#d97706"
+                    : "#dc2626",
+            }}
+          >
+            <span
+              style={{
+                width: "7px",
+                height: "7px",
+                borderRadius: "50%",
+                background:
+                  terminalOnline === "online"
+                    ? "#10b981"
+                    : terminalOnline === "connecting"
+                      ? "#f59e0b"
+                      : "#ef4444",
+                boxShadow:
+                  terminalOnline === "online"
+                    ? "0 0 6px #10b981"
+                    : "none",
+                display: "inline-block",
+              }}
+            />
+            <span>
+              {terminalOnline === "online"
+                ? "Terminal #001 Online"
+                : terminalOnline === "connecting"
+                  ? "Terminal Connecting..."
+                  : "Terminal Offline"}
             </span>
           </div>
 
-          {/* Amount Field */}
-          <div style={{ marginBottom: "1.25rem" }}>
-            <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "block", marginBottom: "0.4rem" }}>
-              Amount to Collect (₹)
-            </label>
-            <input
-              type="number"
-              min="1"
-              value={useCustom ? customAmount : activeAmount}
-              onChange={(e) => {
-                setCustomAmount(e.target.value);
-                setUseCustom(true);
-              }}
-              style={{
-                width: "100%",
-                padding: "0.8rem 1rem",
-                fontSize: "1.5rem",
-                fontWeight: 700,
-                borderRadius: "0.5rem",
-                border: "1px solid var(--line, #cbd5e1)",
-              }}
-            />
+          {/* Laptop Soundbox Status Pill */}
+          <button
+            type="button"
+            className="payment-soundbox-pill"
+            onClick={() => {
+              if (!audioUnlocked) void enableSound();
+              else setSettingsOpen(true);
+            }}
+            title={
+              soundEnabled && audioUnlocked
+                ? "Laptop built-in speaker soundbox active. Click to test sound or configure."
+                : "Click to enable automatic payment confirmation sound through laptop speakers."
+            }
+            style={{
+              background:
+                soundEnabled && audioUnlocked
+                  ? "rgba(124, 58, 237, 0.1)"
+                  : "rgba(245, 158, 11, 0.12)",
+              border:
+                soundEnabled && audioUnlocked
+                  ? "1px solid rgba(124, 58, 237, 0.3)"
+                  : "1px solid rgba(245, 158, 11, 0.3)",
+              color: soundEnabled && audioUnlocked ? "#7c3aed" : "#b45309",
+            }}
+          >
+            <Volume2 size={13} />
+            <span>
+              {soundEnabled && audioUnlocked
+                ? "Laptop Soundbox Active"
+                : "🔊 Enable Payment Sound"}
+            </span>
+          </button>
+        </div>
+      </div>
 
-            {/* Quick Chips */}
-            <div className="grid-4" style={{ gap: "0.5rem", marginTop: "0.6rem" }}>
-              {PRESET_AMOUNTS.map((amt) => (
-                <button
-                  key={amt}
-                  type="button"
-                  onClick={() => {
-                    setAmountRupees(amt);
-                    setCustomAmount(amt.toString());
-                    setUseCustom(false);
-                  }}
-                  style={{
-                    padding: "0.5rem",
-                    border: !useCustom && activeAmount === amt ? "2px solid #059669" : "1px solid var(--line, #cbd5e1)",
-                    background: !useCustom && activeAmount === amt ? "rgba(16, 185, 129, 0.15)" : "transparent",
-                    color: !useCustom && activeAmount === amt ? "#059669" : "inherit",
-                    fontWeight: 700,
-                    borderRadius: "0.4rem",
-                    cursor: "pointer",
-                    fontSize: "0.85rem",
-                  }}
-                >
-                  ₹{amt.toLocaleString("en-IN")}
-                </button>
-              ))}
+      {/* 2. TWO-COLUMN BALANCED WORKSPACE */}
+      <div className="payment-requests-grid">
+        {/* ========================================================= */}
+        {/* LEFT COLUMN: Payment Request Form Card                   */}
+        {/* ========================================================= */}
+        <div className="payment-card payment-card-left">
+          {/* Card Header */}
+          <div className="payment-card-header">
+            <div>
+              <h2 className="payment-card-title">
+                Create Contactless Payment Request
+              </h2>
+              <p className="payment-card-sub">
+                Configure amount, order details, and target checkout terminal.
+              </p>
+            </div>
+            <span className="payment-biometric-badge">
+              <Sparkles size={11} />
+              Zero-Click Biometrics
+            </span>
+          </div>
+
+          {/* Section A: Payment Amount Input & Quick Chips */}
+          <div className="payment-field-group">
+            <label className="payment-field-label">
+              <span>Payment Amount</span>
+              <span style={{ fontSize: "0.72rem", color: "var(--muted)", fontWeight: 500 }}>
+                INR currency
+              </span>
+            </label>
+            <div className="payment-amount-wrap">
+              <span className="payment-amount-symbol">₹</span>
+              <input
+                type="number"
+                min="1"
+                step="any"
+                required
+                value={useCustom ? customAmount : activeAmount}
+                onChange={(e) => {
+                  setCustomAmount(e.target.value);
+                  setUseCustom(true);
+                }}
+                className="payment-amount-input"
+                placeholder="50,000"
+              />
+            </div>
+
+            {/* Quick Amount Chips: 500, 850, 5000, 50000 */}
+            <div className="payment-chips-grid">
+              {PRESET_AMOUNTS.map((amt) => {
+                const isSelected = !useCustom && activeAmount === amt;
+                return (
+                  <button
+                    key={amt}
+                    type="button"
+                    onClick={() => {
+                      setAmountRupees(amt);
+                      setCustomAmount(amt.toString());
+                      setUseCustom(false);
+                    }}
+                    className={`payment-chip ${isSelected ? "selected" : ""}`}
+                  >
+                    {isSelected && <Check size={12} strokeWidth={3} />}
+                    <span>₹{amt.toLocaleString("en-IN")}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          {/* Order ID */}
-          <div style={{ marginBottom: "1.25rem" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.35rem" }}>
-              <label style={{ fontSize: "0.85rem", fontWeight: 600 }}>Order ID</label>
+          {/* Section B: Order ID with Regenerate Action */}
+          <div className="payment-field-group">
+            <div className="payment-field-label">
+              <span>Order ID</span>
               <button
                 type="button"
                 onClick={() => setOrderId("DMART-2026-" + Math.floor(10000 + Math.random() * 90000))}
-                style={{ background: "none", border: "none", color: "#059669", fontSize: "0.75rem", fontWeight: 600, cursor: "pointer", display: "flex", alignItems: "center", gap: "0.25rem" }}
+                style={{
+                  background: "none",
+                  border: "none",
+                  color: "#7c3aed",
+                  fontSize: "0.74rem",
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "3px",
+                  padding: "0 2px",
+                }}
               >
-                <RefreshCw size={12} /> Regenerate
+                <RefreshCw size={11} /> Regenerate
               </button>
             </div>
             <input
               type="text"
               value={orderId}
               onChange={(e) => setOrderId(e.target.value)}
-              style={{ width: "100%", padding: "0.65rem 0.75rem", borderRadius: "0.5rem", border: "1px solid var(--line, #cbd5e1)", fontFamily: "monospace", fontSize: "0.9rem" }}
+              className="payment-text-input payment-order-id-input"
             />
           </div>
 
-          {/* Assigned POS Terminal */}
-          <div style={{ marginBottom: "1.25rem" }}>
-            <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "block", marginBottom: "0.35rem" }}>
-              Assigned POS Terminal
+          {/* Section C: Assigned POS Terminal */}
+          <div className="payment-field-group">
+            <label className="payment-field-label">
+              <span>Assigned POS Terminal</span>
             </label>
             <select
               value={selectedDeviceId}
               onChange={(e) => setSelectedDeviceId(e.target.value)}
-              style={{ width: "100%", padding: "0.65rem 0.75rem", borderRadius: "0.5rem", border: "1px solid var(--line, #cbd5e1)", fontSize: "0.9rem" }}
+              className="payment-select"
             >
-              <option value="DEV-101">FACEPAY TERMINAL #001 (Counter 1 - Main)</option>
-              <option value="DEV-102">FACEPAY TERMINAL #002 (Express Kiosk 2)</option>
+              <option value="DEV-101">FACEPAY TERMINAL #001 (Counter 1 - Main) • Active</option>
+              <option value="DEV-102">FACEPAY TERMINAL #002 (Express Kiosk 2) • Active</option>
             </select>
+            <span style={{ fontSize: "0.7rem", color: "var(--muted)", display: "block", marginTop: "1px" }}>
+              Hardware device connected to Counter 1 optical scanner &amp; camera.
+            </span>
           </div>
 
-          {/* Item Details */}
-          <div style={{ marginBottom: "1.5rem" }}>
-            <label style={{ fontSize: "0.85rem", fontWeight: 600, display: "block", marginBottom: "0.35rem" }}>
-              Item Details / Note
+          {/* Section D: Item Details / Note */}
+          <div className="payment-field-group">
+            <label className="payment-field-label">
+              <span>Item Details / Note</span>
             </label>
             <input
               type="text"
+              placeholder="e.g. D-Mart Retail Purchase"
               value={itemNote}
               onChange={(e) => setItemNote(e.target.value)}
-              style={{ width: "100%", padding: "0.65rem 0.75rem", borderRadius: "0.5rem", border: "1px solid var(--line, #cbd5e1)", fontSize: "0.9rem" }}
+              className="payment-text-input"
             />
           </div>
 
-          <Button
-            onClick={handleCreate}
-            disabled={createPaymentMutation.isPending || activeAmount <= 0}
-            style={{ width: "100%", padding: "0.85rem", background: "#059669", color: "#ffffff", fontWeight: 700, fontSize: "1rem" }}
-          >
-            {createPaymentMutation.isPending ? "Connecting to Terminal..." : `Request Contactless Payment of ₹${activeAmount.toLocaleString("en-IN")}`}
-          </Button>
+          {/* Section E: Primary Action Button */}
+          <div style={{ paddingTop: "2px" }}>
+            <button
+              type="button"
+              onClick={handleCreate}
+              disabled={isButtonDisabled}
+              className="payment-primary-btn"
+            >
+              <Scan size={17} />
+              <span>{buttonStateLabel}</span>
+            </button>
+
+            {session && session.status !== "SUCCEEDED" && (
+              <button
+                type="button"
+                onClick={handleReset}
+                className="payment-cancel-btn"
+              >
+                <RotateCcw size={13} />
+                <span>Cancel / Reset Request</span>
+              </button>
+            )}
+          </div>
         </div>
 
-        {/* Right Column: Terminal Standby OR Live Terminal Scanning */}
-        <div>
-          {!session || session.status === "FAILED" || session.status === "EXPIRED" ? (
-            <div
+        {/* ========================================================= */}
+        {/* RIGHT COLUMN: Live Payment Status & Receipt               */}
+        {/* ========================================================= */}
+        <div className="payment-card payment-card-right">
+          {/* Status Card Header */}
+          <div className="payment-card-header">
+            <div>
+              <h2 className="payment-card-title">
+                Payment Status
+              </h2>
+              <p className="payment-card-sub">
+                Real-time terminal synchronization and checkout feed.
+              </p>
+            </div>
+
+            {/* Dynamic Status Pill */}
+            <span
               style={{
-                background: "linear-gradient(135deg, #090d16 0%, #0f172a 100%)",
-                borderRadius: "1rem",
-                padding: "2rem",
-                color: "#f8fafc",
-                minHeight: "440px",
-                display: "flex",
-                flexDirection: "column",
-                justifyContent: "space-between",
-                border: "1px solid rgba(255, 255, 255, 0.08)",
-                boxShadow: "0 10px 25px -5px rgba(0, 0, 0, 0.3)",
+                fontSize: "0.7rem",
+                fontWeight: 700,
+                padding: "2px 8px",
+                borderRadius: "9999px",
+                background:
+                  session?.status === "SUCCEEDED"
+                    ? "rgba(16, 185, 129, 0.15)"
+                    : session?.status === "AWAITING_SCAN"
+                      ? "rgba(245, 158, 11, 0.15)"
+                      : session?.status === "AWAITING_AUTHORIZATION"
+                        ? "rgba(59, 130, 246, 0.15)"
+                        : session?.status === "FAILED" || session?.status === "EXPIRED"
+                          ? "rgba(239, 68, 68, 0.15)"
+                          : "var(--hover)",
+                color:
+                  session?.status === "SUCCEEDED"
+                    ? "#059669"
+                    : session?.status === "AWAITING_SCAN"
+                      ? "#d97706"
+                      : session?.status === "AWAITING_AUTHORIZATION"
+                        ? "#2563eb"
+                        : session?.status === "FAILED" || session?.status === "EXPIRED"
+                          ? "#dc2626"
+                          : "var(--muted)",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "5px",
+                whiteSpace: "nowrap",
               }}
             >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", fontSize: "0.8rem", color: "#34d399", fontWeight: 600 }}>
-                  <span style={{ width: "7px", height: "7px", borderRadius: "50%", background: "#10b981", display: "inline-block" }} />
-                  <span>FACEPAY TERMINAL #001</span>
-                </div>
-                <span style={{ fontSize: "0.7rem", fontWeight: 700, padding: "0.2rem 0.6rem", borderRadius: "0.35rem", background: "rgba(124, 58, 237, 0.2)", color: "#c4b5fd" }}>
-                  AUTOMATIC BIOMETRIC TERMINAL
-                </span>
-              </div>
+              <span
+                style={{
+                  width: "6px",
+                  height: "6px",
+                  borderRadius: "50%",
+                  background:
+                    session?.status === "SUCCEEDED"
+                      ? "#10b981"
+                      : session?.status === "AWAITING_SCAN"
+                        ? "#f59e0b"
+                        : session?.status === "AWAITING_AUTHORIZATION"
+                          ? "#3b82f6"
+                          : session?.status === "FAILED" || session?.status === "EXPIRED"
+                            ? "#ef4444"
+                            : "#94a3b8",
+                  display: "inline-block",
+                }}
+              />
+              <span>
+                {session?.status === "SUCCEEDED"
+                  ? "SUCCESS"
+                  : session?.status === "AWAITING_SCAN"
+                    ? "PENDING SCAN"
+                    : session?.status === "AWAITING_AUTHORIZATION"
+                      ? "PROCESSING"
+                      : session?.status === "FAILED"
+                        ? "FAILED"
+                        : session?.status === "EXPIRED"
+                          ? "EXPIRED"
+                          : "STANDBY"}
+              </span>
+            </span>
+          </div>
 
-              <div style={{ textAlign: "center", padding: "2rem 1rem" }}>
+          {/* STATE 1: BEFORE PAYMENT / STANDBY */}
+          {(!session || session.status === "FAILED" || session.status === "EXPIRED") && (
+            <div style={{ display: "grid", gap: "clamp(8px, 1.1vh, 12px)" }}>
+              {session?.status === "FAILED" || session?.status === "EXPIRED" ? (
                 <div
                   style={{
-                    width: "4rem",
-                    height: "4rem",
-                    borderRadius: "0.85rem",
-                    background: "rgba(255, 255, 255, 0.05)",
-                    border: "1px solid rgba(255, 255, 255, 0.1)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    margin: "0 auto 1.25rem",
-                    color: "#94a3b8",
+                    padding: "1rem",
+                    borderRadius: "8px",
+                    background: "#fef2f2",
+                    border: "1px solid #fecaca",
+                    color: "#991b1b",
+                    textAlign: "center",
                   }}
                 >
-                  <Store size={28} />
+                  <XCircle size={32} style={{ color: "#ef4444", margin: "0 auto 4px" }} />
+                  <h3 style={{ fontSize: "1rem", fontWeight: 700, margin: "0 0 2px" }}>
+                    Payment Authorization Unsuccessful
+                  </h3>
+                  <p style={{ margin: "0 0 8px", fontSize: "0.78rem", color: "#b91c1c", lineHeight: 1.4 }}>
+                    {session.failure_reason || "No registered biometric face match found or session expired."}
+                  </p>
+                  <Button onClick={handleRetryScan} style={{ height: "36px", background: "#7c3aed", color: "#fff", fontWeight: 600, fontSize: "0.82rem" }}>
+                    <RefreshCw size={13} /> Retry Customer Scan
+                  </Button>
                 </div>
-                <h3 style={{ fontSize: "1.25rem", fontWeight: 700, margin: "0 0 0.5rem" }}>Terminal Standby</h3>
-                <p style={{ color: "#94a3b8", fontSize: "0.85rem", maxWidth: "300px", margin: "0 auto" }}>
-                  Set order amount and click &quot;Request Contactless Payment&quot; to trigger the contactless camera terminal.
-                </p>
-              </div>
+              ) : (
+                <div className="scanner-standby-box">
+                  {/* Decorative Compact Biometric Oval Reticle with Scanning Laser */}
+                  <div className="scanner-oval-reticle">
+                    <div className="reticle-corner reticle-tl" />
+                    <div className="reticle-corner reticle-tr" />
+                    <div className="reticle-corner reticle-bl" />
+                    <div className="reticle-corner reticle-br" />
+                    <div className="reticle-laser-line" />
 
-              <div style={{ fontSize: "0.75rem", color: "#64748b", textAlign: "center", paddingTop: "1rem", borderTop: "1px solid rgba(255, 255, 255, 0.08)" }}>
-                Real-time WebSocket Synchronization Active (Multi-Tab Kiosk Telemetry)
+                    <div style={{ textAlign: "center", zIndex: 2 }}>
+                      <Camera size={26} style={{ color: "#7c3aed", opacity: 0.9, margin: "0 auto 3px" }} />
+                      <div style={{ fontSize: "0.72rem", fontWeight: 700, color: "var(--text)" }}>
+                        Scanner Standby
+                      </div>
+                    </div>
+                  </div>
+
+                  <h3 style={{ fontSize: "0.96rem", fontWeight: 700, margin: "0 0 2px", color: "var(--text)" }}>
+                    Waiting for Payment Request
+                  </h3>
+                  <p style={{ color: "var(--muted)", fontSize: "0.78rem", margin: 0, lineHeight: 1.35, maxWidth: "340px" }}>
+                    Enter order amount and click <strong>&quot;Request Contactless Payment&quot;</strong> to start customer face scan.
+                  </p>
+                </div>
+              )}
+
+              {/* Terminal Parameters Overview Table */}
+              <div className="payment-details-table">
+                <div className="payment-details-row">
+                  <span style={{ color: "var(--muted)" }}>Assigned Terminal</span>
+                  <span style={{ fontWeight: 600 }}>FACEPAY TERMINAL #001</span>
+                </div>
+                <div className="payment-details-row">
+                  <span style={{ color: "var(--muted)" }}>Requested Amount</span>
+                  <span style={{ fontWeight: 800, color: "#7c3aed" }}>₹{activeAmount.toLocaleString("en-IN")}</span>
+                </div>
+                <div className="payment-details-row">
+                  <span style={{ color: "var(--muted)" }}>Order Reference</span>
+                  <span style={{ fontFamily: "ui-monospace, monospace", fontWeight: 600 }}>{orderId}</span>
+                </div>
+                <div className="payment-details-row">
+                  <span style={{ color: "var(--muted)" }}>Customer Auth</span>
+                  <span style={{ color: "#059669", fontWeight: 700, display: "inline-flex", alignItems: "center", gap: "4px" }}>
+                    <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: "#10b981", display: "inline-block" }} />
+                    Ready for Biometrics
+                  </span>
+                </div>
               </div>
             </div>
-          ) : session.status === "AWAITING_SCAN" ? (
-            <div
-              style={{
-                background: "linear-gradient(135deg, #090d16 0%, #0f172a 100%)",
-                borderRadius: "1rem",
-                padding: "1.75rem",
-                color: "#f8fafc",
-                border: "1px solid rgba(255, 255, 255, 0.12)",
-              }}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1rem" }}>
+          )}
+
+          {/* STATE 2: AWAITING LIVE SCAN */}
+          {session?.status === "AWAITING_SCAN" && (
+            <div style={{ display: "grid", gap: "10px" }}>
+              <div
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: "8px 12px",
+                  background: "var(--hover)",
+                  borderRadius: "8px",
+                  border: "1px solid var(--line)",
+                }}
+              >
                 <div>
-                  <span style={{ fontSize: "0.75rem", color: "#94a3b8" }}>Order ID: {orderId}</span>
-                  <div style={{ fontSize: "1.6rem", fontWeight: 800, color: "#34d399" }}>
+                  <span style={{ fontSize: "0.72rem", color: "var(--muted)" }}>Order Reference: {orderId}</span>
+                  <div style={{ fontSize: "1.35rem", fontWeight: 800, color: "#059669", letterSpacing: "-0.01em" }}>
                     ₹{session.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
                   </div>
                 </div>
 
-                <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-                  <span style={{ fontSize: "0.8rem", fontWeight: 700, padding: "0.25rem 0.65rem", borderRadius: "1rem", background: countdown > 5 ? "rgba(16, 185, 129, 0.2)" : "rgba(239, 68, 68, 0.2)", color: countdown > 5 ? "#34d399" : "#f87171" }}>
-                    <Timer size={14} style={{ display: "inline", marginRight: "0.25rem" }} />
-                    {countdown}s
-                  </span>
-                  <Badge value="Awaiting Scan" />
+                <div
+                  style={{
+                    padding: "3px 8px",
+                    borderRadius: "9999px",
+                    background: countdown > 5 ? "rgba(16, 185, 129, 0.15)" : "rgba(239, 68, 68, 0.15)",
+                    color: countdown > 5 ? "#059669" : "#dc2626",
+                    fontSize: "0.76rem",
+                    fontWeight: 700,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "4px",
+                  }}
+                >
+                  <Timer size={13} />
+                  <span>{countdown}s remaining</span>
                 </div>
               </div>
 
-              {/* Live Hint */}
-              <div style={{ padding: "0.6rem 0.85rem", borderRadius: "0.4rem", background: "rgba(255, 255, 255, 0.08)", fontSize: "0.8rem", color: "#cbd5e1", marginBottom: "1rem" }}>
-                {liveHint || "Position customer face within the biometric oval guide. Scanning is automatic."}
-              </div>
+              {liveHint && (
+                <div
+                  style={{
+                    padding: "7px 10px",
+                    borderRadius: "7px",
+                    background: "rgba(124, 58, 237, 0.08)",
+                    border: "1px solid rgba(124, 58, 237, 0.25)",
+                    fontSize: "0.78rem",
+                    color: "#6d28d9",
+                    lineHeight: 1.4,
+                  }}
+                >
+                  {liveHint}
+                </div>
+              )}
 
-              <CaptureStation
-                mock={false}
-                deviceId={session.device_id}
-                autoStart={true}
-                autoCapture={true}
-                purpose="payment"
-                onCapture={handleCapture}
-              />
-
-              <div style={{ marginTop: "1rem" }}>
-                <Button variant="outline" onClick={handleReset} style={{ width: "100%", color: "#cbd5e1", borderColor: "rgba(255,255,255,0.2)" }}>
-                  Cancel Payment Session
-                </Button>
-              </div>
-            </div>
-          ) : null}
-        </div>
-      </div>
-
-        {/* Step 3: Customer Identified -> Awaiting Explicit Authorization */}
-        {session && session.status === "AWAITING_AUTHORIZATION" && (
-          <div className="card" style={{ padding: "2rem", textAlign: "center" }}>
-            <div
-              style={{
-                width: "4.5rem",
-                height: "4.5rem",
-                borderRadius: "50%",
-                background: "rgba(20, 184, 166, 0.15)",
-                color: "#0d9488",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                margin: "0 auto 1.25rem",
-              }}
-            >
-              <UserCheck style={{ width: "2.5rem", height: "2.5rem" }} />
-            </div>
-
-            <div style={{ display: "flex", gap: "0.5rem", justifyContent: "center", marginBottom: "0.5rem" }}>
-              <Badge value="Identity Verified" />
-              <Badge
-                value={`Liveness: ${session.liveness_status || "LIVE"} (${Math.round((session.liveness_score || 0.95) * 100)}%)`}
-              />
-            </div>
-            <h2 style={{ fontSize: "1.75rem", fontWeight: 700, margin: "0.5rem 0 0.25rem" }}>
-              {session.customer_name || "Enrolled Customer"}
-            </h2>
-            <div style={{ fontSize: "2.5rem", fontWeight: 800, color: "#0f172a", margin: "0.75rem 0" }}>
-              ₹{session.amount_rupees.toFixed(2)}
-            </div>
-
-            <div style={{ padding: "1rem", background: "#f8fafc", borderRadius: "0.75rem", border: "1px solid #e2e8f0", maxWidth: "450px", margin: "1rem auto 1.5rem", fontSize: "0.875rem", color: "#475569" }}>
-              <ShieldCheck style={{ width: "1.25rem", height: "1.25rem", color: "#14b8a6", display: "inline-block", verticalAlign: "middle", marginRight: "0.5rem" }} />
-              <strong>Customer Authorization Required:</strong> Biometric scan only identified identity. Explicit approval is mandatory before debiting wallet funds.
-            </div>
-
-            <div style={{ display: "flex", gap: "1rem", justifyContent: "center", maxWidth: "400px", margin: "0 auto" }}>
-              <Button
-                onClick={() => authorizeMutation.mutate(true)}
-                disabled={authorizeMutation.isPending}
-                style={{ flex: 1, padding: "0.85rem", fontSize: "1rem" }}
-              >
-                {authorizeMutation.isPending ? "Debiting Wallet..." : "Authorize & Pay"}
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => authorizeMutation.mutate(false)}
-                disabled={authorizeMutation.isPending}
-                style={{ flex: 1 }}
-              >
-                Decline
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {/* Step 4: Succeeded & Digital Receipt */}
-        {session && session.status === "SUCCEEDED" && (
-          <div className="card" style={{ padding: "2.5rem", maxWidth: "550px", margin: "0 auto" }}>
-            <div style={{ textAlign: "center", marginBottom: "1.5rem" }}>
+              {/* Real getUserMedia Camera Scanner */}
               <div
                 style={{
-                  width: "4rem",
-                  height: "4rem",
+                  background: "#0b1120",
+                  borderRadius: "8px",
+                  overflow: "hidden",
+                  border: "1px solid rgba(255, 255, 255, 0.1)",
+                  maxHeight: "260px",
+                }}
+              >
+                <CaptureStation
+                  mock={false}
+                  deviceId={session.device_id}
+                  autoStart={true}
+                  autoCapture={true}
+                  purpose="payment"
+                  onCapture={handleCapture}
+                />
+              </div>
+
+              <Button
+                variant="outline"
+                onClick={handleReset}
+                style={{ width: "100%", height: "36px", borderColor: "var(--line)", fontSize: "0.82rem" }}
+              >
+                Cancel Customer Scan
+              </Button>
+            </div>
+          )}
+
+          {/* STATE 3: CUSTOMER IDENTIFIED -> AWAITING EXPLICIT AUTHORIZATION */}
+          {session?.status === "AWAITING_AUTHORIZATION" && (
+            <div style={{ textAlign: "center", display: "grid", gap: "10px", padding: "8px 0" }}>
+              <div
+                style={{
+                  width: "48px",
+                  height: "48px",
                   borderRadius: "50%",
-                  background: "rgba(22, 163, 74, 0.15)",
-                  color: "#16a34a",
+                  background: "rgba(124, 58, 237, 0.12)",
+                  color: "#7c3aed",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "center",
-                  margin: "0 auto 1rem",
+                  margin: "0 auto",
                 }}
               >
-                <CheckCircle2 style={{ width: "2.5rem", height: "2.5rem" }} />
+                <UserCheck size={28} />
               </div>
-              <h2 style={{ fontSize: "1.5rem", fontWeight: 700, color: "#16a34a" }}>Payment Succeeded!</h2>
-              <p style={{ color: "#64748b", fontSize: "0.875rem" }}>Atomic double-entry ledger transfer completed.</p>
-            </div>
 
-            {/* Digital Receipt Box */}
-            <div
-              style={{
-                background: "#f8fafc",
-                border: "1px dashed #cbd5e1",
-                borderRadius: "0.75rem",
-                padding: "1.5rem",
-                marginBottom: "1.5rem",
-                fontFamily: "monospace",
-                fontSize: "0.9rem",
-              }}
-            >
-              <div style={{ textAlign: "center", fontWeight: 700, fontSize: "1.1rem", marginBottom: "1rem" }}>
-                FACEPAY PAYMENT RECEIPT
+              <div>
+                <span
+                  style={{
+                    fontSize: "0.72rem",
+                    fontWeight: 700,
+                    padding: "2px 8px",
+                    borderRadius: "9999px",
+                    background: "rgba(16, 185, 129, 0.15)",
+                    color: "#059669",
+                  }}
+                >
+                  Biometric Face Matched
+                </span>
+                <h3 style={{ fontSize: "1.3rem", fontWeight: 800, margin: "4px 0 2px", color: "var(--text)" }}>
+                  {session.customer_name || "Enrolled Customer"}
+                </h3>
+                <div style={{ fontSize: "1.65rem", fontWeight: 800, color: "#059669" }}>
+                  ₹{session.amount_rupees.toFixed(2)}
+                </div>
               </div>
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem" }}>
-                <span style={{ color: "#64748b" }}>Receipt No:</span>
-                <span style={{ fontWeight: 600 }}>{session.receipt?.receipt_number || "RCP-20261122-01"}</span>
-              </div>
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem" }}>
-                <span style={{ color: "#64748b" }}>Store / Merchant:</span>
-                <span>{session.receipt?.merchant_name || "Central Market"}</span>
-              </div>
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem" }}>
-                <span style={{ color: "#64748b" }}>Customer:</span>
-                <span>{session.customer_name || "Prajval Injar"}</span>
-              </div>
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem" }}>
-                <span style={{ color: "#64748b" }}>Timestamp:</span>
-                <span>{session.receipt ? new Date(session.receipt.timestamp).toLocaleString("en-IN") : new Date().toLocaleString("en-IN")}</span>
-              </div>
-              <div style={{ borderTop: "1px dashed #cbd5e1", margin: "1rem 0", paddingTop: "0.75rem", display: "flex", justifyContent: "space-between", fontSize: "1.25rem", fontWeight: 800 }}>
-                <span>TOTAL PAID:</span>
-                <span style={{ color: "#16a34a" }}>₹{session.amount_rupees.toFixed(2)}</span>
-              </div>
-              <div style={{ textAlign: "center", fontSize: "0.75rem", color: "#94a3b8", marginTop: "0.5rem" }}>
-                Verified by Deep ArcFace Biometrics • FacePay System
+
+              <p style={{ margin: 0, fontSize: "0.8rem", color: "var(--muted)", lineHeight: 1.4 }}>
+                Click Authorize &amp; Pay to confirm double-entry wallet debit and complete checkout.
+              </p>
+
+              <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
+                <Button
+                  onClick={() => authorizeMutation.mutate(true)}
+                  disabled={authorizeMutation.isPending}
+                  style={{ flex: 1, height: "40px", background: "#7c3aed", color: "#fff", fontWeight: 700, fontSize: "0.88rem" }}
+                >
+                  {authorizeMutation.isPending ? "Debiting..." : "Authorize & Pay"}
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => authorizeMutation.mutate(false)}
+                  disabled={authorizeMutation.isPending}
+                  style={{ flex: 1, height: "40px", fontSize: "0.88rem" }}
+                >
+                  Decline
+                </Button>
               </div>
             </div>
+          )}
 
-            <div style={{ display: "flex", gap: "0.75rem" }}>
-              <Button onClick={() => window.print()} variant="outline" style={{ flex: 1 }}>
-                <Printer style={{ width: "1rem", height: "1rem", marginRight: "0.5rem" }} />
-                Print Receipt
+          {/* STATE 4: PAYMENT SUCCESSFUL & OFFICIAL RECEIPT */}
+          {session?.status === "SUCCEEDED" && (
+            <div style={{ display: "grid", gap: "10px" }}>
+              {/* Success Header Block */}
+              <div
+                style={{
+                  textAlign: "center",
+                  padding: "10px 12px",
+                  background: "rgba(16, 185, 129, 0.08)",
+                  borderRadius: "8px",
+                  border: "1px solid rgba(16, 185, 129, 0.25)",
+                }}
+              >
+                <div
+                  style={{
+                    width: "42px",
+                    height: "42px",
+                    borderRadius: "50%",
+                    background: "#10b981",
+                    color: "#ffffff",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    margin: "0 auto 4px",
+                    boxShadow: "0 2px 8px rgba(16, 185, 129, 0.35)",
+                  }}
+                >
+                  <CheckCircle2 size={24} />
+                </div>
+                <h3 style={{ fontSize: "1.15rem", fontWeight: 800, color: "#065f46", margin: "0 0 2px" }}>
+                  Payment Successful
+                </h3>
+                <div style={{ fontSize: "1.65rem", fontWeight: 800, color: "#059669", letterSpacing: "-0.01em" }}>
+                  ₹{session.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
+                </div>
+                <span style={{ fontSize: "0.72rem", color: "#047857", fontWeight: 600, display: "inline-block", marginTop: "1px" }}>
+                  ● Atomic Ledger Settlement Confirmed
+                </span>
+              </div>
+
+              {/* Professional Receipt Panel */}
+              <div
+                style={{
+                  background: "var(--hover)",
+                  border: "1px dashed var(--line)",
+                  borderRadius: "8px",
+                  padding: "10px 12px",
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                  fontSize: "0.78rem",
+                }}
+              >
+                <div
+                  style={{
+                    textAlign: "center",
+                    fontWeight: 800,
+                    fontSize: "0.86rem",
+                    marginBottom: "6px",
+                    paddingBottom: "4px",
+                    borderBottom: "1px dashed var(--line)",
+                    color: "var(--text)",
+                    letterSpacing: "0.06em",
+                  }}
+                >
+                  FACEPAY OFFICIAL PAYMENT RECEIPT
+                </div>
+
+                <div style={{ display: "grid", gap: "4px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ color: "var(--muted)" }}>Receipt:</span>
+                    <span style={{ fontWeight: 700 }}>
+                      {session.receipt?.receipt_number || "RCP-" + session.id.slice(0, 8).toUpperCase()}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ color: "var(--muted)" }}>Store:</span>
+                    <span style={{ fontWeight: 600 }}>{session.receipt?.merchant_name || "D-Mart - Store 001"}</span>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ color: "var(--muted)" }}>Customer:</span>
+                    <span style={{ fontWeight: 600 }}>{session.customer_name || "Enrolled Customer"}</span>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ color: "var(--muted)" }}>Order Ref:</span>
+                    <span>{orderId}</span>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ color: "var(--muted)" }}>Terminal:</span>
+                    <span>{session.device_id || selectedDeviceId}</span>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ color: "var(--muted)" }}>Modality:</span>
+                    <span style={{ color: "#059669", fontWeight: 700 }}>ArcFace Biometrics (Live Match)</span>
+                  </div>
+
+                  <div
+                    style={{
+                      borderTop: "1px dashed var(--line)",
+                      marginTop: "4px",
+                      paddingTop: "6px",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      fontSize: "1.08rem",
+                      fontWeight: 800,
+                      color: "#059669",
+                    }}
+                  >
+                    <span>TOTAL PAID:</span>
+                    <span>₹{session.amount_rupees.toFixed(2)}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Action Buttons: Print, Download, New Checkout */}
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                <Button variant="outline" onClick={() => window.print()} style={{ height: "36px", borderColor: "var(--line)", fontSize: "0.82rem" }}>
+                  <Printer size={14} />
+                  Print Receipt
+                </Button>
+                <Button variant="outline" onClick={handleDownloadReceipt} style={{ height: "36px", borderColor: "var(--line)", fontSize: "0.82rem" }}>
+                  <Download size={14} />
+                  Download
+                </Button>
+              </div>
+
+              <Button
+                onClick={handleReset}
+                style={{
+                  width: "100%",
+                  height: "42px",
+                  background: "#7c3aed",
+                  color: "#fff",
+                  fontWeight: 700,
+                  fontSize: "0.92rem",
+                  borderRadius: "8px",
+                  boxShadow: "0 3px 10px rgba(124, 58, 237, 0.3)",
+                }}
+              >
+                <Scan size={15} />
+                <span>+ New Checkout</span>
               </Button>
-              <Button onClick={handleReset} style={{ flex: 1 }}>
-                <RotateCcw style={{ width: "1rem", height: "1rem", marginRight: "0.5rem" }} />
-                New Checkout
-              </Button>
             </div>
-          </div>
-        )}
-
-        {/* Failure / Cancelled / Expired */}
-        {session && ["FAILED", "CANCELLED", "EXPIRED"].includes(session.status) && (
-          <div className="card" style={{ padding: "2rem", textAlign: "center", maxWidth: "600px", margin: "0 auto" }}>
-            {session.failure_reason?.includes("UNKNOWN_USER") ? (
-              <>
-                <div
-                  style={{
-                    width: "4rem",
-                    height: "4rem",
-                    borderRadius: "50%",
-                    background: "rgba(245, 158, 11, 0.15)",
-                    color: "#d97706",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    margin: "0 auto 1rem",
-                  }}
-                >
-                  <AlertTriangle style={{ width: "2.5rem", height: "2.5rem" }} />
-                </div>
-                <h3 style={{ fontSize: "1.35rem", fontWeight: 700, color: "#d97706", marginBottom: "0.5rem" }}>
-                  Customer Face Not Recognized
-                </h3>
-                <p style={{ color: "#475569", marginBottom: "1rem", fontSize: "0.95rem" }}>
-                  The presented biometric scan did not match any registered FacePay user account above the required confidence threshold.
-                </p>
-                <div style={{ background: "#fef3c7", border: "1px solid #fde68a", borderRadius: "0.5rem", padding: "0.75rem", fontSize: "0.85rem", color: "#92400e", marginBottom: "1.5rem" }}>
-                  <strong>Security Guard:</strong> No funds have been debited. Ask customer to ensure face is centered within the oval guide, or verify they have registered a FacePay account.
-                </div>
-                <div style={{ display: "flex", gap: "1rem", justifyContent: "center" }}>
-                  <Button onClick={handleRetryScan} style={{ flex: 1 }}>
-                    <RotateCcw style={{ width: "1rem", height: "1rem", marginRight: "0.5rem" }} />
-                    Retry Face Scan (₹{session.amount_rupees.toFixed(2)})
-                  </Button>
-                  <Button variant="outline" onClick={handleReset} style={{ flex: 1 }}>
-                    Cancel Checkout
-                  </Button>
-                </div>
-              </>
-            ) : session.failure_reason?.includes("INSUFFICIENT_FUNDS") ? (
-              <>
-                <div
-                  style={{
-                    width: "4rem",
-                    height: "4rem",
-                    borderRadius: "50%",
-                    background: "rgba(239, 68, 68, 0.15)",
-                    color: "#ef4444",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    margin: "0 auto 1rem",
-                  }}
-                >
-                  <XCircle style={{ width: "2.5rem", height: "2.5rem" }} />
-                </div>
-                <h3 style={{ fontSize: "1.35rem", fontWeight: 700, color: "#ef4444", marginBottom: "0.5rem" }}>
-                  Insufficient Wallet Funds
-                </h3>
-                <p style={{ color: "#475569", marginBottom: "1rem", fontSize: "0.95rem" }}>
-                  {session.customer_name ? `${session.customer_name}'s` : "The customer's"} FacePay wallet has insufficient balance for ₹{session.amount_rupees.toFixed(2)}.
-                </p>
-                <div style={{ background: "#fee2e2", border: "1px solid #fecaca", borderRadius: "0.5rem", padding: "0.75rem", fontSize: "0.85rem", color: "#991b1b", marginBottom: "1.5rem" }}>
-                  <strong>Ledger Check:</strong> Transaction was declined prior to debit. Customer must top-up wallet or choose alternative payment.
-                </div>
-                <div style={{ display: "flex", gap: "1rem", justifyContent: "center" }}>
-                  <Button onClick={handleRetryScan} style={{ flex: 1 }}>
-                    <RotateCcw style={{ width: "1rem", height: "1rem", marginRight: "0.5rem" }} />
-                    Retry Payment
-                  </Button>
-                  <Button variant="outline" onClick={handleReset} style={{ flex: 1 }}>
-                    Start New Checkout
-                  </Button>
-                </div>
-              </>
-            ) : (
-              <>
-                <div
-                  style={{
-                    width: "4rem",
-                    height: "4rem",
-                    borderRadius: "50%",
-                    background: "rgba(239, 68, 68, 0.15)",
-                    color: "#ef4444",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    margin: "0 auto 1rem",
-                  }}
-                >
-                  <XCircle style={{ width: "2.5rem", height: "2.5rem" }} />
-                </div>
-                <h3 style={{ fontSize: "1.25rem", fontWeight: 700, color: "#ef4444", marginBottom: "0.5rem" }}>
-                  Payment {session.status}
-                </h3>
-                <p style={{ color: "#64748b", marginBottom: "1.5rem" }}>
-                  {session.failure_reason || "The biometric checkout session was terminated."}
-                </p>
-                <div style={{ display: "flex", gap: "1rem", justifyContent: "center" }}>
-                  <Button onClick={handleRetryScan} style={{ flex: 1 }}>
-                    <RotateCcw style={{ width: "1rem", height: "1rem", marginRight: "0.5rem" }} />
-                    Retry Face Scan
-                  </Button>
-                  <Button variant="outline" onClick={handleReset} style={{ flex: 1 }}>
-                    Start New Checkout
-                  </Button>
-                </div>
-              </>
-            )}
-          </div>
-        )}
-    </>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }

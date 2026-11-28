@@ -66,9 +66,9 @@ export const nav: Record<Role, NavGroup[]> = {
   ],
   store: [
     {
-      title: "Terminal Operations",
+      title: "Store Management",
       items: [
-        overview,
+        { slug: "dashboard", label: "Overview", icon: LayoutDashboard },
         { slug: "payments", label: "Payment Requests", icon: CreditCard, badge: "POS" },
         { slug: "transactions", label: "Transactions", icon: History },
         { slug: "devices", label: "Terminals & Hardware", icon: ScanLine },
@@ -76,6 +76,7 @@ export const nav: Record<Role, NavGroup[]> = {
         { slug: "refunds", label: "Refunds", icon: RotateCcw },
         { slug: "reports", label: "Reports & Analytics", icon: BarChart3 },
         { slug: "identify", label: "Identify Customer", icon: Scan },
+        { slug: "settings", label: "Settings", icon: Settings },
       ],
     },
   ],
