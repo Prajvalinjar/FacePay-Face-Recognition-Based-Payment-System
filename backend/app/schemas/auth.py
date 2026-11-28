@@ -66,11 +66,14 @@ class SendVerificationRequest(BaseModel):
 
 
 class SendVerificationResponse(BaseModel):
-    sent: bool = True
+    sent: bool
     channel: Literal["email", "phone"]
     destination_masked: str
     expires_in_seconds: int = 600
     dev_otp_preview: Optional[str] = None
+    # Human-readable delivery failure message (populated when sent=False).
+    # Never contains the OTP value.
+    error_message: Optional[str] = None
 
 
 class VerifyContactRequest(BaseModel):

@@ -390,7 +390,7 @@ export const api = {
   adminTransactions: () =>
     request<import("@/types").MerchantTransactionRecord[]>("admin/transactions"),
   sendVerification: (channel: "email" | "phone") =>
-    request<{ sent: boolean; channel: string; destination_masked: string; expires_in_seconds: number; dev_otp_preview?: string | null }>(
+    request<{ sent: boolean; channel: string; destination_masked: string; expires_in_seconds: number; dev_otp_preview?: string | null; error_message?: string | null }>(
       "auth/send-verification",
       "POST",
       { channel },

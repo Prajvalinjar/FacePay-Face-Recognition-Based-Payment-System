@@ -154,6 +154,15 @@ class Settings(BaseSettings):
     FACEPAY_EXPRESS_MAX_AMOUNT_PAISE: int = int(os.getenv("FACEPAY_EXPRESS_MAX_AMOUNT_PAISE", "200000"))  # ₹2,000.00 Express cap
     GATEWAY_ORDER_EXPIRY_MINUTES: int = int(os.getenv("GATEWAY_ORDER_EXPIRY_MINUTES", "15"))
 
+    # Transactional Email (Resend)
+    # Set RESEND_API_KEY and EMAIL_FROM to enable real OTP delivery.
+    # When RESEND_API_KEY is absent and EXPOSE_DEV_OTP=true the OTP is returned
+    # in the API response for local development only; never in production.
+    RESEND_API_KEY: str = Field(default_factory=lambda: os.getenv("RESEND_API_KEY", ""))
+    EMAIL_FROM: str = Field(
+        default_factory=lambda: os.getenv("EMAIL_FROM", "FacePay <noreply@facepay.dev>")
+    )
+
     # Cashfree Payment Gateway (SANDBOX / TEST MODE ONLY — Real-money production disabled)
     CASHFREE_ENV: str = "sandbox" if os.getenv("CASHFREE_ENV", "sandbox").strip().lower() != "sandbox" else os.getenv("CASHFREE_ENV", "sandbox").strip().lower()
     CASHFREE_BASE_URL: str = os.getenv("CASHFREE_BASE_URL", "https://sandbox.cashfree.com/pg")

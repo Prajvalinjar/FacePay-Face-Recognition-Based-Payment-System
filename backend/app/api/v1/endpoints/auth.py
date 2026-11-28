@@ -26,6 +26,8 @@ from backend.app.schemas.auth import (
     SendVerificationRequest, SendVerificationResponse, VerifyContactRequest,
     ConsentAcceptRequest, IdentityProofRequest,
 )
+from backend.app.services import email_service
+from backend.app.services.email_service import EmailDeliveryError
 
 logger = logging.getLogger("facepay.auth")
 
@@ -271,16 +273,32 @@ async def send_verification_code(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Issue a 6-digit short-lived verification code for email or phone."""
+    """Issue a 6-digit short-lived OTP and deliver it via transactional email (or SMS when available)."""
     rate_limiter.check("auth_otp_issue", client_identifier(request, current_user.id), 10, 300)
 
-    destination = current_user.phone if req.channel == "phone" else current_user.email
-    if req.channel == "phone" and not destination:
+    # ------------------------------------------------------------------ #
+    # Channel guard                                                        #
+    # ------------------------------------------------------------------ #
+    if req.channel == "phone":
+        # SMS delivery is not yet implemented — return a truthful error.
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No phone number on file. Add a phone number in your profile or verify via email."
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail=(
+                "SMS delivery is not yet available. "
+                "Please verify your contact using the Email channel."
+            ),
         )
 
+    destination = current_user.email
+    if not destination:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No email address on file.",
+        )
+
+    # ------------------------------------------------------------------ #
+    # Generate and persist OTP (hash only — plaintext never stored)       #
+    # ------------------------------------------------------------------ #
     otp = f"{secrets.randbelow(900000) + 100000}"
     current_user.verification_code_hash = hash_otp_code(otp, current_user.id)
     current_user.verification_code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
@@ -293,15 +311,85 @@ async def send_verification_code(
         resource_id=current_user.id,
         details={"channel": req.channel}
     ))
-    await db.commit()
+    # Flush so the OTP hash is durable before we attempt delivery.
+    # If delivery fails we return an error; the stored code remains valid so
+    # the user can retry without re-generating a new code (which would waste
+    # the existing 10-minute window).
+    await db.flush()
 
-    return SendVerificationResponse(
-        sent=True,
-        channel=req.channel,
-        destination_masked=_mask_destination(destination, req.channel),
-        expires_in_seconds=600,
-        dev_otp_preview=otp if settings.EXPOSE_DEV_OTP else None,
-    )
+    # ------------------------------------------------------------------ #
+    # Email delivery                                                       #
+    # ------------------------------------------------------------------ #
+    dev_otp_preview: str | None = otp if settings.EXPOSE_DEV_OTP else None
+
+    if settings.RESEND_API_KEY:
+        try:
+            await email_service.send_otp(
+                to=destination,
+                otp=otp,
+                user_name=current_user.name or "FacePay User",
+                api_key=settings.RESEND_API_KEY,
+                from_address=settings.EMAIL_FROM,
+            )
+            await db.commit()
+            return SendVerificationResponse(
+                sent=True,
+                channel=req.channel,
+                destination_masked=_mask_destination(destination, req.channel),
+                expires_in_seconds=600,
+                dev_otp_preview=dev_otp_preview,
+            )
+        except EmailDeliveryError as exc:
+            # Delivery failed — roll back OTP so stale state is not persisted.
+            # Existing valid codes are unaffected because we used flush(), not commit().
+            await db.rollback()
+            logger.warning(
+                "OTP email delivery failed for user %s: %s", current_user.id, exc
+            )
+            return SendVerificationResponse(
+                sent=False,
+                channel=req.channel,
+                destination_masked=_mask_destination(destination, req.channel),
+                expires_in_seconds=0,
+                dev_otp_preview=None,  # never expose OTP on failure path
+                error_message=str(exc),
+            )
+    else:
+        # No email provider configured.
+        if settings.EXPOSE_DEV_OTP:
+            # Development-only convenience: commit the OTP and return it in the
+            # response so engineers can test the verification flow locally without
+            # a real email provider.
+            await db.commit()
+            logger.debug(
+                "EXPOSE_DEV_OTP is enabled and RESEND_API_KEY is absent — "
+                "returning OTP in response (development mode only)."
+            )
+            return SendVerificationResponse(
+                sent=True,
+                channel=req.channel,
+                destination_masked=_mask_destination(destination, req.channel),
+                expires_in_seconds=600,
+                dev_otp_preview=dev_otp_preview,
+            )
+        else:
+            # Production with no email provider — refuse and rollback.
+            await db.rollback()
+            logger.error(
+                "OTP requested but RESEND_API_KEY is not configured and EXPOSE_DEV_OTP=false. "
+                "Set RESEND_API_KEY and EMAIL_FROM to enable email delivery."
+            )
+            return SendVerificationResponse(
+                sent=False,
+                channel=req.channel,
+                destination_masked=_mask_destination(destination, req.channel),
+                expires_in_seconds=0,
+                dev_otp_preview=None,
+                error_message=(
+                    "Email delivery is not configured on this server. "
+                    "Please contact the administrator."
+                ),
+            )
 
 
 @router.post("/verify-contact", response_model=PersonResponse)
