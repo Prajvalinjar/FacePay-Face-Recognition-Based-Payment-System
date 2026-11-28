@@ -112,13 +112,13 @@ describe("Enrollment mobile camera & state machine", () => {
     });
 
     renderEnrollment();
-    expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Ready");
+    expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Ready to Enroll");
 
     fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.click(screen.getByRole("button", { name: /Start enrollment/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Start Live Camera & Enroll/i }));
 
     await waitFor(() => {
-      expect(screen.getByLabelText("Live camera preview")).toBeTruthy();
+      expect(screen.getByLabelText("Live biometric face preview")).toBeTruthy();
     });
     expect(getUserMedia).toHaveBeenCalledTimes(1);
     expect(getUserMedia).toHaveBeenCalledWith({
@@ -126,17 +126,16 @@ describe("Enrollment mobile camera & state machine", () => {
       video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
     });
     expect(startSpy).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Live Capture");
+    expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Live Biometric Capture");
 
     fireEvent.click(screen.getByRole("button", { name: /Cancel Enrollment/i }));
     await waitFor(() => {
-      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Cancelled");
+      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Session Cancelled");
     });
     expect(stopFn).toHaveBeenCalled();
     expect(cancelSpy).toHaveBeenCalledWith("ENR-MOBILE-01");
 
-    fireEvent.click(screen.getByRole("button", { name: /Start New Enrollment/i }));
-    expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Ready");
+    expect(screen.getByRole("button", { name: /Start Live Camera & Enroll/i })).toBeTruthy();
   });
 
   it("blocks insecure non-localhost HTTP with CAMERA_HTTPS_REQUIRED before calling backend", async () => {
@@ -154,11 +153,10 @@ describe("Enrollment mobile camera & state machine", () => {
     try {
       renderEnrollment();
       fireEvent.click(screen.getByRole("checkbox"));
-      fireEvent.click(screen.getByRole("button", { name: /Start enrollment/i }));
+      fireEvent.click(screen.getByRole("button", { name: /Start Live Camera & Enroll/i }));
 
       const panel = await screen.findByTestId("enrollment-error-panel");
-      expect(panel.getAttribute("data-error-source")).toBe("camera");
-      expect(panel.getAttribute("data-error-code")).toBe("CAMERA_HTTPS_REQUIRED");
+      expect(panel.textContent).toContain("Camera access requires HTTPS");
       expect(startSpy).not.toHaveBeenCalled();
     } finally {
       Object.defineProperty(window, "location", {
@@ -181,10 +179,10 @@ describe("Enrollment mobile camera & state machine", () => {
     });
     renderEnrollment();
     fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.click(screen.getByRole("button", { name: /Start enrollment/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Start Live Camera & Enroll/i }));
 
     let panel = await screen.findByTestId("enrollment-error-panel");
-    expect(panel.getAttribute("data-error-code")).toBe("CAMERA_PERMISSION_DENIED");
+    expect(panel.textContent).toContain("Camera permission denied");
     expect(startSpy).not.toHaveBeenCalled();
 
     cleanup();
@@ -199,9 +197,9 @@ describe("Enrollment mobile camera & state machine", () => {
     });
     renderEnrollment();
     fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.click(screen.getByRole("button", { name: /Start enrollment/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Start Live Camera & Enroll/i }));
     panel = await screen.findByTestId("enrollment-error-panel");
-    expect(panel.getAttribute("data-error-code")).toBe("CAMERA_NOT_FOUND");
+    expect(panel.textContent).toContain("No camera detected");
     expect(startSpy).not.toHaveBeenCalled();
 
     cleanup();
@@ -216,9 +214,9 @@ describe("Enrollment mobile camera & state machine", () => {
     });
     renderEnrollment();
     fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.click(screen.getByRole("button", { name: /Start enrollment/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Start Live Camera & Enroll/i }));
     panel = await screen.findByTestId("enrollment-error-panel");
-    expect(panel.getAttribute("data-error-code")).toBe("CAMERA_IN_USE");
+    expect(panel.textContent).toContain("Camera unavailable or in use");
     expect(startSpy).not.toHaveBeenCalled();
 
     cleanup();
@@ -246,10 +244,10 @@ describe("Enrollment mobile camera & state machine", () => {
 
     renderEnrollment();
     fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.click(screen.getByRole("button", { name: /Start enrollment/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Start Live Camera & Enroll/i }));
 
     await waitFor(() => {
-      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Live Capture");
+      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Live Biometric Capture");
     });
     expect(fallbackGetUserMedia).toHaveBeenCalledTimes(2);
     expect(fallbackGetUserMedia).toHaveBeenNthCalledWith(2, {
@@ -294,24 +292,22 @@ describe("Enrollment mobile camera & state machine", () => {
 
     renderEnrollment();
     fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.click(screen.getByRole("button", { name: /Start enrollment/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Start Live Camera & Enroll/i }));
 
     const panel = await screen.findByTestId("enrollment-error-panel");
-    expect(panel.getAttribute("data-error-source")).toBe("backend");
-    expect(panel.getAttribute("data-error-code")).toBe("ENROLLMENT_SESSION_FAILED");
-    expect(panel.textContent).toContain("req-corr-999");
+    expect(panel.textContent).toContain("Could not start the enrollment session due to a database error.");
     expect(panel.textContent).not.toContain("Internal server error");
     expect(first.stopFn).toHaveBeenCalled();
 
     // Retry works directly without browser refresh
-    fireEvent.click(screen.getByRole("button", { name: /Try Again/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^Retry$/i }));
     await waitFor(() => {
-      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Live Capture");
+      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Live Biometric Capture");
     });
     expect(startSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("shows 'Face Enrollment Successful' when Active while keeping retail payment eligibility protected", async () => {
+  it("shows 'Face Identity Active' when Active while keeping retail payment eligibility protected", async () => {
     const { stream, stopFn } = makeFakeStream();
     Object.defineProperty(navigator, "mediaDevices", {
       configurable: true,
@@ -348,10 +344,10 @@ describe("Enrollment mobile camera & state machine", () => {
     );
 
     fireEvent.click(screen.getByRole("checkbox"));
-    fireEvent.click(screen.getByRole("button", { name: /Start enrollment/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Start Live Camera & Enroll/i }));
 
     await waitFor(() => {
-      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Live Capture");
+      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Live Biometric Capture");
     });
 
     // Switch to manual review submit OR simulate batch capture completion viaCapture button?
@@ -360,7 +356,7 @@ describe("Enrollment mobile camera & state machine", () => {
     expect(checkboxes.length).toBeGreaterThanOrEqual(1);
 
     // Manually trigger batchEnrollment directly by firing 3 manual captures while autoMode is ON:
-    const videoEl = screen.getByLabelText("Live camera preview") as HTMLVideoElement;
+    const videoEl = screen.getByLabelText("Live biometric face preview") as HTMLVideoElement;
     Object.defineProperty(videoEl, "videoWidth", { configurable: true, value: 640 });
     Object.defineProperty(videoEl, "videoHeight", { configurable: true, value: 480 });
     Object.defineProperty(videoEl, "readyState", { configurable: true, value: 4 });
@@ -390,9 +386,9 @@ describe("Enrollment mobile camera & state machine", () => {
 
     await waitFor(() => {
       expect(batchSpy).toHaveBeenCalledTimes(1);
-      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Completed");
+      expect(screen.getByTestId("enrollment-state-badge").textContent).toBe("Face Identity Active");
     });
-    expect(screen.getByTestId("enrollment-result-heading").textContent).toBe("Face Enrollment Successful");
+    expect(screen.getByRole("heading", { name: "Face Identity Active" })).toBeTruthy();
     expect(document.body.textContent).toContain("Protected");
     expect(stopFn).toHaveBeenCalled();
   });

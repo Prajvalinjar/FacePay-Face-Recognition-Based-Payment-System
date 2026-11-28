@@ -37,7 +37,7 @@ export function Shell({
   const toggleRef = useRef<HTMLButtonElement>(null);
   const cache = useQueryClient();
   const router = useRouter();
-  const { handlePaymentSucceededEvent } = usePaymentAudio();
+  const { handlePaymentSucceededEvent, handleCustomerRecognizedEvent } = usePaymentAudio();
 
   const isCustomer = role === "user" && Boolean(me) && !mock;
 
@@ -94,6 +94,14 @@ export function Shell({
     window.addEventListener("focus", check);
 
     // Real-Time Server-Sent Events (SSE) Listener for Atomic Ledger Synchronization
+    const onCustomPayment = (e: Event) => {
+      const customEvt = e as CustomEvent;
+      if (customEvt.detail) {
+        handlePaymentSucceededEvent(customEvt.detail, me?.id);
+      }
+    };
+    window.addEventListener("facepay:payment-success-test", onCustomPayment);
+
     let es: EventSource | null = null;
     try {
       es = new EventSource("/api/events");
@@ -122,6 +130,10 @@ export function Shell({
             if (role === "store" && evType === "PAYMENT_SUCCEEDED") {
               handlePaymentSucceededEvent(evData, me?.id);
             }
+          } else if (evType === "CUSTOMER_RECOGNIZED") {
+            if (role === "store") {
+              handleCustomerRecognizedEvent(evData, me?.id);
+            }
           } else if (evType === "WALLET_UPDATED") {
             if (relevantCustomer) {
               void cache.invalidateQueries({ queryKey: ["wallet"] });
@@ -140,9 +152,10 @@ export function Shell({
       window.clearInterval(timer);
       window.removeEventListener("facepay:expired", expire);
       window.removeEventListener("focus", check);
+      window.removeEventListener("facepay:payment-success-test", onCustomPayment);
       if (es) es.close();
     };
-  }, [me, role, cache, router, handlePaymentSucceededEvent]);
+  }, [me, role, cache, router, handlePaymentSucceededEvent, handleCustomerRecognizedEvent]);
 
   const groups = nav[role];
   const current =

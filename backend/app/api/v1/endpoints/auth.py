@@ -71,7 +71,7 @@ async def _build_person_response(user: User, db: AsyncSession) -> PersonResponse
         identity_verification_level=getattr(user, "identity_verification_level", "seed_verified"),
         privacy_notice_accepted=bool(getattr(user, "privacy_notice_accepted_at", None) or getattr(user, "identity_verification_level", "") == "seed_verified"),
         payment_eligible=bool(getattr(user, "payment_eligible", True)) and bio_state["canonical_status"] == "ACTIVE",
-        express_checkout_enabled=bool(getattr(user, "express_checkout_enabled", True)) and settings.is_express_checkout_enabled(),
+        express_checkout_enabled=bool(getattr(user, "express_checkout_enabled", False)) and settings.is_express_checkout_enabled(),
         express_max_amount_paise=min(
             settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE,
             int(getattr(user, "express_max_amount_paise", settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE) or settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE),
@@ -469,8 +469,6 @@ async def accept_biometric_consent(
 
     current_user.privacy_notice_version = privacy_notice_version
     current_user.privacy_notice_accepted_at = now
-    if current_user.role == "user":
-        current_user.express_checkout_enabled = True
 
     client_ip = request.client.host if request.client else "unknown"
     ip_hash = hashlib.sha256(f"{settings.SECRET_KEY}:{client_ip}".encode("utf-8")).hexdigest()

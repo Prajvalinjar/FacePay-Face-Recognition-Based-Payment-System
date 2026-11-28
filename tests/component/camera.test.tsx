@@ -15,7 +15,7 @@ it("explains denied camera permission and allows retry", async () => {
     value: { getUserMedia, enumerateDevices: async () => [] },
   });
   render(<PalmCamera mock={false} onCapture={vi.fn()} />);
-  fireEvent.click(screen.getByRole("button", { name: "Start camera" }));
+  fireEvent.click(screen.getByRole("button", { name: "Start Camera" }));
   expect((await screen.findByRole("alert")).textContent).toContain(
     "Camera permission denied",
   );
@@ -55,7 +55,7 @@ it("describes missing hardware", async () => {
     },
   });
   render(<PalmCamera mock={false} onCapture={vi.fn()} />);
-  fireEvent.click(screen.getByText("Start camera"));
+  fireEvent.click(screen.getByText("Start Camera"));
   expect((await screen.findByRole("alert")).textContent).toContain(
     "No camera detected",
   );

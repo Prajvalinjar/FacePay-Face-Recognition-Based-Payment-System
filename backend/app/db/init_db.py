@@ -78,7 +78,7 @@ def ensure_sqlite_columns(sync_conn) -> None:
             ("privacy_notice_version", "TEXT"),
             ("privacy_notice_accepted_at", "DATETIME"),
             ("payment_eligible", "BOOLEAN DEFAULT 1 NOT NULL"),
-            ("express_checkout_enabled", "BOOLEAN DEFAULT 1 NOT NULL"),
+            ("express_checkout_enabled", "BOOLEAN DEFAULT 0 NOT NULL"),
             ("express_max_amount_paise", "INTEGER DEFAULT 200000 NOT NULL"),
             ("verification_code_hash", "TEXT"),
             ("verification_code_expires_at", "DATETIME"),
@@ -132,22 +132,6 @@ def ensure_sqlite_columns(sync_conn) -> None:
     except Exception as e:
         print(f"[!] Index notice (cashfree_topup_orders): {e}")
     try:
-        # Ensure existing active customer accounts inherit Express default unless explicitly opted out
-        sync_conn.exec_driver_sql(
-            """
-            UPDATE users
-            SET express_checkout_enabled = 1
-            WHERE role = 'user'
-              AND status = 'active'
-              AND express_checkout_enabled = 0
-              AND NOT EXISTS (
-                SELECT 1
-                FROM audit_logs
-                WHERE audit_logs.resource_id = users.id
-                  AND audit_logs.action = 'user.express_preference_updated'
-              )
-            """
-        )
         sync_conn.exec_driver_sql(
             "UPDATE users SET express_max_amount_paise = 200000 "
             "WHERE express_max_amount_paise IS NULL OR express_max_amount_paise <= 0"

@@ -21,8 +21,8 @@ This document covers safe promotion of DemoMart POS (`/demo-pos`), FacePay Expre
   - `healthcheckPath: /health`
 - Required production variables in **Railway → Production Service → Variables**:
   - `DATABASE_URL=<production Supabase pooler URL>` (`?sslmode=require`, same Supabase database containing existing customer registrations, enrolled face templates, stores, devices, and simulated wallets)
-  - `FRONTEND_URL=https://<production-vercel-domain>`
-  - `ALLOWED_ORIGINS=https://<production-vercel-domain>`
+  - `FRONTEND_URL=https://<production-vercel-domain>` (no trailing slash)
+  - `ALLOWED_ORIGINS=https://<production-vercel-domain>,https://<custom-domain-if-any>` (comma-separated URLs with **no trailing slashes**; optionally set `ALLOWED_ORIGIN_REGEX` only for scoped preview deployments)
   - `FACEPAY_ENV=production`
   - `COOKIE_SECURE=true`
   - `EXPOSE_DEV_OTP=false` (never expose OTPs in API responses or logs)
@@ -61,7 +61,7 @@ Production Supabase is ahead of initial schema (`04ab43da23e7` .. `e7b9a4c2d801`
      - `role = 'user' AND status = 'active'`
      - `payment_eligible = TRUE AND identity_verified = TRUE`
      - Have at least one `Active` `BiometricTemplate`
-     - Have valid, unrevoked consent (`privacy_notice_accepted_at IS NOT NULL`, active unrevoked `BiometricConsentRecord`, or `identity_verification_level = 'seed_verified'`)
+     - Have an explicit, unrevoked Express-specific `BiometricConsentRecord` (`purpose IN ('pos_kiosk_express_consent', 'facepay_express_opt_in')` with `consent_given = TRUE AND revoked_at IS NULL`); mobile enrollment consent (`mobile_self_enrollment`) or general privacy notice alone NEVER enables Express
      - Latest consent record is NOT revoked
      - No prior `user.express_preference_updated` audit opt-out
    - Normalizes `express_max_amount_paise = 200000` where `NULL` or `<= 0`.

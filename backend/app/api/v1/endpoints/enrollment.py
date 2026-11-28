@@ -1124,7 +1124,7 @@ async def get_my_biometric_status(
         "retention_expires_at": tmpl.retention_expires_at.isoformat() if (tmpl and tmpl.retention_expires_at) else None,
         "created_at": tmpl.created_at.isoformat() if tmpl else None,
         "payment_eligible": bool(current_user.payment_eligible) and state["canonical_status"] == "ACTIVE",
-        "express_checkout_enabled": bool(getattr(current_user, "express_checkout_enabled", True)) and settings.is_express_checkout_enabled(),
+        "express_checkout_enabled": bool(getattr(current_user, "express_checkout_enabled", False)) and settings.is_express_checkout_enabled(),
         "express_max_amount_paise": min(
             settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE,
             int(getattr(current_user, "express_max_amount_paise", settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE) or settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE),
@@ -1148,6 +1148,7 @@ class ExpressPreferencesRequest(BaseModel):
 @router.patch("/biometrics/express-preferences")
 async def update_express_preferences(
     req: ExpressPreferencesRequest,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1191,8 +1192,37 @@ async def update_express_preferences(
             },
         )
 
+    now = datetime.now(timezone.utc)
+    client_ip = request.client.host if request.client else "unknown"
+    ip_hash = hashlib.sha256(f"{settings.SECRET_KEY}:{client_ip}".encode("utf-8")).hexdigest()
+    ua = (request.headers.get("user-agent") or "")[:255]
+
     current_user.express_checkout_enabled = bool(req.enabled)
     current_user.express_max_amount_paise = next_limit
+    if req.enabled:
+        db.add(
+            BiometricConsentRecord(
+                user_id=current_user.id,
+                consent_given=True,
+                consent_version="facepay_express_v1.0",
+                privacy_notice_version=current_user.privacy_notice_version or "facepay_privacy_v1.0",
+                purpose="facepay_express_opt_in",
+                client_channel="user_preferences",
+                ip_hash=ip_hash,
+                user_agent=ua,
+                accepted_at=now,
+            )
+        )
+    else:
+        await db.execute(
+            update(BiometricConsentRecord)
+            .where(
+                BiometricConsentRecord.user_id == current_user.id,
+                BiometricConsentRecord.purpose.in_(("pos_kiosk_express_consent", "facepay_express_opt_in")),
+                BiometricConsentRecord.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
     db.add(
         AuditLog(
             actor_id=current_user.id,

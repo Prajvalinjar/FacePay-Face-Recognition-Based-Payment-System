@@ -15,6 +15,7 @@ from backend.app.api.v1.endpoints.merchant import _is_postgres
 from backend.app.core.rate_limit import rate_limiter
 from backend.app.core.security import hash_password
 from backend.app.db.models import (
+    BiometricConsentRecord,
     BiometricTemplate,
     Device,
     LedgerEntry,
@@ -61,6 +62,7 @@ async def _seed_pg_env(sfx: str, *, customer_balance_paise: int = 50_000):
             email_verified=True,
             phone_verified=True,
             payment_eligible=True,
+            express_checkout_enabled=True,
         )
         store = Store(id=f"PG-S-{sfx}", name="DemoMart PG Store", owner_id=m.id, status="active")
         dev = Device(id=f"PG-D-{sfx}", store_id=store.id, name="PG Counter 1", status="active")
@@ -82,7 +84,15 @@ async def _seed_pg_env(sfx: str, *, customer_balance_paise: int = 50_000):
             model_version="insightface_buffalo_s_mbf_v1",
             preprocessing_version="insightface_5pt_align_112_v1",
         )
-        db.add_all([m, c, store, dev, mw, cw, tpl])
+        consent = BiometricConsentRecord(
+            user_id=c.id,
+            consent_given=True,
+            consent_version="facepay_express_v1.0",
+            privacy_notice_version="facepay_privacy_v1.0",
+            purpose="facepay_express_opt_in",
+            client_channel="user_preferences",
+        )
+        db.add_all([m, c, store, dev, mw, cw, tpl, consent])
         await db.commit()
     return {
         "m_id": m.id,

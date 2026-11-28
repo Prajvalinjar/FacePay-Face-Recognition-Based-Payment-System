@@ -304,7 +304,6 @@ async def decide_biometric_review(
         tmpl.review_reason = note_text or "Verified and approved by administrator."
         if user:
             user.payment_eligible = True
-            user.express_checkout_enabled = True
             if user.identity_verification_level in ("none", "self_id_proofed"):
                 user.identity_verification_level = "admin_approved"
                 user.identity_verified = True

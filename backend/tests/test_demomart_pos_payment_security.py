@@ -70,6 +70,7 @@ async def _seed_two_merchants_and_two_customers(suffix: str):
             email_verified=True,
             identity_verified=True,
             payment_eligible=True,
+            express_checkout_enabled=True,
         )
         c2 = User(
             id=f"USR-C2-{suffix}",
@@ -81,6 +82,7 @@ async def _seed_two_merchants_and_two_customers(suffix: str):
             email_verified=True,
             identity_verified=True,
             payment_eligible=True,
+            express_checkout_enabled=True,
         )
         s1 = Store(id=f"STR-A-{suffix}", name="DemoMart Alpha", owner_id=m1.id, status="Active")
         s2 = Store(id=f"STR-B-{suffix}", name="Beta Retail", owner_id=m2.id, status="Active")
@@ -96,10 +98,27 @@ async def _seed_two_merchants_and_two_customers(suffix: str):
         w_c1 = Wallet(id=f"WLT-C1-{suffix}", user_id=c1.id, balance_paise=100_000, wallet_type="customer", status="active")  # ₹1,000
         w_c2 = Wallet(id=f"WLT-C2-{suffix}", user_id=c2.id, balance_paise=50_000, wallet_type="customer", status="active")  # ₹500
 
+        from backend.app.db.models.biometric import BiometricConsentRecord
         t1 = BiometricTemplate(id=f"TPL-C1-{suffix}", user_id=c1.id, template_data="enc-c1", status="Active")
         t2 = BiometricTemplate(id=f"TPL-C2-{suffix}", user_id=c2.id, template_data="enc-c2", status="Active")
+        con1 = BiometricConsentRecord(
+            user_id=c1.id,
+            consent_given=True,
+            consent_version="facepay_express_v1.0",
+            privacy_notice_version="facepay_privacy_v1.0",
+            purpose="facepay_express_opt_in",
+            client_channel="user_preferences",
+        )
+        con2 = BiometricConsentRecord(
+            user_id=c2.id,
+            consent_given=True,
+            consent_version="facepay_express_v1.0",
+            privacy_notice_version="facepay_privacy_v1.0",
+            purpose="facepay_express_opt_in",
+            client_channel="user_preferences",
+        )
 
-        db.add_all([m1, m2, c1, c2, s1, s2, s_susp, d1, d2, d_inact, d_store_susp, w_m1, w_m2, w_c1, w_c2, t1, t2])
+        db.add_all([m1, m2, c1, c2, s1, s2, s_susp, d1, d2, d_inact, d_store_susp, w_m1, w_m2, w_c1, w_c2, t1, t2, con1, con2])
         await db.commit()
     return {
         "m1_id": f"USR-M1-{suffix}",
@@ -1144,6 +1163,19 @@ async def test_facepay_express_opt_in_limits_spoof_replay_rotation_and_settlemen
                 "geometry": {"yaw_norm": 0.0, "pitch_norm": 0.5, "pitch_ratio": 1.0, "roll_degrees": 0.0},
             },
         )
+        # Enrollment consent (mobile_self_enrollment) must NOT silently enable FacePay Express!
+        async with AsyncClient(transport=transport, base_url="http://test") as nc_client:
+            assert (
+                await nc_client.post("/auth/login", json={"email": f"nc.{sfx}@facepay.local", "password": "CustomerNc#2026"})
+            ).status_code == 200
+            enroll_cons = await nc_client.post(
+                "/auth/consent",
+                json={"consent_given": True, "purpose": "mobile_self_enrollment", "client_channel": "mobile_browser"},
+            )
+            assert enroll_cons.status_code == 200
+            me_nc = (await nc_client.get("/auth/session")).json()
+            assert me_nc["express_checkout_enabled"] is False
+
         co_nc = (
             await m_client.post("/merchant/pos/invoices", json={"device_id": env["d1_id"], "items": [{"sku": "DM-103", "quantity": 1}]})
         ).json()
@@ -1190,8 +1222,11 @@ async def test_facepay_express_opt_in_limits_spoof_replay_rotation_and_settlemen
         assert cons_data["express_challenge_nonce"]
         async with AsyncSessionLocal() as db:
             assert (await db.get(Wallet, f"WLT-NC-{sfx}")).balance_paise == 40_000  # Zero debit on consent!
-            rec = (await db.execute(select(BiometricConsentRecord).where(BiometricConsentRecord.user_id == f"USR-NC-{sfx}"))).scalar_one_or_none()
-            assert rec is not None and rec.consent_given is True and rec.purpose == "pos_kiosk_express_consent"
+            recs = (
+                await db.execute(select(BiometricConsentRecord).where(BiometricConsentRecord.user_id == f"USR-NC-{sfx}"))
+            ).scalars().all()
+            purposes = {r.purpose for r in recs if r.consent_given and r.revoked_at is None}
+            assert purposes == {"mobile_self_enrollment", "pos_kiosk_express_consent"}
         assert (await m_client.post(f"/merchant/payments/{co_nc['payment_session']['id']}/cancel")).status_code == 200
 
         # Restore identify mock to Customer One (c1)

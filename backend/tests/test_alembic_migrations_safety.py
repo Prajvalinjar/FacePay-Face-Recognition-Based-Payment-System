@@ -127,20 +127,56 @@ def test_alembic_express_migration_enforces_consent_and_eligibility_safeguards(t
                     {"tid": tid, "uid": uid, "now": now},
                 )
 
-            # A: Fully eligible + active template + privacy_notice_accepted_at -> SHOULD enable
+            # A: Fully eligible + active template + EXPLICIT Express consent -> SHOULD enable
             _ins_user(f"U-OK-{sfx}", f"ok.{sfx}@t.test", elig=True, ident=True, pna=now)
             _ins_tpl(f"T-OK-{sfx}", f"U-OK-{sfx}")
+            conn.execute(
+                text(
+                    "INSERT INTO biometric_consent_records "
+                    "(id, user_id, consent_given, consent_version, privacy_notice_version, purpose, client_channel, accepted_at, revoked_at) "
+                    "VALUES (:cid, :uid, :cg, 'v1', 'v1', 'pos_kiosk_express_consent', 'pos_terminal', :now, NULL)"
+                ),
+                {"cid": f"C-OK-{sfx}", "uid": f"U-OK-{sfx}", "cg": True, "now": now},
+            )
 
-            # B: Active + eligible + template, NO consent -> MUST stay FALSE
+            # B: Active + eligible + template, ONLY mobile enrollment consent (NOT Express consent) -> MUST stay FALSE
+            _ins_user(f"U-ENROLLONLY-{sfx}", f"eo.{sfx}@t.test", elig=True, ident=True, pna=now)
+            _ins_tpl(f"T-EO-{sfx}", f"U-ENROLLONLY-{sfx}")
+            conn.execute(
+                text(
+                    "INSERT INTO biometric_consent_records "
+                    "(id, user_id, consent_given, consent_version, privacy_notice_version, purpose, client_channel, accepted_at, revoked_at) "
+                    "VALUES (:cid, :uid, :cg, 'v1', 'v1', 'mobile_self_enrollment', 'mobile_browser', :now, NULL)"
+                ),
+                {"cid": f"C-EO-{sfx}", "uid": f"U-ENROLLONLY-{sfx}", "cg": True, "now": now},
+            )
+
+            # B2: Active + eligible + template, NO consent -> MUST stay FALSE
             _ins_user(f"U-NOCONSENT-{sfx}", f"nc.{sfx}@t.test", elig=True, ident=True, lvl="self_id_proofed", pna=None)
             _ins_tpl(f"T-NC-{sfx}", f"U-NOCONSENT-{sfx}")
 
-            # C: Active + consented + template, payment_eligible=FALSE -> MUST stay FALSE
+            # C: Active + Express consent + template, payment_eligible=FALSE -> MUST stay FALSE
             _ins_user(f"U-NOTELIG-{sfx}", f"ne.{sfx}@t.test", elig=False, ident=True, pna=now)
             _ins_tpl(f"T-NE-{sfx}", f"U-NOTELIG-{sfx}")
+            conn.execute(
+                text(
+                    "INSERT INTO biometric_consent_records "
+                    "(id, user_id, consent_given, consent_version, privacy_notice_version, purpose, client_channel, accepted_at, revoked_at) "
+                    "VALUES (:cid, :uid, :cg, 'v1', 'v1', 'facepay_express_opt_in', 'user_preferences', :now, NULL)"
+                ),
+                {"cid": f"C-NE-{sfx}", "uid": f"U-NOTELIG-{sfx}", "cg": True, "now": now},
+            )
 
-            # D: Active + consented + eligible, NO active biometric template -> MUST stay FALSE
+            # D: Active + Express consent + eligible, NO active biometric template -> MUST stay FALSE
             _ins_user(f"U-NOTPL-{sfx}", f"nt.{sfx}@t.test", elig=True, ident=True, pna=now)
+            conn.execute(
+                text(
+                    "INSERT INTO biometric_consent_records "
+                    "(id, user_id, consent_given, consent_version, privacy_notice_version, purpose, client_channel, accepted_at, revoked_at) "
+                    "VALUES (:cid, :uid, :cg, 'v1', 'v1', 'facepay_express_opt_in', 'user_preferences', :now, NULL)"
+                ),
+                {"cid": f"C-NT-{sfx}", "uid": f"U-NOTPL-{sfx}", "cg": True, "now": now},
+            )
 
             # E: Active + eligible + template, latest consent REVOKED -> MUST stay FALSE
             _ins_user(f"U-REV-{sfx}", f"rv.{sfx}@t.test", elig=True, ident=True, pna=now)
@@ -149,7 +185,7 @@ def test_alembic_express_migration_enforces_consent_and_eligibility_safeguards(t
                 text(
                     "INSERT INTO biometric_consent_records "
                     "(id, user_id, consent_given, consent_version, privacy_notice_version, purpose, client_channel, accepted_at, revoked_at) "
-                    "VALUES (:cid, :uid, :cg, 'v1', 'v1', 'enroll', 'mobile', :now, :rev)"
+                    "VALUES (:cid, :uid, :cg, 'v1', 'v1', 'pos_kiosk_express_consent', 'pos_terminal', :now, :rev)"
                 ),
                 {"cid": f"C-RV-{sfx}", "uid": f"U-REV-{sfx}", "cg": True, "now": now, "rev": now},
             )
@@ -157,6 +193,14 @@ def test_alembic_express_migration_enforces_consent_and_eligibility_safeguards(t
             # F: Opted-out user via audit_logs -> MUST stay FALSE
             _ins_user(f"U-OPTOUT-{sfx}", f"oo.{sfx}@t.test", elig=True, ident=True, pna=now)
             _ins_tpl(f"T-OO-{sfx}", f"U-OPTOUT-{sfx}")
+            conn.execute(
+                text(
+                    "INSERT INTO biometric_consent_records "
+                    "(id, user_id, consent_given, consent_version, privacy_notice_version, purpose, client_channel, accepted_at, revoked_at) "
+                    "VALUES (:cid, :uid, :cg, 'v1', 'v1', 'pos_kiosk_express_consent', 'pos_terminal', :now, NULL)"
+                ),
+                {"cid": f"C-OO-{sfx}", "uid": f"U-OPTOUT-{sfx}", "cg": True, "now": now},
+            )
             conn.execute(
                 text(
                     "INSERT INTO audit_logs (id, actor_id, action, resource_type, resource_id, details, created_at) "
@@ -175,6 +219,7 @@ def test_alembic_express_migration_enforces_consent_and_eligibility_safeguards(t
                 ).fetchall()
             )
             assert bool(rows[f"U-OK-{sfx}"]) is True
+            assert bool(rows[f"U-ENROLLONLY-{sfx}"]) is False
             assert bool(rows[f"U-NOCONSENT-{sfx}"]) is False
             assert bool(rows[f"U-NOTELIG-{sfx}"]) is False
             assert bool(rows[f"U-NOTPL-{sfx}"]) is False

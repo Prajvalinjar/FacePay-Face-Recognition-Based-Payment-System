@@ -419,8 +419,8 @@ async def test_dev_mode_no_api_key_exposes_otp(monkeypatch):
     from backend.app.core.deps import get_current_user
     import backend.app.core.config as _cfg
 
-    _cfg.settings.RESEND_API_KEY = ""
-    _cfg.settings.EXPOSE_DEV_OTP = True
+    monkeypatch.setattr(_cfg.settings, "RESEND_API_KEY", "")
+    monkeypatch.setattr(_cfg.settings, "EXPOSE_DEV_OTP", True)
 
     app = FastAPI()
     app.include_router(auth_router)
@@ -460,8 +460,8 @@ async def test_production_no_api_key_returns_sent_false(monkeypatch):
         await db.refresh(user)
 
     import backend.app.core.config as _cfg
-    _cfg.settings.RESEND_API_KEY = ""
-    _cfg.settings.EXPOSE_DEV_OTP = False
+    monkeypatch.setattr(_cfg.settings, "RESEND_API_KEY", "")
+    monkeypatch.setattr(_cfg.settings, "EXPOSE_DEV_OTP", False)
 
     from fastapi import FastAPI
     from backend.app.api.v1.endpoints.auth import router as auth_router

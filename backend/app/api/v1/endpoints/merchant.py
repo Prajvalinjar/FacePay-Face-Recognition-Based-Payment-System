@@ -206,17 +206,32 @@ def _assert_session_participant(
     )
 
 
-async def _has_valid_biometric_payment_consent(
+EXPRESS_CONSENT_PURPOSES = ("pos_kiosk_express_consent", "facepay_express_opt_in")
+
+
+async def _resolve_express_consent_state(
     customer_user: Optional[User],
     db: AsyncSession,
-) -> bool:
+) -> Tuple[bool, bool]:
     """
-    Verify genuine, non-revoked biometric/payment consent without silently enrolling users.
-    Accepts an active unrevoked BiometricConsentRecord, explicit privacy_notice_accepted_at,
-    or seeded baseline demo accounts (when no consent record was later revoked).
+    Verify Express-specific, unrevoked customer consent without silently opting in users
+    who only accepted general privacy/biometric enrollment terms.
+    Returns (has_express_consent, has_explicit_opt_out).
     """
     if not customer_user:
-        return False
+        return False, False
+
+    express_rec = (
+        await db.execute(
+            select(BiometricConsentRecord)
+            .where(
+                BiometricConsentRecord.user_id == customer_user.id,
+                BiometricConsentRecord.purpose.in_(EXPRESS_CONSENT_PURPOSES),
+            )
+            .order_by(BiometricConsentRecord.accepted_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
     latest_rec = (
         await db.execute(
             select(BiometricConsentRecord)
@@ -225,15 +240,39 @@ async def _has_valid_biometric_payment_consent(
             .limit(1)
         )
     ).scalar_one_or_none()
-    if latest_rec is not None:
-        if latest_rec.revoked_at is not None or not bool(latest_rec.consent_given):
-            return False
-        return True
-    if getattr(customer_user, "privacy_notice_accepted_at", None) is not None:
-        return True
-    if getattr(customer_user, "identity_verification_level", None) == "seed_verified":
-        return True
-    return False
+
+    pref_opt_out = (
+        not bool(getattr(customer_user, "express_checkout_enabled", False))
+        and (
+            await db.execute(
+                select(AuditLog.id)
+                .where(
+                    AuditLog.resource_id == customer_user.id,
+                    AuditLog.action == "user.express_preference_updated",
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        is not None
+    )
+
+    if latest_rec is not None and (latest_rec.revoked_at is not None or not bool(latest_rec.consent_given)):
+        return False, pref_opt_out
+
+    has_express_consent = bool(
+        express_rec is not None
+        and express_rec.revoked_at is None
+        and bool(express_rec.consent_given)
+    )
+    return has_express_consent, pref_opt_out
+
+
+async def _has_valid_biometric_payment_consent(
+    customer_user: Optional[User],
+    db: AsyncSession,
+) -> bool:
+    has_express_consent, _ = await _resolve_express_consent_state(customer_user, db)
+    return has_express_consent
 
 
 def _resolve_express_eligibility(
@@ -241,6 +280,7 @@ def _resolve_express_eligibility(
     customer_user: Optional[User],
     *,
     has_consent: bool = True,
+    has_explicit_opt_out: bool = False,
 ) -> Tuple[bool, Optional[str], int]:
     """Determine if a matched payment session qualifies for capped mobile-free FacePay Express."""
     sys_cap = settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE
@@ -251,9 +291,11 @@ def _resolve_express_eligibility(
         return False, "EXPRESS_DISABLED_IN_CONFIG", effective_cap
     if not customer_user or customer_user.status != "active" or not bool(getattr(customer_user, "payment_eligible", False)):
         return False, "BIOMETRIC_PAYMENT_NOT_ELIGIBLE", effective_cap
+    if has_explicit_opt_out:
+        return False, "EXPRESS_OPT_IN_REQUIRED", effective_cap
     if not has_consent:
         return False, "EXPRESS_CONSENT_REQUIRED", effective_cap
-    if not bool(getattr(customer_user, "express_checkout_enabled", True)):
+    if not bool(getattr(customer_user, "express_checkout_enabled", False)):
         return False, "EXPRESS_OPT_IN_REQUIRED", effective_cap
     if payment.amount_paise > effective_cap:
         return False, "EXPRESS_AMOUNT_LIMIT_EXCEEDED", effective_cap
@@ -301,8 +343,13 @@ async def _build_payment_response(
     express_exp_iso: Optional[str] = None
 
     if payment.customer_user_id:
-        has_consent = await _has_valid_biometric_payment_consent(cust_user, db)
-        elig, reason, cap = _resolve_express_eligibility(payment, cust_user, has_consent=has_consent)
+        has_consent, has_opt_out = await _resolve_express_consent_state(cust_user, db)
+        elig, reason, cap = _resolve_express_eligibility(
+            payment,
+            cust_user,
+            has_consent=has_consent,
+            has_explicit_opt_out=has_opt_out,
+        )
         express_eligible = elig and bool(payment.express_challenge_nonce)
         express_consent_req = (
             payment.status == "AWAITING_AUTHORIZATION"
@@ -991,26 +1038,37 @@ async def _settle_payment_atomically(
 
     latest_settled = await db.get(PaymentSession, session_id)
     await db.refresh(latest_settled)
-    await event_bus.publish(
-        "PAYMENT_SUCCEEDED",
-        {
-            "event_id": f"EVT-PAY-{uuid.uuid4().hex[:10].upper()}",
-            "payment_id": session_id,
-            "transaction_id": ledger_tx.id,
-            "order_id": payment_pos_invoice_id or session_id,
-            "customer_id": customer_id,
-            "customer_name": customer_name,
-            "merchant_id": payment_merchant_id,
-            "amount_paise": payment_amount_paise,
-            "amount_rupees": payment_amount_paise / 100.0,
-            "receipt_number": receipt_num,
-            "store_name": store_name,
-            "pos_invoice_id": payment_pos_invoice_id,
-            "status": "SUCCEEDED",
-            "currency": "INR",
-            "timestamp": now.isoformat(),
-        },
-    )
+    evt_id = f"EVT-PAY-{uuid.uuid4().hex[:10].upper()}"
+    pay_event = {
+        "eventType": "payment.succeeded",
+        "type": "PAYMENT_SUCCEEDED",
+        "event_type": "PAYMENT_SUCCEEDED",
+        "eventId": evt_id,
+        "event_id": evt_id,
+        "payment_id": session_id,
+        "transactionId": ledger_tx.id,
+        "transaction_id": ledger_tx.id,
+        "orderId": payment_pos_invoice_id or session_id,
+        "order_id": payment_pos_invoice_id or session_id,
+        "customerId": customer_id,
+        "customer_id": customer_id,
+        "merchantId": payment_merchant_id,
+        "merchant_id": payment_merchant_id,
+        "amountMinor": payment_amount_paise,
+        "amount_paise": payment_amount_paise,
+        "amount": payment_amount_paise / 100.0,
+        "amount_rupees": payment_amount_paise / 100.0,
+        "receipt_number": receipt_num,
+        "store_name": store_name,
+        "pos_invoice_id": payment_pos_invoice_id,
+        "status": "SUCCEEDED",
+        "currency": "INR",
+        "timestamp": now.isoformat(),
+    }
+    if customer_name and customer_name != "Customer":
+        pay_event["customerName"] = customer_name
+        pay_event["customer_name"] = customer_name
+    await event_bus.publish("PAYMENT_SUCCEEDED", pay_event)
     return await _build_payment_response(latest_settled, db)
 
 
@@ -1694,11 +1752,12 @@ async def scan_customer_face(
     payment.capture_auth_token = secrets.token_urlsafe(32)
     payment.auth_token_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=180))
 
-    has_consent = await _has_valid_biometric_payment_consent(customer_user, db)
+    has_consent, has_opt_out = await _resolve_express_consent_state(customer_user, db)
     express_allowed, express_reason, express_cap = _resolve_express_eligibility(
         payment,
         customer_user,
         has_consent=has_consent,
+        has_explicit_opt_out=has_opt_out,
     )
     if express_allowed:
         payment.express_challenge_type = secrets.choice(EXPRESS_CHALLENGE_TYPES)
@@ -1751,6 +1810,26 @@ async def scan_customer_face(
             "expires_at": ensure_utc(payment.expires_at).isoformat(),
         },
     )
+
+    recog_evt_id = f"EVT-REC-{uuid.uuid4().hex[:10].upper()}"
+    recog_payload = {
+        "eventType": "customer.recognized",
+        "type": "CUSTOMER_RECOGNIZED",
+        "event_type": "CUSTOMER_RECOGNIZED",
+        "eventId": recog_evt_id,
+        "event_id": recog_evt_id,
+        "sessionId": payment.id,
+        "session_id": payment.id,
+        "merchantId": payment.merchant_user_id,
+        "merchant_id": payment.merchant_user_id,
+        "customerId": customer_id,
+        "customer_id": customer_id,
+        "timestamp": now.isoformat(),
+    }
+    if customer_name and customer_name != "Customer":
+        recog_payload["customerName"] = customer_name
+        recog_payload["customer_name"] = customer_name
+    await event_bus.publish("CUSTOMER_RECOGNIZED", recog_payload)
 
     return await _build_payment_response(
         payment,
@@ -2307,11 +2386,12 @@ async def express_authorize_payment(
 
     cust_id_val = payment.customer_user_id
     customer_user = await db.get(User, cust_id_val)
-    has_consent = await _has_valid_biometric_payment_consent(customer_user, db)
+    has_consent, has_opt_out = await _resolve_express_consent_state(customer_user, db)
     express_allowed, express_reason, effective_cap = _resolve_express_eligibility(
         payment,
         customer_user,
         has_consent=has_consent,
+        has_explicit_opt_out=has_opt_out,
     )
     if not express_allowed:
         db.add(

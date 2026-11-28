@@ -26,13 +26,13 @@ def upgrade() -> None:
             server_default=sa.false(),
         )
 
-    # Backfill Express opt-in ONLY for existing active customers who ALREADY meet
-    # all eligibility and consent safeguards:
+    # Backfill Express opt-in ONLY for existing active customers who ALREADY have:
     #   1. role = 'user' and status = 'active'
     #   2. payment_eligible = TRUE and identity_verified = TRUE
-    #   3. Have at least one Active biometric template
-    #   4. Have explicit unrevoked biometric consent (privacy_notice_accepted_at,
-    #      active BiometricConsentRecord, or explicitly seeded demo user)
+    #   3. At least one Active biometric template
+    #   4. An explicit, unrevoked Express-specific BiometricConsentRecord
+    #      (purpose IN ('pos_kiosk_express_consent', 'facepay_express_opt_in'))
+    #      — mobile enrollment consent or general privacy notice alone NEVER opts in users
     #   5. Have NOT explicitly updated/opted out via user.express_preference_updated
     #   6. Latest consent record is NOT revoked
     op.execute(
@@ -51,16 +51,13 @@ def upgrade() -> None:
                 WHERE bt.user_id = users.id
                   AND bt.status = 'Active'
               )
-              AND (
-                users.privacy_notice_accepted_at IS NOT NULL
-                OR users.identity_verification_level = 'seed_verified'
-                OR EXISTS (
-                  SELECT 1
-                  FROM biometric_consent_records bcr
-                  WHERE bcr.user_id = users.id
-                    AND bcr.consent_given = TRUE
-                    AND bcr.revoked_at IS NULL
-                )
+              AND EXISTS (
+                SELECT 1
+                FROM biometric_consent_records bcr
+                WHERE bcr.user_id = users.id
+                  AND bcr.consent_given = TRUE
+                  AND bcr.revoked_at IS NULL
+                  AND bcr.purpose IN ('pos_kiosk_express_consent', 'facepay_express_opt_in')
               )
               AND NOT EXISTS (
                 SELECT 1
