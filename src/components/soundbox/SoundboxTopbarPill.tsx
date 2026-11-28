@@ -4,21 +4,21 @@ import { Volume2, VolumeX, Sparkles } from "lucide-react";
 import { usePaymentAudio } from "@/context/payment-audio-context";
 
 export function SoundboxTopbarPill() {
-  const { soundEnabled, audioUnlocked, volume, enableSound, setSettingsOpen } =
+  const { soundEnabled, audioUnlocked, speechState, volume, enableSound, setSettingsOpen } =
     usePaymentAudio();
 
-  if (!soundEnabled || !audioUnlocked) {
+  if (!soundEnabled || speechState === "needs_activation") {
     return (
       <button
         onClick={() => void enableSound()}
-        title="Click once to unlock laptop speaker audio for automatic payment announcements"
+        title="Click once to unlock laptop built-in speaker audio and voice announcements"
         style={{
           display: "inline-flex",
           alignItems: "center",
           gap: "7px",
           height: "36px",
           padding: "0 14px",
-          backgroundColor: "#7c3aed",
+          backgroundColor: "#0d9488",
           color: "#ffffff",
           border: "none",
           borderRadius: "8px",
@@ -26,7 +26,7 @@ export function SoundboxTopbarPill() {
           fontWeight: 700,
           cursor: "pointer",
           letterSpacing: "0.02em",
-          boxShadow: "0 2px 8px rgba(124, 58, 237, 0.35)",
+          boxShadow: "0 2px 8px rgba(13, 148, 136, 0.35)",
           transition: "all 0.15s ease",
           boxSizing: "border-box",
           whiteSpace: "nowrap",

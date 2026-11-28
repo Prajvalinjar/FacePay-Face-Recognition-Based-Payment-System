@@ -444,22 +444,36 @@ async def transfer_money(
         store_res = await db.execute(select(Store).where(Store.merchant_user_id == recipient.id))
         st = store_res.scalar_one_or_none()
         s_name = st.name if st else (recipient.workspace or recipient.name)
-        await event_bus.publish("PAYMENT_SUCCEEDED", {
-            "event_id": f"EVT-P2P-{uuid.uuid4().hex[:10].upper()}",
+        p2p_evt_id = f"EVT-P2P-{uuid.uuid4().hex[:10].upper()}"
+        p2p_event = {
+            "eventType": "payment.succeeded",
+            "type": "PAYMENT_SUCCEEDED",
+            "event_type": "PAYMENT_SUCCEEDED",
+            "eventId": p2p_evt_id,
+            "event_id": p2p_evt_id,
             "payment_id": tx.id,
+            "transactionId": tx.id,
             "transaction_id": tx.id,
+            "orderId": tx.id,
             "order_id": tx.id,
+            "customerId": current_user.id,
             "customer_id": current_user.id,
-            "customer_name": current_user.name,
+            "merchantId": recipient.id,
             "merchant_id": recipient.id,
+            "amountMinor": tx.amount_paise,
             "amount_paise": tx.amount_paise,
+            "amount": tx.amount_paise / 100.0,
             "amount_rupees": tx.amount_paise / 100.0,
             "receipt_number": receipt_num,
             "store_name": s_name,
             "status": "SUCCEEDED",
             "currency": "INR",
             "timestamp": now.isoformat()
-        })
+        }
+        if current_user and current_user.name:
+            p2p_event["customerName"] = current_user.name
+            p2p_event["customer_name"] = current_user.name
+        await event_bus.publish("PAYMENT_SUCCEEDED", p2p_event)
 
     return TransactionResponse(
         id=tx.id,

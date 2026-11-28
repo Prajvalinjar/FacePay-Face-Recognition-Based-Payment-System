@@ -1,6 +1,6 @@
 "use client";
 import React from "react";
-import { CheckCircle2, X, Printer, Volume2, Sparkles, ArrowRight } from "lucide-react";
+import { CheckCircle2, X, Printer, Volume2 } from "lucide-react";
 import { usePaymentAudio } from "@/context/payment-audio-context";
 
 export function SoundboxNotificationToast() {
@@ -24,10 +24,16 @@ export function SoundboxNotificationToast() {
     second: "2-digit",
   });
 
+  const formattedAmount = new Intl.NumberFormat("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(amountRupees);
+
   return (
     <div
-      role="alert"
-      aria-live="assertive"
+      role="status"
+      aria-live="polite"
+      className="soundbox-toast"
       style={{
         position: "fixed",
         top: "84px",
@@ -35,19 +41,18 @@ export function SoundboxNotificationToast() {
         zIndex: 9999,
         width: "420px",
         maxWidth: "calc(100vw - 32px)",
-        background: "linear-gradient(145deg, #0f172a, #1e293b)",
+        background: "linear-gradient(145deg, #0b1120, #0f172a)",
         color: "#ffffff",
         borderRadius: "16px",
-        border: "1px solid rgba(16, 185, 129, 0.4)",
-        boxShadow: "0 20px 40px -10px rgba(0, 0, 0, 0.5), 0 0 25px rgba(16, 185, 129, 0.25)",
+        border: "1px solid rgba(13, 148, 136, 0.45)",
+        boxShadow: "0 20px 40px -10px rgba(0, 0, 0, 0.5), 0 0 25px rgba(13, 148, 136, 0.25)",
         overflow: "hidden",
-        animation: "slideInRight 0.35s cubic-bezier(0.16, 1, 0.3, 1)",
       }}
     >
       {/* Soundbox Header Banner */}
       <div
         style={{
-          background: "linear-gradient(90deg, #059669, #10b981)",
+          background: "linear-gradient(90deg, #0f766e, #0d9488)",
           padding: "10px 16px",
           display: "flex",
           alignItems: "center",
@@ -60,7 +65,7 @@ export function SoundboxNotificationToast() {
       >
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
           <Volume2 size={16} />
-          <span>FacePay Soundbox • Payment Verified</span>
+          <span>PAYMENT SUCCESSFUL</span>
         </div>
         <button
           onClick={dismissNotification}
@@ -88,12 +93,12 @@ export function SoundboxNotificationToast() {
               width: "48px",
               height: "48px",
               borderRadius: "50%",
-              background: "rgba(16, 185, 129, 0.15)",
-              border: "1.5px solid #10b981",
+              background: "rgba(13, 148, 136, 0.15)",
+              border: "1.5px solid #0d9488",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
-              color: "#10b981",
+              color: "#14b8a6",
               flexShrink: 0,
             }}
           >
@@ -101,18 +106,18 @@ export function SoundboxNotificationToast() {
           </div>
           <div>
             <div style={{ fontSize: "11px", fontWeight: 600, color: "#94a3b8", textTransform: "uppercase" }}>
-              Payment Received
+              Amount Received
             </div>
             <div
               style={{
                 fontSize: "28px",
                 fontWeight: 800,
-                color: "#10b981",
+                color: "#14b8a6",
                 letterSpacing: "-0.02em",
                 lineHeight: 1.1,
               }}
             >
-              ₹{amountRupees.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+              ₹{formattedAmount}
             </div>
           </div>
         </div>
@@ -131,18 +136,26 @@ export function SoundboxNotificationToast() {
             marginBottom: "16px",
           }}
         >
+          {customerName && (
+            <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <span style={{ color: "#94a3b8" }}>Customer Name:</span>
+              <span style={{ fontWeight: 700, color: "#f8fafc" }}>{customerName}</span>
+            </div>
+          )}
           <div style={{ display: "flex", justifyContent: "space-between" }}>
-            <span style={{ color: "#94a3b8" }}>Receipt ID:</span>
+            <span style={{ color: "#94a3b8" }}>Receipt Number:</span>
             <span style={{ fontWeight: 600, fontFamily: "monospace", color: "#e2e8f0" }}>{receiptNumber}</span>
           </div>
           <div style={{ display: "flex", justifyContent: "space-between" }}>
-            <span style={{ color: "#94a3b8" }}>Order ID:</span>
-            <span style={{ fontWeight: 600, fontFamily: "monospace", color: "#cbd5e1" }}>{orderId || transactionId}</span>
+            <span style={{ color: "#94a3b8" }}>Transaction ID:</span>
+            <span style={{ fontWeight: 600, fontFamily: "monospace", color: "#cbd5e1" }}>{transactionId}</span>
           </div>
-          <div style={{ display: "flex", justifyContent: "space-between" }}>
-            <span style={{ color: "#94a3b8" }}>Customer:</span>
-            <span style={{ fontWeight: 600, color: "#e2e8f0" }}>{customerName}</span>
-          </div>
+          {orderId && orderId !== transactionId && (
+            <div style={{ display: "flex", justifyContent: "space-between" }}>
+              <span style={{ color: "#94a3b8" }}>Order ID:</span>
+              <span style={{ fontWeight: 600, fontFamily: "monospace", color: "#cbd5e1" }}>{orderId}</span>
+            </div>
+          )}
           <div style={{ display: "flex", justifyContent: "space-between" }}>
             <span style={{ color: "#94a3b8" }}>Store:</span>
             <span style={{ fontWeight: 600, color: "#cbd5e1" }}>{storeName}</span>
@@ -181,7 +194,7 @@ export function SoundboxNotificationToast() {
             style={{
               flex: 1,
               padding: "9px 14px",
-              background: "#10b981",
+              background: "#0d9488",
               border: "none",
               color: "#ffffff",
               borderRadius: "8px",

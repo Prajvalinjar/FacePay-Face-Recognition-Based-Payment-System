@@ -569,21 +569,36 @@ async def scan_customer_face(
         await db.commit()
 
         # Publish live real-time sync event
-        await event_bus.publish("PAYMENT_SUCCEEDED", {
-            "event_id": f"EVT-PAY-{uuid.uuid4().hex[:10].upper()}",
+        evt_id = f"EVT-PAY-{uuid.uuid4().hex[:10].upper()}"
+        pay_event = {
+            "eventType": "payment.succeeded",
+            "type": "PAYMENT_SUCCEEDED",
+            "event_type": "PAYMENT_SUCCEEDED",
+            "eventId": evt_id,
+            "event_id": evt_id,
             "payment_id": payment.id,
+            "transactionId": ledger_tx.id,
             "transaction_id": ledger_tx.id,
+            "orderId": payment.id,
             "order_id": payment.id,
+            "customerId": customer_id,
             "customer_id": customer_id,
+            "merchantId": payment.merchant_user_id,
             "merchant_id": payment.merchant_user_id,
+            "amountMinor": payment.amount_paise,
             "amount_paise": payment.amount_paise,
+            "amount": payment.amount_paise / 100.0,
             "amount_rupees": payment.amount_paise / 100.0,
             "receipt_number": receipt_num,
             "store_name": store_name,
             "status": "SUCCEEDED",
             "currency": "INR",
             "timestamp": now.isoformat()
-        })
+        }
+        if customer_user and customer_user.name:
+            pay_event["customerName"] = customer_user.name
+            pay_event["customer_name"] = customer_user.name
+        await event_bus.publish("PAYMENT_SUCCEEDED", pay_event)
         
         receipt_resp = ReceiptResponse(
             id=receipt.id,
@@ -627,6 +642,27 @@ async def scan_customer_face(
         )
         db.add(audit)
         await db.commit()
+
+        # Emit short-lived recognition event for terminal / display listeners
+        recog_evt_id = f"EVT-REC-{uuid.uuid4().hex[:10].upper()}"
+        recog_payload = {
+            "eventType": "customer.recognized",
+            "type": "CUSTOMER_RECOGNIZED",
+            "event_type": "CUSTOMER_RECOGNIZED",
+            "eventId": recog_evt_id,
+            "event_id": recog_evt_id,
+            "sessionId": payment.id,
+            "session_id": payment.id,
+            "merchantId": payment.merchant_user_id,
+            "merchant_id": payment.merchant_user_id,
+            "customerId": customer_id,
+            "customer_id": customer_id,
+            "timestamp": now.isoformat(),
+        }
+        if customer_user and customer_user.name:
+            recog_payload["customerName"] = customer_user.name
+            recog_payload["customer_name"] = customer_user.name
+        await event_bus.publish("CUSTOMER_RECOGNIZED", recog_payload)
 
         return PaymentSessionResponse(
             id=payment.id,
@@ -845,21 +881,36 @@ async def manual_authorize_payment(
     await db.commit()
 
     # Publish live real-time sync event
-    await event_bus.publish("PAYMENT_SUCCEEDED", {
-        "event_id": f"EVT-PAY-{uuid.uuid4().hex[:10].upper()}",
+    evt_id = f"EVT-PAY-{uuid.uuid4().hex[:10].upper()}"
+    pay_event = {
+        "eventType": "payment.succeeded",
+        "type": "PAYMENT_SUCCEEDED",
+        "event_type": "PAYMENT_SUCCEEDED",
+        "eventId": evt_id,
+        "event_id": evt_id,
         "payment_id": payment.id,
+        "transactionId": ledger_tx.id,
         "transaction_id": ledger_tx.id,
+        "orderId": payment.id,
         "order_id": payment.id,
+        "customerId": customer_id,
         "customer_id": customer_id,
+        "merchantId": payment.merchant_user_id,
         "merchant_id": payment.merchant_user_id,
+        "amountMinor": payment.amount_paise,
         "amount_paise": payment.amount_paise,
+        "amount": payment.amount_paise / 100.0,
         "amount_rupees": payment.amount_paise / 100.0,
         "receipt_number": receipt_num,
         "store_name": store_name,
         "status": "SUCCEEDED",
         "currency": "INR",
         "timestamp": now.isoformat()
-    })
+    }
+    if customer_name and customer_name != "Customer":
+        pay_event["customerName"] = customer_name
+        pay_event["customer_name"] = customer_name
+    await event_bus.publish("PAYMENT_SUCCEEDED", pay_event)
 
     receipt_resp = ReceiptResponse(
         id=receipt.id,

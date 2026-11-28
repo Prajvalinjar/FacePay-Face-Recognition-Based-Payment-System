@@ -35,7 +35,7 @@ const MAX_ALLOWED_AMOUNT = 5000;
 
 export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   const queryClient = useQueryClient();
-  const { soundEnabled, audioUnlocked, enableSound, setSettingsOpen } = usePaymentAudio();
+  const { soundEnabled, audioUnlocked, enableSound, setSettingsOpen, handleCustomerRecognizedEvent } = usePaymentAudio();
   const [amountRupees, setAmountRupees] = useState<number>(500);
   const [customAmount, setCustomAmount] = useState<string>("500");
   const [useCustom, setUseCustom] = useState(false);
@@ -98,6 +98,9 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
       if (data.status === "AWAITING_AUTHORIZATION" || data.status === "SUCCEEDED") {
         setSession(data);
         setLiveHint(null);
+        if (data.status === "AWAITING_AUTHORIZATION" && data.customer_name) {
+          handleCustomerRecognizedEvent({ sessionId: data.id, customerName: data.customer_name });
+        }
       } else if (
         data.failure_reason?.includes("SPOOF_DETECTED") ||
         data.liveness_status === "SPOOF_DETECTED" ||
