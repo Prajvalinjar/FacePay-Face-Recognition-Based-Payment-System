@@ -358,7 +358,7 @@ async def start_enrollment(
             details={"capture_channel": capture_channel, "required_samples": required, "request_id": request_id}
         ))
         await db.commit()
-    except SQLAlchemyError as db_err:
+    except Exception as db_err:
         await db.rollback()
         logger.error(
             "enrollment.start DB failure [request_id=%s] user_id=%s error=%s\n%s",
@@ -371,7 +371,7 @@ async def start_enrollment(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={
                 "code": "ENROLLMENT_SESSION_FAILED",
-                "message": "Could not start the enrollment session due to a database error. Please retry.",
+                "message": "Could not start the enrollment session due to a server error. Please retry.",
             },
         )
 

@@ -570,13 +570,18 @@ async def scan_customer_face(
 
         # Publish live real-time sync event
         await event_bus.publish("PAYMENT_SUCCEEDED", {
+            "event_id": f"EVT-PAY-{uuid.uuid4().hex[:10].upper()}",
             "payment_id": payment.id,
+            "transaction_id": ledger_tx.id,
+            "order_id": payment.id,
             "customer_id": customer_id,
             "merchant_id": payment.merchant_user_id,
             "amount_paise": payment.amount_paise,
             "amount_rupees": payment.amount_paise / 100.0,
             "receipt_number": receipt_num,
             "store_name": store_name,
+            "status": "SUCCEEDED",
+            "currency": "INR",
             "timestamp": now.isoformat()
         })
         
@@ -815,13 +820,18 @@ async def manual_authorize_payment(
 
     # Publish live real-time sync event
     await event_bus.publish("PAYMENT_SUCCEEDED", {
+        "event_id": f"EVT-PAY-{uuid.uuid4().hex[:10].upper()}",
         "payment_id": payment.id,
+        "transaction_id": ledger_tx.id,
+        "order_id": payment.id,
         "customer_id": customer_id,
         "merchant_id": payment.merchant_user_id,
         "amount_paise": payment.amount_paise,
         "amount_rupees": payment.amount_paise / 100.0,
         "receipt_number": receipt_num,
         "store_name": store_name,
+        "status": "SUCCEEDED",
+        "currency": "INR",
         "timestamp": now.isoformat()
     })
 

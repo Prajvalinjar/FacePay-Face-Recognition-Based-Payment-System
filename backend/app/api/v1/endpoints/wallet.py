@@ -439,6 +439,28 @@ async def transfer_money(
     await event_bus.publish("WALLET_UPDATED", {"user_id": current_user.id})
     await event_bus.publish("WALLET_UPDATED", {"user_id": recipient.id})
 
+    if getattr(recipient, "role", "") == "store":
+        receipt_num = f"RCP-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+        store_res = await db.execute(select(Store).where(Store.merchant_user_id == recipient.id))
+        st = store_res.scalar_one_or_none()
+        s_name = st.name if st else (recipient.workspace or recipient.name)
+        await event_bus.publish("PAYMENT_SUCCEEDED", {
+            "event_id": f"EVT-P2P-{uuid.uuid4().hex[:10].upper()}",
+            "payment_id": tx.id,
+            "transaction_id": tx.id,
+            "order_id": tx.id,
+            "customer_id": current_user.id,
+            "customer_name": current_user.name,
+            "merchant_id": recipient.id,
+            "amount_paise": tx.amount_paise,
+            "amount_rupees": tx.amount_paise / 100.0,
+            "receipt_number": receipt_num,
+            "store_name": s_name,
+            "status": "SUCCEEDED",
+            "currency": "INR",
+            "timestamp": now.isoformat()
+        })
+
     return TransactionResponse(
         id=tx.id,
         transaction_type=tx.transaction_type,
