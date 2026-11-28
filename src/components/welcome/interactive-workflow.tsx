@@ -60,17 +60,17 @@ const STEPS: WorkflowStep[] = [
 
 export function InteractiveWorkflow() {
   return (
-    <section id="how-it-works" className="py-24 bg-white relative overflow-hidden border-b border-[#E2E8F0]">
+    <section id="how-it-works" className="py-24 bg-white relative overflow-hidden border-b border-[#B7E4DC]">
       <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8">
         {/* Section Header */}
         <div className="text-center max-w-[740px] mx-auto mb-16">
-          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F5] border border-[#0D9488]/30 px-4 py-1.5 rounded-full mb-4">
+          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F4] border border-[#B7E4DC] px-4 py-1.5 rounded-full mb-4">
             Payment Lifecycle
           </span>
           <h2 className="text-[32px] sm:text-[40px] font-extrabold text-[#111827] tracking-tight leading-tight mb-4">
             How FacePay Works
           </h2>
-          <p className="text-[16px] sm:text-[18px] text-[#64748B] leading-relaxed">
+          <p className="text-[16px] sm:text-[18px] text-[#526579] leading-relaxed">
             Three simple, verified steps to execute seamless and secure biometric transactions.
           </p>
         </div>
@@ -82,12 +82,12 @@ export function InteractiveWorkflow() {
             return (
               <div
                 key={step.number}
-                className="bg-[#F8FAFC] rounded-2xl p-8 border border-[#E2E8F0] shadow-sm hover:shadow-md hover:border-[#0D9488]/40 hover:-translate-y-1 transition-all duration-200 flex flex-col justify-between h-full group"
+                className="bg-[#F0FAF8] rounded-2xl p-8 border border-[#B7E4DC] shadow-sm hover:shadow-md hover:border-[#0D9488] hover:bg-white hover:-translate-y-1 transition-all duration-200 flex flex-col justify-between h-full group"
               >
                 <div>
                   {/* Step Header: Badge & Number */}
                   <div className="flex items-center justify-between mb-6">
-                    <span className="text-[11px] font-bold tracking-wider uppercase text-[#0F766E] bg-[#E6F7F5] px-3 py-1 rounded-full border border-[#0D9488]/20">
+                    <span className="text-[11px] font-bold tracking-wider uppercase text-[#0F766E] bg-[#E6F7F4] px-3 py-1 rounded-full border border-[#B7E4DC]">
                       {step.stepLabel}
                     </span>
                     <span className="font-mono text-[22px] font-extrabold text-[#111827]/25">
@@ -96,7 +96,7 @@ export function InteractiveWorkflow() {
                   </div>
 
                   {/* Icon Container */}
-                  <div className="w-14 h-14 rounded-2xl bg-[#E6F7F5] text-[#0D9488] border border-[#0D9488]/20 flex items-center justify-center mb-6 shadow-sm group-hover:scale-105 transition-transform duration-200">
+                  <div className="w-14 h-14 rounded-2xl bg-[#E6F7F4] text-[#0D9488] border border-[#B7E4DC] flex items-center justify-center mb-6 shadow-sm group-hover:scale-105 transition-transform duration-200">
                     <Icon size={26} />
                   </div>
 
@@ -104,15 +104,15 @@ export function InteractiveWorkflow() {
                   <h3 className="text-[20px] font-bold text-[#111827] mb-3 leading-snug">
                     {step.title}
                   </h3>
-                  <p className="text-[14px] text-[#64748B] leading-relaxed mb-6">
+                  <p className="text-[14px] text-[#526579] leading-relaxed mb-6">
                     {step.description}
                   </p>
                 </div>
 
                 {/* Bullet Points */}
-                <ul className="space-y-2.5 pt-4 border-t border-[#E2E8F0]">
+                <ul className="space-y-2.5 pt-4 border-t border-[#B7E4DC]">
                   {step.points.map((pt, pIdx) => (
-                    <li key={pIdx} className="flex items-start gap-2.5 text-[13px] text-[#172033] font-medium">
+                    <li key={pIdx} className="flex items-start gap-2.5 text-[13px] text-[#111827] font-medium">
                       <CheckCircle2
                         size={16}
                         className="shrink-0 mt-0.5 text-[#0D9488]"

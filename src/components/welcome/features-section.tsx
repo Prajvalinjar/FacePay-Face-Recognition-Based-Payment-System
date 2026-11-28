@@ -96,17 +96,17 @@ export function FeaturesSection() {
   }
 
   return (
-    <section id="features" className="py-24 bg-[#F8FAFC] relative overflow-hidden border-b border-[#E2E8F0]">
+    <section id="features" className="py-24 bg-[#F0FAF8] relative overflow-hidden border-b border-[#B7E4DC]">
       <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8">
         {/* Section Header */}
         <div className="text-center max-w-[760px] mx-auto mb-16">
-          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F5] border border-[#0D9488]/30 px-4 py-1.5 rounded-full mb-4">
+          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F4] border border-[#B7E4DC] px-4 py-1.5 rounded-full mb-4">
             Platform Capabilities
           </span>
           <h2 className="text-[32px] sm:text-[40px] font-extrabold text-[#111827] tracking-tight leading-tight mb-4">
             Everything You Need for Smarter Payments
           </h2>
-          <p className="text-[16px] sm:text-[18px] text-[#64748B] leading-relaxed">
+          <p className="text-[16px] sm:text-[18px] text-[#526579] leading-relaxed">
             From browser-based facial enrollment to instant point-of-sale settlement, FacePay delivers a complete biometric financial ecosystem.
           </p>
         </div>
@@ -118,19 +118,19 @@ export function FeaturesSection() {
             const CardContent = (
               <div className="h-full flex flex-col justify-between">
                 <div>
-                  <div className="w-12 h-12 rounded-xl bg-[#E6F7F5] text-[#0D9488] border border-[#0D9488]/20 flex items-center justify-center mb-5 shadow-sm group-hover:scale-105 transition-transform duration-200">
+                  <div className="w-12 h-12 rounded-xl bg-[#E6F7F4] text-[#0D9488] border border-[#B7E4DC] flex items-center justify-center mb-5 shadow-sm group-hover:scale-105 transition-transform duration-200">
                     <Icon size={22} />
                   </div>
                   <h3 className="text-[17px] font-bold text-[#111827] mb-2 leading-snug group-hover:text-[#0D9488] transition-colors">
                     {feature.title}
                   </h3>
-                  <p className="text-[13px] text-[#64748B] leading-relaxed">
+                  <p className="text-[13px] text-[#526579] leading-relaxed">
                     {feature.description}
                   </p>
                 </div>
 
                 {feature.href && (
-                  <div className="pt-4 mt-4 border-t border-[#E2E8F0] flex items-center gap-1.5 text-[12px] font-bold text-[#0D9488] group-hover:text-[#0F766E] transition-colors">
+                  <div className="pt-4 mt-4 border-t border-[#B7E4DC] flex items-center gap-1.5 text-[12px] font-bold text-[#0D9488] group-hover:text-[#0F766E] transition-colors">
                     <span>{feature.isExternalRoute ? "Open portal" : "Learn more"}</span>
                     <ArrowRight size={13} className="transition-transform group-hover:translate-x-1" />
                   </div>
@@ -144,7 +144,7 @@ export function FeaturesSection() {
                   <Link
                     key={idx}
                     href={feature.href}
-                    className="bg-white rounded-2xl p-6 border border-[#E2E8F0] shadow-sm hover:shadow-md hover:border-[#0D9488]/40 hover:-translate-y-1 transition-all duration-200 group flex flex-col justify-between"
+                    className="bg-white rounded-2xl p-6 border border-[#B7E4DC] shadow-sm hover:shadow-md hover:border-[#0D9488] hover:-translate-y-1 transition-all duration-200 group flex flex-col justify-between"
                   >
                     {CardContent}
                   </Link>
@@ -155,7 +155,7 @@ export function FeaturesSection() {
                   key={idx}
                   href={feature.href}
                   onClick={(e) => handleAnchorClick(e, feature.href!)}
-                  className="bg-white rounded-2xl p-6 border border-[#E2E8F0] shadow-sm hover:shadow-md hover:border-[#0D9488]/40 hover:-translate-y-1 transition-all duration-200 group flex flex-col justify-between"
+                  className="bg-white rounded-2xl p-6 border border-[#B7E4DC] shadow-sm hover:shadow-md hover:border-[#0D9488] hover:-translate-y-1 transition-all duration-200 group flex flex-col justify-between"
                 >
                   {CardContent}
                 </a>
@@ -165,7 +165,7 @@ export function FeaturesSection() {
             return (
               <div
                 key={idx}
-                className="bg-white rounded-2xl p-6 border border-[#E2E8F0] shadow-sm flex flex-col justify-between"
+                className="bg-white rounded-2xl p-6 border border-[#B7E4DC] shadow-sm flex flex-col justify-between"
               >
                 {CardContent}
               </div>

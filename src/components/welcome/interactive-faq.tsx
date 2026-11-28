@@ -56,17 +56,17 @@ export function InteractiveFAQ() {
   }
 
   return (
-    <section id="faq" className="py-24 bg-[#F8FAFC] relative overflow-hidden border-b border-[#E2E8F0]">
+    <section id="faq" className="py-24 bg-[#F0FAF8] relative overflow-hidden border-b border-[#B7E4DC]">
       <div className="max-w-[960px] mx-auto px-4 sm:px-6 lg:px-8">
         {/* Section Header */}
         <div className="text-center max-w-[700px] mx-auto mb-16">
-          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F5] border border-[#0D9488]/30 px-4 py-1.5 rounded-full mb-4">
+          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F4] border border-[#B7E4DC] px-4 py-1.5 rounded-full mb-4">
             Common Questions
           </span>
           <h2 className="text-[32px] sm:text-[40px] font-extrabold text-[#111827] tracking-tight leading-tight mb-4">
             Frequently Asked Questions
           </h2>
-          <p className="text-[16px] sm:text-[18px] text-[#64748B] leading-relaxed">
+          <p className="text-[16px] sm:text-[18px] text-[#526579] leading-relaxed">
             Everything you need to know about biometric face enrollment, identification thresholds, liveness detection, and store owner payment workflows.
           </p>
         </div>
@@ -81,7 +81,7 @@ export function InteractiveFAQ() {
                 className={`rounded-2xl border transition-all duration-200 overflow-hidden ${
                   isExpanded
                     ? "bg-white border-[#0D9488] shadow-sm"
-                    : "bg-white/90 border-[#E2E8F0] hover:border-[#CBD5E1] hover:bg-white"
+                    : "bg-white/95 border-[#B7E4DC] hover:border-[#0D9488]/60 hover:bg-white"
                 }`}
               >
                 <button
@@ -100,7 +100,7 @@ export function InteractiveFAQ() {
                     className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 transition-colors ${
                       isExpanded
                         ? "bg-[#0D9488] text-white"
-                        : "bg-[#E6F7F5] text-[#0D9488]"
+                        : "bg-[#E6F7F4] text-[#0D9488]"
                     }`}
                     aria-hidden="true"
                   >
@@ -113,7 +113,7 @@ export function InteractiveFAQ() {
                     id={`faq-answer-${idx}`}
                     role="region"
                     aria-labelledby={`faq-question-${idx}`}
-                    className="px-6 pb-6 pt-1 text-[14px] sm:text-[15px] text-[#64748B] leading-relaxed border-t border-[#E2E8F0] animate-in fade-in-50 duration-200"
+                    className="px-6 pb-6 pt-1 text-[14px] sm:text-[15px] text-[#526579] leading-relaxed border-t border-[#B7E4DC]/60 animate-in fade-in-50 duration-200"
                   >
                     <p>{faq.answer}</p>
                   </div>

@@ -62,8 +62,8 @@ export function WelcomeNavbar() {
     <header
       className={`fixed top-0 left-0 right-0 z-50 transition-all duration-300 ${
         isScrolled
-          ? "bg-white/95 backdrop-blur-md border-b border-[#D7EAE5] shadow-sm py-3.5"
-          : "bg-[#F6FBFA]/90 backdrop-blur-sm border-b border-[#D7EAE5]/60 py-4 sm:py-5"
+          ? "bg-white/95 backdrop-blur-md border-b border-[#B7E4DC] shadow-sm py-3.5"
+          : "bg-[#F0FAF8]/90 backdrop-blur-sm border-b border-[#B7E4DC]/60 py-4 sm:py-5"
       }`}
     >
       <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between">
@@ -77,7 +77,7 @@ export function WelcomeNavbar() {
             <ScanFace size={22} className="transition-transform duration-200" />
           </div>
           <div className="flex flex-col">
-            <span className="text-[20px] font-extrabold tracking-tight text-[#102A2A] leading-none">
+            <span className="text-[20px] font-extrabold tracking-tight text-[#111827] leading-none">
               FacePay
             </span>
             <span className="text-[10px] font-bold uppercase tracking-wider text-[#0D9488] mt-1">
@@ -98,7 +98,7 @@ export function WelcomeNavbar() {
                 className={`group relative px-3.5 py-2 text-[14px] font-semibold transition-colors duration-200 rounded-lg ${
                   isActive
                     ? "text-[#0D9488] font-bold"
-                    : "text-[#526477] hover:text-[#0D9488] hover:bg-[#E6F7F3]"
+                    : "text-[#526579] hover:text-[#0F766E] hover:bg-[#E6F7F4]"
                 }`}
               >
                 <span>{link.label}</span>
@@ -117,7 +117,7 @@ export function WelcomeNavbar() {
         <div className="hidden lg:flex items-center gap-3">
           <Link
             href="/login"
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-[14px] font-semibold text-[#0F766E] hover:text-[#0D9488] hover:bg-[#E6F7F3] transition-colors rounded-xl"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-[14px] font-semibold text-[#0F766E] hover:text-[#0D9488] hover:bg-[#E6F7F4] transition-colors rounded-xl"
           >
             <LogIn size={15} />
             <span>Sign In</span>
@@ -139,7 +139,7 @@ export function WelcomeNavbar() {
             onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
             aria-expanded={mobileMenuOpen}
             aria-label={mobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
-            className="p-2.5 rounded-xl border border-[#D7EAE5] bg-white text-[#102A2A] hover:bg-[#E6F7F3] transition-colors focus-visible:outline-2 focus-visible:outline-[#0D9488]"
+            className="p-2.5 rounded-xl border border-[#B7E4DC] bg-white text-[#111827] hover:bg-[#E6F7F4] transition-colors focus-visible:outline-2 focus-visible:outline-[#0D9488]"
           >
             {mobileMenuOpen ? <X size={22} /> : <Menu size={22} />}
           </button>
@@ -148,24 +148,24 @@ export function WelcomeNavbar() {
 
       {/* Mobile Drawer */}
       {mobileMenuOpen && (
-        <div className="lg:hidden bg-white/98 backdrop-blur-xl border-b border-[#D7EAE5] px-6 py-6 shadow-xl animate-in slide-in-from-top-4 duration-200">
+        <div className="lg:hidden bg-white/98 backdrop-blur-xl border-b border-[#B7E4DC] px-6 py-6 shadow-xl animate-in slide-in-from-top-4 duration-200">
           <nav className="flex flex-col gap-2" aria-label="Mobile Navigation">
             {NAV_LINKS.map((link) => (
               <a
                 key={link.label}
                 href={link.href}
                 onClick={(e) => handleAnchorClick(e, link.href)}
-                className="px-3.5 py-2.5 text-[15px] font-semibold text-[#102A2A] hover:text-[#0D9488] hover:bg-[#E6F7F3] rounded-xl transition-colors"
+                className="px-3.5 py-2.5 text-[15px] font-semibold text-[#111827] hover:text-[#0D9488] hover:bg-[#E6F7F4] rounded-xl transition-colors"
               >
                 {link.label}
               </a>
             ))}
 
-            <div className="pt-4 mt-2 border-t border-[#D7EAE5] flex flex-col gap-2.5">
+            <div className="pt-4 mt-2 border-t border-[#B7E4DC] flex flex-col gap-2.5">
               <Link
                 href="/login"
                 onClick={() => setMobileMenuOpen(false)}
-                className="flex items-center justify-center gap-2 py-3 rounded-xl border border-[#D7EAE5] bg-[#F6FBFA] text-[15px] font-semibold text-[#0F766E] hover:bg-[#E6F7F3] transition-colors"
+                className="flex items-center justify-center gap-2 py-3 rounded-xl border border-[#B7E4DC] bg-[#F0FAF8] text-[15px] font-semibold text-[#0F766E] hover:bg-[#E6F7F4] transition-colors"
               >
                 <LogIn size={16} />
                 <span>Sign In</span>

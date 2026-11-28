@@ -52,6 +52,73 @@
   --sidebar-active: rgba(139, 92, 246, 0.25);
   color-scheme: dark;
 }
+
+/* ==========================================================================
+   FacePay Welcome Page Scoped Theme Tokens (Green & Teal Design System)
+   ========================================================================== */
+.welcome-page,
+[data-welcome-page] {
+  /* Green & Teal Design Tokens */
+  --welcome-primary-green: #0D9488;
+  --welcome-main-teal: #0F9F8F;
+  --welcome-dark-green: #0F766E;
+  --welcome-deep-green: #115E59;
+  --welcome-light-mint: #E6F7F4;
+  --welcome-soft-bg: #F0FAF8;
+  --welcome-green-border: #B7E4DC;
+  --welcome-main-heading: #111827;
+  --welcome-body-text: #526579;
+  --welcome-secondary-text: #64748B;
+  --welcome-white: #FFFFFF;
+
+  /* Scoped brand overrides for Welcome Page (keeps portals untouched) */
+  --brand: #0D9488;
+  --brand-hover: #0F766E;
+  --brand-light: #E6F7F4;
+  --brand-border: #B7E4DC;
+  --accent: #0F9F8F;
+  --soft: #F0FAF8;
+  --ring-rest: #B7E4DC;
+  --line: #B7E4DC;
+  color-scheme: light;
+}
+
+.welcome-page a,
+[data-welcome-page] a {
+  color: #0D9488;
+  text-decoration: none;
+  transition: color 0.2s ease, opacity 0.2s ease;
+}
+
+.welcome-page a:hover,
+[data-welcome-page] a:hover {
+  color: #0F766E;
+}
+
+.welcome-page a:focus-visible,
+.welcome-page button:focus-visible,
+.welcome-page input:focus-visible,
+.welcome-page select:focus-visible,
+[data-welcome-page] a:focus-visible,
+[data-welcome-page] button:focus-visible,
+[data-welcome-page] input:focus-visible,
+[data-welcome-page] select:focus-visible {
+  outline: 2px solid #0D9488 !important;
+  outline-offset: 2px !important;
+}
+
+.welcome-page ::selection,
+[data-welcome-page] ::selection {
+  background-color: #E6F7F4;
+  color: #0D9488;
+}
+
+body:has(.welcome-page) .skip,
+body:has([data-welcome-page]) .skip {
+  color: #0D9488;
+  border-color: #B7E4DC;
+  outline-color: #0D9488;
+}
 * {
   box-sizing: border-box;
 }

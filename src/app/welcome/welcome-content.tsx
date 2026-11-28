@@ -31,7 +31,10 @@ export function WelcomeContent() {
   }
 
   return (
-    <div className="min-h-screen bg-[#F6FBFA] text-[#102A2A] selection:bg-[#E6F7F3] selection:text-[#0D9488] overflow-x-hidden font-sans">
+    <div
+      className="welcome-page min-h-screen bg-[#F0FAF8] text-[#111827] selection:bg-[#E6F7F4] selection:text-[#0D9488] overflow-x-hidden font-sans"
+      data-welcome-page
+    >
       {/* 1. Sticky Navigation Bar */}
       <WelcomeNavbar />
 
@@ -85,7 +88,7 @@ export function WelcomeContent() {
             </Link>
             <Link
               href="/register?role=store"
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3.5 rounded-xl font-bold text-[15px] text-[#102A2A] bg-white hover:bg-[#E6F7F3] hover:text-[#0D9488] transition-colors"
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-7 py-3.5 rounded-xl font-bold text-[15px] text-[#0F766E] bg-white border border-[#B7E4DC] hover:bg-[#E6F7F4] hover:text-[#0D9488] hover:border-[#0D9488] transition-colors"
             >
               <Store size={18} className="text-[#0D9488]" />
               <span>Register Store POS Terminal</span>
@@ -110,7 +113,7 @@ export function WelcomeContent() {
           type="button"
           onClick={scrollToTop}
           aria-label="Scroll back to top"
-          className="fixed bottom-6 right-6 z-40 p-3 rounded-full bg-white text-[#0D9488] border border-[#D7EAE5] shadow-md hover:bg-[#E6F7F3] hover:border-[#0D9488]/40 hover:-translate-y-0.5 active:translate-y-0 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-[#0D9488]"
+          className="fixed bottom-6 right-6 z-40 p-3 rounded-full bg-white text-[#0D9488] border border-[#B7E4DC] shadow-md hover:bg-[#E6F7F4] hover:border-[#0D9488]/40 hover:-translate-y-0.5 active:translate-y-0 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-[#0D9488]"
         >
           <ArrowUp size={20} />
         </button>

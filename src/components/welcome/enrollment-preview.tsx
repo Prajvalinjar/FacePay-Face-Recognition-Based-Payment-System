@@ -57,17 +57,17 @@ export function EnrollmentPreview() {
   const current = ENROLLMENT_STAGES[activeStage];
 
   return (
-    <section id="face-enrollment" className="py-24 bg-white relative overflow-hidden border-b border-[#E2E8F0]">
+    <section id="face-enrollment" className="py-24 bg-white relative overflow-hidden border-b border-[#B7E4DC]">
       <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8">
         {/* Section Header */}
         <div className="text-center max-w-[740px] mx-auto mb-16">
-          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F5] border border-[#0D9488]/30 px-4 py-1.5 rounded-full mb-4">
+          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F4] border border-[#B7E4DC] px-4 py-1.5 rounded-full mb-4">
             Customer Journey
           </span>
           <h2 className="text-[32px] sm:text-[40px] font-extrabold text-[#111827] tracking-tight leading-tight mb-4">
             Biometric Face Enrollment Process
           </h2>
-          <p className="text-[16px] sm:text-[18px] text-[#64748B] leading-relaxed">
+          <p className="text-[16px] sm:text-[18px] text-[#526579] leading-relaxed">
             A structured, privacy-preserving enrollment flow that takes under 30 seconds to build your secure mathematical template.
           </p>
         </div>
@@ -85,8 +85,8 @@ export function EnrollmentPreview() {
                   onClick={() => setActiveStage(idx)}
                   className={`cursor-pointer rounded-2xl p-6 transition-all duration-200 border text-left ${
                     isSelected
-                      ? "bg-[#F8FAFC] border-[#0D9488] shadow-sm -translate-y-0.5"
-                      : "bg-white border-[#E2E8F0] hover:border-[#CBD5E1] hover:bg-[#F8FAFC]/50"
+                      ? "bg-[#F0FAF8] border-[#0D9488] shadow-sm -translate-y-0.5"
+                      : "bg-white border-[#B7E4DC] hover:border-[#0D9488]/40 hover:bg-[#F0FAF8]/50"
                   }`}
                 >
                   <div className="flex items-start gap-4">
@@ -94,7 +94,7 @@ export function EnrollmentPreview() {
                       className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 transition-colors ${
                         isSelected
                           ? "bg-[#0D9488] text-white"
-                          : "bg-[#E6F7F5] text-[#0D9488]"
+                          : "bg-[#E6F7F4] text-[#0D9488]"
                       }`}
                     >
                       <Icon size={22} />
@@ -105,7 +105,7 @@ export function EnrollmentPreview() {
                           Stage {stage.stageNumber}
                         </span>
                         {isSelected && (
-                          <span className="text-[11px] font-bold text-[#0D9488] bg-[#E6F7F5] px-2.5 py-0.5 rounded-full">
+                          <span className="text-[11px] font-bold text-[#0D9488] bg-[#E6F7F4] border border-[#B7E4DC] px-2.5 py-0.5 rounded-full">
                             Active Specification
                           </span>
                         )}
@@ -113,7 +113,7 @@ export function EnrollmentPreview() {
                       <h3 className="text-[17px] font-bold text-[#111827] mb-1.5">
                         {stage.title}
                       </h3>
-                      <p className="text-[13px] text-[#64748B] leading-relaxed">
+                      <p className="text-[13px] text-[#526579] leading-relaxed">
                         {stage.summary}
                       </p>
                     </div>
@@ -135,9 +135,9 @@ export function EnrollmentPreview() {
           </div>
 
           {/* Right Column: Active Specification Panel */}
-          <div className="lg:col-span-5 flex flex-col justify-between bg-[#F8FAFC] rounded-3xl border border-[#E2E8F0] p-7 shadow-sm">
+          <div className="lg:col-span-5 flex flex-col justify-between bg-[#F0FAF8] rounded-3xl border border-[#B7E4DC] p-7 shadow-sm">
             <div>
-              <div className="flex items-center justify-between pb-4 border-b border-[#E2E8F0] mb-6">
+              <div className="flex items-center justify-between pb-4 border-b border-[#B7E4DC] mb-6">
                 <div>
                   <span className="text-[11px] font-bold uppercase tracking-wider text-[#0D9488] block">
                     Technical Specifications
@@ -146,7 +146,7 @@ export function EnrollmentPreview() {
                     {current.headline}
                   </h4>
                 </div>
-                <div className="w-10 h-10 rounded-xl bg-[#E6F7F5] text-[#0D9488] flex items-center justify-center font-mono font-bold text-[14px]">
+                <div className="w-10 h-10 rounded-xl bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center font-mono font-bold text-[14px]">
                   {current.stageNumber}
                 </div>
               </div>
@@ -156,7 +156,7 @@ export function EnrollmentPreview() {
                 {current.specs.map((item, sIdx) => (
                   <div
                     key={sIdx}
-                    className="p-3.5 rounded-xl bg-white border border-[#E2E8F0] flex items-center justify-between"
+                    className="p-3.5 rounded-xl bg-white border border-[#B7E4DC] flex items-center justify-between"
                   >
                     <span className="text-[13px] font-medium text-[#64748B]">
                       {item.label}
@@ -170,9 +170,9 @@ export function EnrollmentPreview() {
             </div>
 
             {/* Privacy Guarantee Callout */}
-            <div className="p-4 rounded-2xl bg-white border border-[#0D9488]/30 flex items-start gap-3">
+            <div className="p-4 rounded-2xl bg-white border border-[#B7E4DC] flex items-start gap-3">
               <ShieldCheck size={20} className="text-[#0D9488] shrink-0 mt-0.5" />
-              <div className="text-[12px] leading-relaxed text-[#64748B]">
+              <div className="text-[12px] leading-relaxed text-[#526579]">
                 <strong className="text-[#111827] block font-semibold mb-0.5">
                   Privacy-First Architecture
                 </strong>

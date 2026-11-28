@@ -34,7 +34,7 @@ const STRIP_ITEMS: FeatureStripItem[] = [
 
 export function HeroInfoStrip() {
   return (
-    <section className="py-8 bg-[#FFFFFF] border-y border-[#E2E8F0] relative z-20">
+    <section className="py-8 bg-[#FFFFFF] border-y border-[#B7E4DC] relative z-20">
       <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 lg:gap-8">
           {STRIP_ITEMS.map((item, idx) => {
@@ -42,16 +42,16 @@ export function HeroInfoStrip() {
             return (
               <div
                 key={idx}
-                className="flex items-start gap-4 p-4 rounded-xl transition-colors duration-200 hover:bg-[#F7FAFC]"
+                className="flex items-start gap-4 p-4 rounded-xl transition-colors duration-200 hover:bg-[#F0FAF8]"
               >
-                <div className="w-11 h-11 rounded-xl bg-[#E8F8F5] text-[#08B6A5] flex items-center justify-center shrink-0 border border-[#08B6A5]/25 shadow-sm">
+                <div className="w-11 h-11 rounded-xl bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center shrink-0 border border-[#B7E4DC] shadow-sm">
                   <Icon size={20} />
                 </div>
                 <div className="flex flex-col">
-                  <h3 className="text-[14px] sm:text-[15px] font-bold text-[#101828] leading-snug">
+                  <h3 className="text-[14px] sm:text-[15px] font-bold text-[#111827] leading-snug">
                     {item.title}
                   </h3>
-                  <p className="text-[12px] sm:text-[13px] text-[#64748B] leading-relaxed mt-1">
+                  <p className="text-[12px] sm:text-[13px] text-[#526579] leading-relaxed mt-1">
                     {item.description}
                   </p>
                 </div>
