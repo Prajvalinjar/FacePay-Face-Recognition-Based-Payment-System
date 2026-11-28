@@ -6,7 +6,11 @@ export function mockMode() {
   if (process.env.VITEST) {
     return process.env.PALMPASS_MODE !== "fastapi";
   }
-  return process.env.PALMPASS_MODE === "mock" || process.env.FACEPAY_MODE === "mock";
+  return (
+    process.env.PALMPASS_MODE === "mock" ||
+    process.env.FACEPAY_MODE === "mock" ||
+    process.env.NEXT_PUBLIC_MOCK_MODE === "true"
+  );
 }
 export async function callService(call: Call): Promise<Reply> {
   const isMock = mockMode();

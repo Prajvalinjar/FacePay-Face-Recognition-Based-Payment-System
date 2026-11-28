@@ -994,14 +994,20 @@ async def _settle_payment_atomically(
     await event_bus.publish(
         "PAYMENT_SUCCEEDED",
         {
+            "event_id": f"EVT-PAY-{uuid.uuid4().hex[:10].upper()}",
             "payment_id": session_id,
+            "transaction_id": ledger_tx.id,
+            "order_id": payment_pos_invoice_id or session_id,
             "customer_id": customer_id,
+            "customer_name": customer_name,
             "merchant_id": payment_merchant_id,
             "amount_paise": payment_amount_paise,
             "amount_rupees": payment_amount_paise / 100.0,
             "receipt_number": receipt_num,
             "store_name": store_name,
             "pos_invoice_id": payment_pos_invoice_id,
+            "status": "SUCCEEDED",
+            "currency": "INR",
             "timestamp": now.isoformat(),
         },
     )

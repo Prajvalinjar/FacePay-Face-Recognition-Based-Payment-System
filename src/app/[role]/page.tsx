@@ -23,6 +23,7 @@ export default async function AuthPage({
       token={q.token || ""}
       expired={q.expired === "1"}
       unavailable={q.unavailable === "1"}
+      initialEmail={q.email || ""}
     />
   );
 }

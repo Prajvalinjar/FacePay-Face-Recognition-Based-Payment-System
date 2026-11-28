@@ -3,6 +3,7 @@ import { roles, resources, type Resource, type Role } from "@/types";
 import { authorize } from "@/lib/auth/server";
 import { mockMode } from "@/lib/api/server";
 import { Shell } from "@/components/layout/shell";
+import { AdminLayout, CustomerLayout, StoreOwnerLayout } from "@/components/layout/portals";
 import { nav } from "@/components/layout/navigation";
 import { Overview } from "@/components/dashboard/overview";
 import { Enrollment } from "@/features/enrollment/enrollment";
@@ -78,6 +79,7 @@ export default async function Workspace({
     else if (section === "settlements") content = <MerchantSettlementsFeature />;
     else if (section === "refunds") content = <MerchantSettlementsFeature refundMode={true} />;
     else if (section === "identify") content = <Identify mock={mock} />;
+    else if (section === "settings" || section === "profile") content = <Profile me={me} />;
     else if (resources.includes(section as Resource)) content = <Directory key={section} role={role} resource={section as Resource} />;
   } else if (role === "agent") {
     if (section === "dashboard" || section === "home-visits" || section === "center-appointments") {
@@ -111,6 +113,30 @@ export default async function Workspace({
     } else {
       notFound();
     }
+  }
+
+  if (role === "admin") {
+    return (
+      <AdminLayout section={section} me={me} mock={mock}>
+        {content}
+      </AdminLayout>
+    );
+  }
+
+  if (role === "user") {
+    return (
+      <CustomerLayout section={section} me={me} mock={mock}>
+        {content}
+      </CustomerLayout>
+    );
+  }
+
+  if (role === "store") {
+    return (
+      <StoreOwnerLayout section={section} me={me} mock={mock}>
+        {content}
+      </StoreOwnerLayout>
+    );
   }
 
   return (

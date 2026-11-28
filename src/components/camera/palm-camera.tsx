@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   Camera,
   ScanFace,
@@ -10,6 +10,13 @@ import {
   Maximize2,
   Minimize2,
   ShieldAlert,
+  Pause,
+  Play,
+  X,
+  CheckCircle2,
+  AlertCircle,
+  Sun,
+  ShieldCheck,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Failure } from "@/components/ui/common";
@@ -85,11 +92,11 @@ export function frameFeedback(
     count++;
   }
   const mean = sum / count;
-  if (mean < 35) return "Frame is too dark. Increase the lighting and retake.";
+  if (mean < 35) return "Frame is too dark. Increase ambient lighting and retake.";
   if (mean > 230)
-    return "Frame is overexposed. Reduce the lighting and retake.";
+    return "Frame is overexposed. Reduce direct glare and retake.";
   if (Math.sqrt(squares / count - mean * mean) < 10)
-    return "Frame has too little contrast. Reposition your face and retake.";
+    return "Frame has low contrast. Reposition your face and retake.";
   return "";
 }
 
@@ -109,7 +116,6 @@ export function frameMetrics(
     count++;
   }
 
-  // Lightweight horizontal/vertical edge gradient sharpness estimate on center crop
   let gradSum = 0;
   let gradCount = 0;
   const yStart = Math.floor(height * 0.25);
@@ -178,7 +184,7 @@ export function mapDomCameraError(err: unknown): CameraAcquisitionError {
   if (name === "NotAllowedError" || name === "PermissionDeniedError") {
     return new CameraAcquisitionError(
       "CAMERA_PERMISSION_DENIED",
-      "Camera permission denied. Allow camera access in Safari/Chrome site settings and retry.",
+      "Camera permission denied. Allow camera access in browser site settings and retry.",
     );
   }
   if (
@@ -265,6 +271,18 @@ export async function requestFrontCameraStream(options?: {
   throw mapDomCameraError(lastErr);
 }
 
+export interface CameraTelemetry {
+  live: boolean;
+  ready: boolean;
+  palmInFrame: boolean;
+  faceCentered: boolean;
+  liveQuality: number | null;
+  qualityRating: "Excellent" | "Good" | "Needs Improvement" | null;
+  lightingOk: boolean;
+  isPaused: boolean;
+  statusLabel: string;
+}
+
 export function PalmCamera({
   mock,
   onCapture,
@@ -275,6 +293,7 @@ export function PalmCamera({
   purpose = "enrollment",
   initialStream = null,
   onCameraStateChange,
+  onTelemetryChange,
 }: {
   mock: boolean;
   onCapture: (v: Capture) => void;
@@ -289,15 +308,14 @@ export function PalmCamera({
     code?: CameraErrorCode;
     message?: string;
   }) => void;
+  onTelemetryChange?: (telemetry: CameraTelemetry) => void;
 }) {
   const video = useRef<HTMLVideoElement>(null);
   const stream = useRef<MediaStream | null>(null);
   const seq = useRef(0);
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [selected, setSelected] = useState("");
-  const [facingMode, setFacingMode] = useState<"user" | "environment">(
-    purpose === "enrollment" ? "user" : "user",
-  );
+  const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [live, setLive] = useState(false);
   const [ready, setReady] = useState(false);
   const [pending, setPending] = useState(false);
@@ -308,12 +326,15 @@ export function PalmCamera({
   const [faceCentered, setFaceCentered] = useState(true);
   const [flashActive, setFlashActive] = useState(false);
   const [simulating, setSimulating] = useState(false);
-  const [fullscreenMobile, setFullscreenMobile] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [expandedModal, setExpandedModal] = useState(false);
+  const [capturedFeedback, setCapturedFeedback] = useState(false);
+
   const insecureContext = useSyncExternalStore(
     () => () => {},
     () => {
-      const host = window.location.hostname;
-      return window.isSecureContext === false && !isLocalCameraHost(host);
+      const host = typeof window !== "undefined" ? window.location?.hostname ?? "" : "";
+      return typeof window !== "undefined" && window.isSecureContext === false && !isLocalCameraHost(host);
     },
     () => false,
   );
@@ -324,6 +345,35 @@ export function PalmCamera({
   const analysisCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const uploadCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const prevSampleLumaRef = useRef<number[] | null>(null);
+
+  // Notify parent telemetry when camera states update
+  useEffect(() => {
+    let rating: "Excellent" | "Good" | "Needs Improvement" | null = null;
+    if (liveQuality !== null) {
+      rating = liveQuality >= 75 ? "Excellent" : liveQuality >= 50 ? "Good" : "Needs Improvement";
+    }
+    const statusLabel = !live
+      ? "Camera Not Started"
+      : isPaused
+        ? "Enrollment Paused"
+        : isCapturingFrame.current
+          ? "Capturing Samples"
+          : palmInFrame
+            ? "Face Detected"
+            : "Camera Ready";
+
+    onTelemetryChange?.({
+      live,
+      ready,
+      palmInFrame,
+      faceCentered,
+      liveQuality,
+      qualityRating: rating,
+      lightingOk: !error || !error.includes("dark") && !error.includes("overexposed"),
+      isPaused,
+      statusLabel,
+    });
+  }, [live, ready, palmInFrame, faceCentered, liveQuality, isPaused, error, onTelemetryChange]);
 
   const release = useCallback(() => {
     seq.current++;
@@ -343,10 +393,25 @@ export function PalmCamera({
     setPending(false);
     setLiveQuality(null);
     setPalmInFrame(false);
+    setIsPaused(false);
     stableTicks.current = 0;
   }, [release]);
 
-  // Ensure camera hardware tracks stop immediately when leaving page, hiding tab, or locking phone
+  // Track pause and resume smoothly
+  const togglePause = useCallback(() => {
+    if (!live || !stream.current) return;
+    if (isPaused) {
+      stream.current.getVideoTracks().forEach((t) => (t.enabled = true));
+      if (video.current) void video.current.play();
+      setIsPaused(false);
+    } else {
+      stream.current.getVideoTracks().forEach((t) => (t.enabled = false));
+      if (video.current) video.current.pause();
+      setIsPaused(true);
+    }
+  }, [live, isPaused]);
+
+  // Clean hardware tracks on page leave or unmount
   useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState === "hidden") stop();
@@ -361,6 +426,7 @@ export function PalmCamera({
     };
   }, [release, stop]);
 
+  // Enumerate camera devices
   useEffect(() => {
     const media = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
     if (!media) return;
@@ -384,6 +450,7 @@ export function PalmCamera({
     };
   }, []);
 
+  // Handle pre-acquired stream from enrollment parent
   useEffect(() => {
     if (!initialStream) return;
     const videoTracks = initialStream.getVideoTracks();
@@ -395,8 +462,7 @@ export function PalmCamera({
     const track = videoTracks[0];
     track.onended = () => {
       stop();
-      const interruptedMsg =
-        "Camera disconnected or interrupted by OS. Tap Start camera to resume.";
+      const interruptedMsg = "Camera disconnected or interrupted by OS. Tap Start Camera to resume.";
       setError(interruptedMsg);
       onCameraStateChange?.({
         status: "error",
@@ -436,10 +502,9 @@ export function PalmCamera({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialStream]);
 
+  // Autostart stream if needed
   useEffect(() => {
-    const hasLiveInitial = Boolean(
-      initialStream?.getVideoTracks().some((t) => t.readyState === "live"),
-    );
+    const hasLiveInitial = Boolean(initialStream?.getVideoTracks().some((t) => t.readyState === "live"));
     if (
       autoStart &&
       !hasLiveInitial &&
@@ -453,7 +518,7 @@ export function PalmCamera({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoStart, purpose]);
 
-  // Stop tracks automatically once target frames reached
+  // Automatically stop tracks once target frames reached
   useEffect(() => {
     if (purpose !== "payment" && currentCount >= targetFrames && live) {
       const timer = window.setTimeout(stop, 0);
@@ -482,8 +547,7 @@ export function PalmCamera({
       const track = media.getVideoTracks()[0];
       track.onended = () => {
         stop();
-        const interruptedMsg =
-          "Camera disconnected or interrupted by OS. Tap Start camera to resume.";
+        const interruptedMsg = "Camera disconnected or interrupted by OS. Tap Start Camera to resume.";
         setError(interruptedMsg);
         onCameraStateChange?.({
           status: "error",
@@ -544,6 +608,11 @@ export function PalmCamera({
         return;
       }
       const image = c.toDataURL("image/jpeg", 0.78);
+      setFlashActive(true);
+      setCapturedFeedback(true);
+      setTimeout(() => setFlashActive(false), 150);
+      setTimeout(() => setCapturedFeedback(false), 1200);
+
       if (!autoMode) {
         stop();
       }
@@ -560,7 +629,7 @@ export function PalmCamera({
 
   // Automatic multi-frame capture interval
   useEffect(() => {
-    if (!live || !ready || !autoMode) return;
+    if (!live || !ready || !autoMode || isPaused) return;
 
     const tickMs = purpose === "payment" ? 250 : 190;
     const minInterval = purpose === "payment" ? 450 : 210;
@@ -620,7 +689,7 @@ export function PalmCamera({
         const m = frameMetrics(imgData.data, aW, aH);
         setLiveQuality(m.quality);
         if (m.sharpness < 4.0) {
-          setError("Hold the phone steady — image is slightly blurry.");
+          setError("Hold steady — frame is slightly blurry.");
           return;
         }
         setError("");
@@ -665,7 +734,9 @@ export function PalmCamera({
           lastCaptureTime.current = now;
           const image = uc.toDataURL("image/jpeg", 0.72);
           setFlashActive(true);
+          setCapturedFeedback(true);
           setTimeout(() => setFlashActive(false), 120);
+          setTimeout(() => setCapturedFeedback(false), 1200);
 
           onCapture({
             source: "browser-rgb",
@@ -675,14 +746,14 @@ export function PalmCamera({
           });
         }
       } catch {
-        // Ignored during stream fluctuations
+        // Handled during stream fluctuations
       } finally {
         isCapturingFrame.current = false;
       }
     }, tickMs);
 
     return () => clearInterval(interval);
-  }, [live, ready, autoMode, currentCount, targetFrames, onCapture, stop, purpose]);
+  }, [live, ready, autoMode, isPaused, currentCount, targetFrames, onCapture, stop, purpose]);
 
   async function simulateBurst() {
     setSimulating(true);
@@ -695,20 +766,45 @@ export function PalmCamera({
 
   const isMirrored = facingMode === "user";
 
+  // Instruction overlay text determination
+  let overlayInstruction = "Position your face inside the frame";
+  if (!live) {
+    overlayInstruction = "Camera preview standby";
+  } else if (isPaused) {
+    overlayInstruction = "Enrollment paused • Tap Resume to continue";
+  } else if (capturedFeedback) {
+    overlayInstruction = "Sample captured successfully ✓";
+  } else if (!palmInFrame) {
+    overlayInstruction = "Position your face inside the guide";
+  } else if (!faceCentered) {
+    overlayInstruction = "Center your face in the oval guide";
+  } else if (error) {
+    overlayInstruction = error;
+  } else if (autoMode) {
+    overlayInstruction =
+      currentCount < Math.round(targetFrames * 0.35)
+        ? "Look straight ahead • Capturing..."
+        : currentCount < Math.round(targetFrames * 0.7)
+          ? "Turn slightly left • Capturing..."
+          : "Turn slightly right • Capturing...";
+  } else {
+    overlayInstruction = "Face detected • Ready to capture";
+  }
+
   return (
-    <div className={fullscreenMobile ? "stack camera-fullscreen-mobile" : "stack"}>
+    <div className="face-enrollment-terminal">
       {insecureContext && (
         <div
           style={{
-            padding: "0.75rem 1rem",
-            borderRadius: "0.5rem",
-            background: "#fef2f2",
-            border: "1px solid #fecaca",
-            color: "#991b1b",
+            padding: "0.85rem 1rem",
+            borderRadius: "10px",
+            background: "#FEF2F2",
+            border: "1px solid #FECACA",
+            color: "#991B1B",
             fontSize: "0.84rem",
             display: "flex",
             alignItems: "center",
-            gap: "0.5rem",
+            gap: "0.6rem",
           }}
         >
           <ShieldAlert size={18} style={{ flexShrink: 0 }} />
@@ -718,100 +814,14 @@ export function PalmCamera({
         </div>
       )}
 
-      <div className="panel-title">
-        <div>
-          <h2>{purpose === "payment" ? "Biometric Face Scanner" : "Live Front Camera"}</h2>
-          <span className="pill">
-            {purpose === "payment" ? "Live Identification" : "Live Webcam · No Gallery Upload"}
-          </span>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
-          {autoCapture && (
-            <label style={{ display: "flex", alignItems: "center", gap: "0.45rem", fontSize: "0.85rem", cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={autoMode}
-                onChange={(e) => setAutoMode(e.target.checked)}
-              />
-              {purpose === "payment" ? "Auto-detect face" : "Auto-capture"}
-            </label>
-          )}
-          <button
-            type="button"
-            onClick={() => setFullscreenMobile((v) => !v)}
-            aria-label={fullscreenMobile ? "Exit full-screen preview" : "Full-screen camera preview"}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "0.3rem",
-              fontSize: "0.78rem",
-              padding: "0.35rem 0.6rem",
-              borderRadius: "0.4rem",
-              border: "1px solid var(--line)",
-              background: "var(--panel)",
-              color: "var(--text)",
-            }}
-          >
-            {fullscreenMobile ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-            <span>{fullscreenMobile ? "Compact" : "Expand"}</span>
-          </button>
-        </div>
-      </div>
-
-      {autoCapture && (
-        <div
-          style={{
-            background: purpose === "payment" ? (palmInFrame ? "#f0fdf4" : "#fffbeb") : "var(--hover)",
-            border: purpose === "payment" ? (palmInFrame ? "1px solid #bbf7d0" : "1px solid #fde68a") : "1px solid var(--line)",
-            color: purpose === "payment" ? (palmInFrame ? "#166534" : "#92400e") : "var(--text)",
-            padding: "0.7rem 0.9rem",
-            borderRadius: "0.5rem",
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: "0.5rem",
-            fontSize: "0.84rem",
-          }}
-        >
-          <div>
-            {purpose === "payment" ? (
-              <span style={{ display: "flex", alignItems: "center", gap: "0.5rem", fontWeight: 600 }}>
-                <span
-                  style={{
-                    display: "inline-block",
-                    width: "8px",
-                    height: "8px",
-                    borderRadius: "50%",
-                    background: palmInFrame ? "#16a34a" : "#f59e0b",
-                  }}
-                />
-                {palmInFrame
-                  ? faceCentered
-                    ? "Face aligned • Scanning biometrics"
-                    : "Center face inside the oval guide"
-                  : "Position customer face inside the oval guide"}
-              </span>
-            ) : (
-              <span>
-                <strong>Live Samples:</strong> {currentCount} / {targetFrames}
-                {palmInFrame && !faceCentered ? " · Center face in oval" : ""}
-              </span>
-            )}
-          </div>
-          {liveQuality !== null && (
-            <div style={{ color: liveQuality > 65 ? "#16a34a" : "#d97706", fontWeight: 600 }}>
-              Quality: {liveQuality}%
-            </div>
-          )}
-        </div>
-      )}
-
-      <div className="grid-2" style={{ gap: "0.75rem" }}>
-        <label className="field">
-          Camera lens
+      {/* Top Toolbar: Camera Lens Selector & Quick Controls */}
+      <div className="camera-controls-strip">
+        <div className="lens-selector-wrapper">
+          <Camera size={16} style={{ color: "#0DB7A8", flexShrink: 0 }} />
           <select
             value={selected}
+            aria-label="Select camera lens"
+            className="lens-select-field"
             onChange={(e) => {
               stop();
               setSelected(e.target.value);
@@ -824,110 +834,150 @@ export function PalmCamera({
               .filter((d) => d.deviceId)
               .map((d, i) => (
                 <option key={`cam-${d.deviceId}-${i}`} value={d.deviceId}>
-                  {d.label || "Camera " + (i + 1)}
+                  {d.label || `Camera ${i + 1}`}
                 </option>
               ))}
           </select>
-        </label>
+        </div>
 
-        {purpose === "payment" && (
-          <div style={{ display: "flex", alignItems: "flex-end" }}>
-            <Button
+        <div className="preview-toolbar-actions">
+          {live && (
+            <button
               type="button"
-              variant="outline"
-              style={{ width: "100%" }}
-              onClick={() => {
-                const next = facingMode === "user" ? "environment" : "user";
-                setSelected("");
-                setFacingMode(next);
-                if (live) void start(next);
+              onClick={togglePause}
+              className="preview-tool-btn"
+              title={isPaused ? "Resume camera preview" : "Pause camera preview"}
+            >
+              {isPaused ? <Play size={13} style={{ color: "#0DB7A8" }} /> : <Pause size={13} />}
+              <span>{isPaused ? "Resume" : "Pause"}</span>
+            </button>
+          )}
+
+          {autoCapture && (
+            <label
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                fontSize: "0.82rem",
+                fontWeight: 650,
+                color: "#11182D",
+                cursor: "pointer",
+                padding: "6px 10px",
+                borderRadius: "8px",
+                background: "#F8FAFC",
+                border: "1px solid #E2E8F0",
               }}
             >
-              <RefreshCw size={15} />
-              Switch to {facingMode === "user" ? "Rear" : "Front"} Camera
-            </Button>
-          </div>
-        )}
+              <input
+                type="checkbox"
+                checked={autoMode}
+                onChange={(e) => setAutoMode(e.target.checked)}
+                style={{ accentColor: "#0DB7A8" }}
+              />
+              <span>Auto-capture</span>
+            </label>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setExpandedModal(true)}
+            className="preview-tool-btn"
+            title="Expand camera preview"
+          >
+            <Maximize2 size={13} />
+            <span>Expand</span>
+          </button>
+        </div>
       </div>
 
-      <div className="camera-stage mobile-portrait-stage">
+      {/* Main Camera Viewport Area */}
+      <div className="camera-preview-modern">
         <video
           ref={video}
           autoPlay
           playsInline
           muted
           onLoadedData={() => setReady(true)}
-          aria-label="Live camera preview"
+          aria-label="Live biometric face preview"
+          className="camera-video-stream"
           style={{
             transform: isMirrored ? "scaleX(-1)" : undefined,
+            filter: flashActive ? "brightness(1.6)" : undefined,
           }}
         />
-        <div
-          className="guide face-oval-guide"
-          style={{
-            borderRadius: "50% / 60%",
-            borderColor: flashActive
-              ? "#14b8a6"
-              : palmInFrame
-                ? "#10b981"
-                : "rgba(203, 213, 225, 0.75)",
-            boxShadow: flashActive
-              ? "0 0 24px #14b8a6"
-              : palmInFrame
-                ? "0 0 20px rgba(16, 185, 129, 0.45)"
-                : undefined,
-            transition: "all 0.15s ease",
-          }}
-        >
-          <span />
-          <span />
-          <span />
-          <span />
-          {!live && <ScanFace size={52} strokeWidth={1.2} />}
-        </div>
-        <small>
-          {live
-            ? autoMode
-              ? purpose === "payment"
-                ? palmInFrame
-                  ? "Face detected — running MiniFASNet liveness & ArcFace match..."
-                  : "Align face inside the oval guide"
-                : `Auto-capturing (${currentCount}/${targetFrames}) — ${
-                    currentCount < Math.round(targetFrames * 0.35)
-                      ? "Look straight ahead"
-                      : currentCount < Math.round(targetFrames * 0.7)
-                        ? "Turn slightly left"
-                        : "Turn slightly right"
-                  }`
-              : "Align your face inside the oval guide"
-            : "Camera preview stopped"}
-        </small>
-      </div>
 
-      <p className="hint">
-        Use bright, even lighting and hold your phone at eye level. Photo uploads and screen replays are blocked by MiniFASNet liveness protection.
-      </p>
+        {/* 4 Corner Alignment Brackets */}
+        <div className="reticle-corner-bracket bracket-tl" />
+        <div className="reticle-corner-bracket bracket-tr" />
+        <div className="reticle-corner-bracket bracket-bl" />
+        <div className="reticle-corner-bracket bracket-br" />
+
+        {/* Biometric Face Guide Reticle */}
+        <div
+          className={`face-guide-reticle ${
+            isPaused ? "paused" : palmInFrame ? (!faceCentered ? "warning" : "detected") : ""
+          }`}
+        >
+          {palmInFrame && !isPaused && <div className="reticle-scan-beam" />}
+          {!live && <ScanFace size={54} strokeWidth={1.2} style={{ color: "#0DB7A8", opacity: 0.75 }} />}
+        </div>
+
+        {/* Real-Time Instruction Overlay Pill */}
+        <div className="camera-instruction-pill" role="status" aria-live="polite">
+          <span
+            className={`instruction-pulse-dot ${
+              !live || isPaused || (!faceCentered && palmInFrame) ? "dot-amber" : ""
+            }`}
+          />
+          <span>{overlayInstruction}</span>
+        </div>
+      </div>
 
       {error && <Failure error={error} retry={() => void start()} />}
 
-      <div className="actions">
+      {/* Capture Action Buttons */}
+      <div className="camera-actions-row">
         {live ? (
           <>
-            <Button onClick={capture} disabled={!ready}>
-              <Camera size={16} />
-              Capture image
-            </Button>
-            <Button variant="outline" onClick={stop}>
-              <VideoOff size={16} />
-              Stop preview
-            </Button>
+            <button
+              type="button"
+              className="btn-capture-teal"
+              onClick={capture}
+              disabled={!ready || isPaused || isCapturingFrame.current}
+            >
+              <Camera size={17} />
+              <span>{isCapturingFrame.current ? "Capturing Sample..." : "Capture Image"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-camera-secondary"
+              onClick={togglePause}
+            >
+              {isPaused ? <Play size={15} /> : <Pause size={15} />}
+              <span>{isPaused ? "Resume Camera" : "Pause Camera"}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-camera-secondary"
+              onClick={stop}
+            >
+              <VideoOff size={15} />
+              <span>Stop Preview</span>
+            </button>
           </>
         ) : (
-          <Button onClick={() => void start()} disabled={pending}>
-            <Camera size={16} />
-            {pending ? "Requesting camera…" : "Start camera"}
-          </Button>
+          <button
+            type="button"
+            className="btn-capture-teal"
+            onClick={() => void start()}
+            disabled={pending}
+          >
+            <Camera size={17} />
+            <span>{pending ? "Connecting Camera..." : "Start Camera"}</span>
+          </button>
         )}
+
         {mock && (
           <>
             <Button
@@ -953,6 +1003,75 @@ export function PalmCamera({
           </>
         )}
       </div>
+
+      {/* Expanded Modal Preview */}
+      {expandedModal && (
+        <div
+          className="camera-modal-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Expanded Camera View"
+          onClick={() => setExpandedModal(false)}
+        >
+          <div className="camera-modal-container" onClick={(e) => e.stopPropagation()}>
+            <div className="camera-modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                <ScanFace size={20} style={{ color: "#0DB7A8" }} />
+                <h3 style={{ margin: 0, fontSize: "1.1rem", fontWeight: 750, color: "#11182D" }}>
+                  Expanded Biometric Camera Preview
+                </h3>
+              </div>
+              <button
+                type="button"
+                className="camera-modal-close-btn"
+                onClick={() => setExpandedModal(false)}
+                aria-label="Close expanded preview"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="camera-preview-modern" style={{ minHeight: "480px" }}>
+              <video
+                autoPlay
+                playsInline
+                muted
+                ref={(el) => {
+                  if (el && stream.current) {
+                    el.srcObject = stream.current;
+                  }
+                }}
+                className="camera-video-stream"
+                style={{ transform: isMirrored ? "scaleX(-1)" : undefined }}
+              />
+              <div className="reticle-corner-bracket bracket-tl" />
+              <div className="reticle-corner-bracket bracket-tr" />
+              <div className="reticle-corner-bracket bracket-bl" />
+              <div className="reticle-corner-bracket bracket-br" />
+              <div className={`face-guide-reticle ${palmInFrame ? "detected" : ""}`}>
+                {palmInFrame && <div className="reticle-scan-beam" />}
+              </div>
+              <div className="camera-instruction-pill">
+                <span className="instruction-pulse-dot" />
+                <span>{overlayInstruction}</span>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px" }}>
+              <span style={{ fontSize: "0.85rem", color: "#64748B" }}>
+                {live ? "● 30 FPS • Ultra-Low Latency Biometric Scan" : "Camera disconnected"}
+              </span>
+              <button
+                type="button"
+                className="btn-camera-secondary"
+                onClick={() => setExpandedModal(false)}
+              >
+                Done / Close Preview
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -969,7 +1088,7 @@ export function Review({ sample }: { sample: Capture }) {
         />
       ) : (
         <div className="fixture">
-          <ScanFace size={52} strokeWidth={1} />
+          <ScanFace size={52} strokeWidth={1} style={{ color: "#0DB7A8" }} />
           <strong>
             {sample.source === "nir-device" || sample.source === "face-scanner"
               ? "Scanner capture received"

@@ -112,6 +112,7 @@ async def register(req: RegisterRequest, request: Request, db: AsyncSession = De
         identity_verified=False,
         identity_verification_level="none",
         payment_eligible=False,
+        express_checkout_enabled=False,
     )
     db.add(new_user)
     await db.flush()
@@ -468,6 +469,8 @@ async def accept_biometric_consent(
 
     current_user.privacy_notice_version = privacy_notice_version
     current_user.privacy_notice_accepted_at = now
+    if current_user.role == "user":
+        current_user.express_checkout_enabled = True
 
     client_ip = request.client.host if request.client else "unknown"
     ip_hash = hashlib.sha256(f"{settings.SECRET_KEY}:{client_ip}".encode("utf-8")).hexdigest()

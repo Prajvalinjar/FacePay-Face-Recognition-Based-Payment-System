@@ -59,7 +59,10 @@ export function formatAuthError(error: unknown): {
       error.code === "BACKEND_UNREACHABLE"
     ) {
       return {
-        message: "Authentication service is temporarily unavailable. Please retry.",
+        message:
+          process.env.NODE_ENV !== "production" && error.message
+            ? error.message
+            : "Authentication service is temporarily unavailable. Please retry.",
         retryable: true,
       };
     }
@@ -87,6 +90,12 @@ export function formatAuthError(error: unknown): {
         retryable: false,
       };
     }
+    if (error.status === 409) {
+      return {
+        message: "An account with this email already exists. Please sign in instead.",
+        retryable: false,
+      };
+    }
     return { message: error.message, retryable: error.status >= 500 };
   }
   if (error instanceof Error) {
@@ -102,6 +111,7 @@ export function AuthForm({
   next,
   expired,
   unavailable = false,
+  initialEmail = "",
 }: {
   flow: Flow;
   mock: boolean;
@@ -109,6 +119,7 @@ export function AuthForm({
   next: string;
   expired: boolean;
   unavailable?: boolean;
+  initialEmail?: string;
 }) {
   const [message, setMessage] = useState("");
   const [resetToken, setResetToken] = useState("");
@@ -149,7 +160,7 @@ export function AuthForm({
   const form = useForm<Values>({
     resolver: zodResolver(schema),
     defaultValues: {
-      email: "",
+      email: initialEmail || "",
       password: "",
       name: "",
       phone: "",
@@ -317,19 +328,41 @@ export function AuthForm({
               )}
               {action.error && (() => {
                 const details = formatAuthError(action.error);
+                const isConflict =
+                  action.error instanceof ApiError && action.error.status === 409;
                 return (
-                  <Failure
-                    error={details.message}
-                    retry={
-                      details.retryable
-                        ? () => {
-                            if (!action.isPending) {
-                              void form.handleSubmit((v) => action.mutate(v))();
+                  <div className="stack" style={{ gap: "0.5rem" }}>
+                    <Failure
+                      error={details.message}
+                      retry={
+                        details.retryable
+                          ? () => {
+                              if (!action.isPending) {
+                                void form.handleSubmit((v) => action.mutate(v))();
+                              }
                             }
-                          }
-                        : undefined
-                    }
-                  />
+                          : undefined
+                      }
+                    />
+                    {isConflict && (
+                      <Link
+                        href={`/login?email=${encodeURIComponent(form.getValues("email") || "")}`}
+                        className="btn primary"
+                        style={{
+                          textAlign: "center",
+                          textDecoration: "none",
+                          padding: "0.625rem 1rem",
+                          borderRadius: "0.5rem",
+                          fontSize: "0.875rem",
+                          fontWeight: 600,
+                          backgroundColor: "#6366f1",
+                          color: "#ffffff",
+                        }}
+                      >
+                        Sign in with this account →
+                      </Link>
+                    )}
+                  </div>
                 );
               })()}
               <Button

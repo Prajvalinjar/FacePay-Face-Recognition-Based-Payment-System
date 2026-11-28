@@ -46,3 +46,4 @@ ml_engine/models/buffalo_s/1k3d68.onnx
 
 # Cloned upstream sub-repo
 ml_engine/silent_face_anti_spoofing/
+.originkit/
