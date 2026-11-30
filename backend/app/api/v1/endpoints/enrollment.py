@@ -117,7 +117,16 @@ async def resolve_biometric_state(user: User, db: AsyncSession) -> Dict[str, Any
             lifecycle_state = "REVOKED"
         elif tmpl.status == "Active":
             ret_exp = _ensure_utc(tmpl.retention_expires_at)
-            if ret_exp and ret_exp < now:
+            compat = ml_adapter.assess_template_compatibility(
+                model_version=getattr(tmpl, "model_version", None),
+                preprocessing_version=getattr(tmpl, "preprocessing_version", None),
+                encrypted_template=tmpl.template_data if len(tmpl.template_data or "") >= 32 else None,
+            )
+            if not compat["compatible"]:
+                canonical = "RE_ENROLLMENT_REQUIRED"
+                raw_status = "ReEnrollmentRequired"
+                lifecycle_state = "REJECTED"
+            elif ret_exp and ret_exp < now:
                 canonical = "RE_ENROLLMENT_REQUIRED"
                 raw_status = "ReEnrollmentRequired"
                 lifecycle_state = "REJECTED"
@@ -563,16 +572,22 @@ async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: A
 
     rep_matrix, consistent_count = ml_adapter.select_representative_embeddings(frames)
 
-    # Cross-account duplicate check (isolated per-user; decrypts each stored template at most once)
+    # Cross-account duplicate check (skips incompatible/corrupted legacy records cleanly)
     other_tmpls_res = await db.execute(
         select(BiometricTemplate)
         .where(
             BiometricTemplate.status.in_(["Active", "ReviewRequired"]),
-            BiometricTemplate.user_id != current_user.id
+            BiometricTemplate.user_id != current_user.id,
         )
     )
     other_templates = [
-        {"user_id": t.user_id, "template_id": t.id, "encrypted_template": t.template_data}
+        {
+            "user_id": t.user_id,
+            "template_id": t.id,
+            "encrypted_template": t.template_data,
+            "model_version": t.model_version,
+            "preprocessing_version": t.preprocessing_version,
+        }
         for t in other_tmpls_res.scalars().all()
     ]
 
@@ -585,15 +600,16 @@ async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: A
         cand_primary = rep_matrix[0] if rep_matrix.ndim == 2 else rep_matrix
         cand_norm = float(np.linalg.norm(cand_primary)) + 1e-8
         for item in other_templates:
-            try:
-                cand_vec = ml_adapter.decrypt_template_to_vector(item["encrypted_template"])
-            except Exception:
+            compat = ml_adapter.assess_template_compatibility(
+                model_version=item.get("model_version"),
+                preprocessing_version=item.get("preprocessing_version"),
+                encrypted_template=item["encrypted_template"],
+            )
+            if not compat["compatible"] or compat["vector"] is None:
                 continue
-            if cand_vec.ndim == 2:
-                sims = np.dot(cand_vec, cand_primary) / (np.linalg.norm(cand_vec, axis=1) * cand_norm + 1e-8)
-                sim = float(np.max(sims))
-            else:
-                sim = float(np.dot(cand_primary, cand_vec) / (cand_norm * float(np.linalg.norm(cand_vec)) + 1e-8))
+            cand_vec = compat["vector"]
+            sims = np.dot(cand_vec, cand_primary) / (np.linalg.norm(cand_vec, axis=1) * cand_norm + 1e-8)
+            sim = float(np.max(sims))
             if best_dup is None or sim > best_dup["similarity"]:
                 best_dup = {
                     "matched_user_id": item["user_id"],
@@ -757,6 +773,7 @@ async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: A
         enrollment.status = "completed"
         enrollment.message = final_msg
         await db.commit()
+        ml_adapter.invalidate_template_cache()
     except Exception as e:
         await db.rollback()
         try:
@@ -1273,6 +1290,7 @@ async def delete_my_biometric_data(
         details={"deleted_at": now.isoformat(), "reason": "user_self_deletion"}
     ))
     await db.commit()
+    ml_adapter.invalidate_template_cache()
 
     return {
         "deleted": True,

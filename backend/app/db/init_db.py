@@ -129,8 +129,17 @@ def ensure_sqlite_columns(sync_conn) -> None:
             "CREATE UNIQUE INDEX IF NOT EXISTS ix_cashfree_topup_orders_idempotency_key "
             "ON cashfree_topup_orders (idempotency_key)"
         )
+        for idx_sql in (
+            "CREATE INDEX IF NOT EXISTS ix_biometric_templates_status_user ON biometric_templates (status, user_id)",
+            "CREATE INDEX IF NOT EXISTS ix_biometric_templates_user_status_ver ON biometric_templates (user_id, status, version)",
+            "CREATE INDEX IF NOT EXISTS ix_payment_sessions_merchant_created ON payment_sessions (merchant_user_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_payment_sessions_cust_status_live ON payment_sessions (customer_user_id, status, liveness_status)",
+            "CREATE INDEX IF NOT EXISTS ix_ledger_entries_wallet_created ON ledger_entries (wallet_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_enrollments_user_status_created ON enrollments (user_id, status, created_at)",
+        ):
+            sync_conn.exec_driver_sql(idx_sql)
     except Exception as e:
-        print(f"[!] Index notice (cashfree_topup_orders): {e}")
+        print(f"[!] Index notice: {e}")
     try:
         sync_conn.exec_driver_sql(
             "UPDATE users SET express_max_amount_paise = 200000 "

@@ -22,8 +22,10 @@
 
 `UPI`, `Card`, and `Cash` remain display-only placeholders; only simulated FacePay ledger transfers settle invoices.
 
-## Security & simulation safeguards
+## Security, compatibility & maintenance safeguards
 
 - `settings.is_express_checkout_enabled()` disables Express whenever `PAYMENT_MODE=production`, `REAL_MONEY_PAYMENTS_ENABLED=True`, `FACEPAY_DEMO_MODE=False`, or `FACEPAY_EXPRESS_ENABLED=False`.
+- Single-frame `/scan` always requires a separate randomized active-liveness gesture (`HEAD_NOD` / `HEAD_TURN` / `HEAD_TILT`) via `/merchant/payments/{id}/verify-liveness` (or `/express-authorize` for consented Express transactions) before any customer authorization or wallet debit occurs.
 - Settlement runs through `_settle_payment_atomically` with deterministic `SELECT ... FOR UPDATE` wallet locks on PostgreSQL / `BEGIN IMMEDIATE` on SQLite, balanced double-entry `LedgerEntry` rows, idempotency protection, and single-use nonce burning before ML inference.
-- Production Supabase and live deployments are untouched until explicitly promoted.
+- Incompatible legacy or corrupted biometric templates are isolated per-record so valid `512`-d ArcFace enrollments continue matching normally while affected users see a targeted re-enrollment prompt (`python -m backend.app.db.repair_biometrics` for dry-run audit).
+- Production Supabase and live deployments remain untouched until explicitly promoted via [DEPLOYMENT_ROLLOUT_PLAN.md](./DEPLOYMENT_ROLLOUT_PLAN.md).

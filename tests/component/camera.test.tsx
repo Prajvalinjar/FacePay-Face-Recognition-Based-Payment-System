@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { PalmCamera, frameFeedback } from "@/components/camera/palm-camera";
+import { BiometricCameraScanner } from "@/components/camera/biometric-camera-scanner";
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -59,4 +60,67 @@ it("describes missing hardware", async () => {
   expect((await screen.findByRole("alert")).textContent).toContain(
     "No camera detected",
   );
+});
+
+it("keeps BiometricCameraScanner stream alive without restarting on re-renders or hint updates", async () => {
+  const stopTrack = vi.fn();
+  const fakeStream = {
+    getVideoTracks: () => [{ readyState: "live", stop: stopTrack, onended: null }],
+    getTracks: () => [{ readyState: "live", stop: stopTrack, onended: null }],
+  } as unknown as MediaStream;
+  const getUserMedia = vi.fn().mockResolvedValue(fakeStream);
+  Object.defineProperty(navigator, "mediaDevices", {
+    configurable: true,
+    value: { getUserMedia, enumerateDevices: async () => [] },
+  });
+  Object.defineProperty(HTMLMediaElement.prototype, "play", {
+    configurable: true,
+    value: vi.fn().mockResolvedValue(undefined),
+  });
+  Object.defineProperty(HTMLMediaElement.prototype, "readyState", {
+    configurable: true,
+    get: () => 2,
+  });
+  Object.defineProperty(HTMLMediaElement.prototype, "videoWidth", {
+    configurable: true,
+    get: () => 1280,
+  });
+  Object.defineProperty(HTMLMediaElement.prototype, "videoHeight", {
+    configurable: true,
+    get: () => 720,
+  });
+
+  const { rerender, unmount } = render(
+    <BiometricCameraScanner
+      isActive={true}
+      isScanning={false}
+      liveHint="Scan customer face"
+      onCaptureFrame={vi.fn()}
+    />,
+  );
+  await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+
+  // Re-render with new callback identities, scanning state, and liveHint updates
+  rerender(
+    <BiometricCameraScanner
+      isActive={true}
+      isScanning={true}
+      liveHint="Face Matched · Perform nod"
+      onCaptureFrame={() => {}}
+    />,
+  );
+  rerender(
+    <BiometricCameraScanner
+      isActive={true}
+      isScanning={false}
+      liveHint="Retry gentle head turn"
+      onCaptureFrame={() => {}}
+    />,
+  );
+
+  expect(getUserMedia).toHaveBeenCalledTimes(1);
+  expect(stopTrack).not.toHaveBeenCalled();
+
+  unmount();
+  expect(stopTrack).toHaveBeenCalledTimes(1);
 });

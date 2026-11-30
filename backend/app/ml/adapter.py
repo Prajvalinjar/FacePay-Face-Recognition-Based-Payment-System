@@ -49,6 +49,266 @@ class MLBiometricAdapter:
         )
 
         self.validation_status: str = "VALIDATED_INSIGHTFACE_BUFFALO_S"
+        # Keyed by template_id -> (cache_stamp, unit_normalized_2d_vectors (K, D))
+        self._decrypted_cache: Dict[str, Tuple[str, np.ndarray]] = {}
+        self._assembled_cache: Dict[Tuple[str, ...], Tuple[Tuple[Tuple[str, str, str], ...], Optional[np.ndarray], List[Dict[str, Any]]]] = {}
+
+    def warm_up(self) -> None:
+        """
+        Execute one dry-run inference pass across SCRFD, ArcFace, and MiniFASNet PAD
+        at startup so the first customer scan avoids ONNX/PyTorch graph warmup latency.
+        """
+        try:
+            dummy_face = np.full((112, 112, 3), 128, dtype=np.uint8)
+            dummy_frame = np.full((320, 320, 3), 128, dtype=np.uint8)
+            if self.detector.is_available():
+                _ = self.detector.detect(dummy_frame)
+            if self.recognizer.is_available():
+                _ = self.recognizer.extract_feature(dummy_face)
+            if self.pad.is_available():
+                _ = self.pad.evaluate(dummy_face, dummy_frame, face_box=(90, 60, 140, 180))
+        except Exception as exc:
+            print(f"[FACEPAY-WARMUP-WARNING] Warmup exception (non-fatal): {exc}")
+
+    def invalidate_template_cache(self, template_id: Optional[str] = None) -> None:
+        """Invalidate cached decrypted biometric vectors after enrollment/review/revocation changes."""
+        if template_id:
+            self._decrypted_cache.pop(template_id, None)
+        else:
+            self._decrypted_cache.clear()
+        self._assembled_cache.clear()
+
+    def assess_template_compatibility(
+        self,
+        *,
+        model_version: Optional[str],
+        preprocessing_version: Optional[str] = None,
+        encrypted_template: Optional[str] = None,
+        vector: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        """
+        Validate whether a stored BiometricTemplate matches the active recognition engine.
+        Does not mutate database rows and never silently interprets incompatible dimensions.
+        """
+        active_model = self.recognizer.model_version if self.recognizer.is_available() else self.model_version
+        expected_dim = int(getattr(self.recognizer, "embedding_dim", 512) or 512)
+
+        if model_version and model_version != active_model:
+            return {
+                "compatible": False,
+                "code": "VERSION_MISMATCH",
+                "reason": (
+                    f"Template uses legacy model '{model_version}', which is incompatible with active engine "
+                    f"'{active_model}'. Targeted re-enrollment is required."
+                ),
+                "vector": None,
+                "dim": None,
+            }
+
+        allowed_preproc = {self.preprocessing_version, "face_align_112_v1", "", None}
+        if preprocessing_version not in allowed_preproc:
+            return {
+                "compatible": False,
+                "code": "PREPROCESSING_MISMATCH",
+                "reason": f"Incompatible preprocessing pipeline '{preprocessing_version}'.",
+                "vector": None,
+                "dim": None,
+            }
+
+        arr = vector
+        if arr is None and encrypted_template is not None:
+            try:
+                raw_bytes = decrypt_biometric_template(encrypted_template)
+            except Exception as exc:
+                return {
+                    "compatible": False,
+                    "code": "CORRUPT_TEMPLATE",
+                    "reason": f"Biometric ciphertext could not be decrypted ({type(exc).__name__}).",
+                    "vector": None,
+                    "dim": None,
+                }
+            if len(raw_bytes) == 0 or len(raw_bytes) % 4 != 0:
+                return {
+                    "compatible": False,
+                    "code": "CORRUPT_TEMPLATE",
+                    "reason": "Decrypted biometric payload byte length is invalid.",
+                    "vector": None,
+                    "dim": None,
+                }
+            arr = np.frombuffer(raw_bytes, dtype=np.float32)
+
+        if arr is None:
+            return {"compatible": True, "code": None, "reason": None, "vector": None, "dim": expected_dim}
+
+        arr_np = np.asarray(arr, dtype=np.float32)
+        if arr_np.size == 0 or not np.all(np.isfinite(arr_np)):
+            return {
+                "compatible": False,
+                "code": "CORRUPT_TEMPLATE",
+                "reason": "Biometric vector contains empty or non-finite values.",
+                "vector": None,
+                "dim": None,
+            }
+
+        if arr_np.ndim == 1:
+            if arr_np.size % expected_dim != 0:
+                return {
+                    "compatible": False,
+                    "code": "DIMENSION_MISMATCH",
+                    "reason": f"Embedding byte vector length {arr_np.size} does not match expected {expected_dim}-d space.",
+                    "vector": None,
+                    "dim": int(arr_np.size),
+                }
+            mat = arr_np.reshape(-1, expected_dim)
+        elif arr_np.ndim == 2:
+            if arr_np.shape[1] != expected_dim:
+                return {
+                    "compatible": False,
+                    "code": "DIMENSION_MISMATCH",
+                    "reason": f"Embedding dimension {arr_np.shape[1]} does not match active {expected_dim}-d model.",
+                    "vector": None,
+                    "dim": int(arr_np.shape[1]),
+                }
+            mat = arr_np
+        else:
+            return {
+                "compatible": False,
+                "code": "CORRUPT_TEMPLATE",
+                "reason": "Unexpected embedding tensor rank.",
+                "vector": None,
+                "dim": None,
+            }
+
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        valid_rows = norms[:, 0] > 1e-8
+        if not np.any(valid_rows):
+            return {
+                "compatible": False,
+                "code": "CORRUPT_TEMPLATE",
+                "reason": "Biometric embedding vector has zero norm.",
+                "vector": None,
+                "dim": expected_dim,
+            }
+        unit_mat = (mat[valid_rows] / norms[valid_rows]).astype(np.float32)
+        return {
+            "compatible": True,
+            "code": None,
+            "reason": None,
+            "vector": unit_mat,
+            "dim": expected_dim,
+        }
+
+    async def get_enrolled_templates_cached(
+        self,
+        db: Any,
+        *,
+        statuses: Tuple[str, ...] = ("Active", "ReviewRequired"),
+        force_refresh: bool = False,
+    ) -> Tuple[Optional[np.ndarray], List[Dict[str, Any]], int, int]:
+        """
+        Load compatible enrolled vectors as a cached unit-normalized (R, D) BLAS matrix.
+        Fetches lightweight template metadata first; downloads ciphertext and runs AES-GCM
+        only for uncached or updated templates.
+        Returns: (matrix_or_None, row_meta, compatible_template_count, incompatible_template_count)
+        """
+        from sqlalchemy import select
+        from backend.app.db.models.biometric import BiometricTemplate
+        from backend.app.db.models.user import User
+
+        if force_refresh:
+            self.invalidate_template_cache()
+
+        meta_stmt = (
+            select(
+                BiometricTemplate.id,
+                BiometricTemplate.user_id,
+                BiometricTemplate.status,
+                BiometricTemplate.model_version,
+                BiometricTemplate.preprocessing_version,
+                BiometricTemplate.updated_at,
+                User.name,
+            )
+            .join(User, BiometricTemplate.user_id == User.id)
+            .where(BiometricTemplate.status.in_(list(statuses)), User.status == "active")
+            .order_by(BiometricTemplate.version.desc(), BiometricTemplate.created_at.desc())
+        )
+        rows = (await db.execute(meta_stmt)).all()
+        if not rows:
+            return None, [], 0, 0
+
+        status_key = tuple(sorted(statuses))
+        signature = tuple(
+            (str(r[0]), str(r[2]), str(r[5] or ""), str(r[3] or ""), str(r[6] or ""))
+            for r in rows
+        )
+        cached_bundle = self._assembled_cache.get(status_key)
+        if cached_bundle and cached_bundle[0] == signature:
+            mat, row_meta = cached_bundle[1], cached_bundle[2]
+            comp_cnt = len({(m["user_id"], m["template_id"]) for m in row_meta})
+            return mat, row_meta, comp_cnt, max(0, len(rows) - comp_cnt)
+
+        # Avoid duplicate active templates per user (newest version/created_at wins)
+        seen_users: set[str] = set()
+        candidate_rows = []
+        missing_ids: List[str] = []
+        for tmpl_id, user_id, tmpl_status, model_ver, preproc_ver, updated_at, uname in rows:
+            if user_id in seen_users:
+                continue
+            seen_users.add(user_id)
+            compat_meta = self.assess_template_compatibility(
+                model_version=model_ver,
+                preprocessing_version=preproc_ver,
+            )
+            if not compat_meta["compatible"]:
+                continue
+            stamp = f"{updated_at or ''}:{model_ver or ''}:{preproc_ver or ''}"
+            cached_vec = self._decrypted_cache.get(tmpl_id)
+            if not cached_vec or cached_vec[0] != stamp:
+                missing_ids.append(tmpl_id)
+            candidate_rows.append((tmpl_id, user_id, tmpl_status, model_ver, preproc_ver, stamp, uname))
+
+        if missing_ids:
+            cipher_rows = (
+                await db.execute(
+                    select(BiometricTemplate.id, BiometricTemplate.template_data).where(
+                        BiometricTemplate.id.in_(missing_ids)
+                    )
+                )
+            ).all()
+            cipher_map = {tid: cdata for tid, cdata in cipher_rows}
+            for tmpl_id, _uid, _st, model_ver, preproc_ver, stamp, _uname in candidate_rows:
+                if tmpl_id not in cipher_map:
+                    continue
+                compat = self.assess_template_compatibility(
+                    model_version=model_ver,
+                    preprocessing_version=preproc_ver,
+                    encrypted_template=cipher_map[tmpl_id],
+                )
+                if compat["compatible"] and compat["vector"] is not None:
+                    self._decrypted_cache[tmpl_id] = (stamp, compat["vector"])
+
+        blocks: List[np.ndarray] = []
+        row_meta: List[Dict[str, Any]] = []
+        compatible_count = 0
+        for tmpl_id, user_id, tmpl_status, _mv, _pv, stamp, uname in candidate_rows:
+            cached = self._decrypted_cache.get(tmpl_id)
+            if not cached or cached[0] != stamp:
+                continue
+            mat = cached[1]
+            compatible_count += 1
+            blocks.append(mat)
+            meta_entry = {
+                "template_id": tmpl_id,
+                "user_id": user_id,
+                "username": uname or "Customer",
+                "template_status": tmpl_status,
+            }
+            row_meta.extend([meta_entry] * int(mat.shape[0]))
+
+        full_mat = np.vstack(blocks).astype(np.float32) if blocks else None
+        self._assembled_cache[status_key] = (signature, full_mat, row_meta)
+        incompatible_count = max(0, len(seen_users) - compatible_count)
+        return full_mat, row_meta, compatible_count, incompatible_count
 
     def evaluate_liveness(
         self,
@@ -374,15 +634,17 @@ class MLBiometricAdapter:
         enrolled_templates: List[Dict[str, Any]],
         threshold: Optional[float] = None,
         input_mode: str = "RAW_RGB",
+        enrolled_matrix: Optional[np.ndarray] = None,
+        enrolled_meta: Optional[List[Dict[str, Any]]] = None,
+        incompatible_count: int = 0,
     ) -> Dict[str, Any]:
         """
         Open-set 1:N face identification against actively enrolled FacePay templates.
         Enforces:
         1. Model availability check -> MODEL_UNAVAILABLE
-        2. Detection and validation checks -> NO_FACE_DETECTED, MULTIPLE_FACES, POOR_QUALITY, etc.
-        3. Strict calibrated cosine similarity threshold (default: 0.45).
-        4. Candidate separation margin (0.04).
-        5. Template status verification.
+        2. Per-template model/dimension compatibility filtering (legacy records never crash 1:N matching).
+        3. Detection, quality, miniFASNet PAD -> NO_FACE_DETECTED, MULTIPLE_FACES, SPOOF, etc.
+        4. Calibrated cosine similarity threshold and candidate separation margin.
         """
         active_thresh = threshold if threshold is not None else self.calibrated_threshold
 
@@ -398,11 +660,20 @@ class MLBiometricAdapter:
                 "message": "Face recognition model is currently unavailable.",
             }
 
-        # Step 2: Validate template model version compatibility
-        valid_versions = [self.model_version, "sface_arcface_v1"]
-        for tmpl in enrolled_templates:
-            tmpl_version = tmpl.get("model_version")
-            if tmpl_version and tmpl_version not in valid_versions:
+        has_matrix = enrolled_matrix is not None and bool(enrolled_meta)
+        if not has_matrix:
+            compatible_templates: List[Dict[str, Any]] = []
+            for tmpl in enrolled_templates:
+                compat = self.assess_template_compatibility(
+                    model_version=tmpl.get("model_version"),
+                    preprocessing_version=tmpl.get("preprocessing_version"),
+                    vector=tmpl.get("vector"),
+                )
+                if compat["compatible"]:
+                    compatible_templates.append(tmpl)
+                else:
+                    incompatible_count += 1
+            if enrolled_templates and not compatible_templates:
                 return {
                     "matched": False,
                     "status": "VERSION_MISMATCH",
@@ -411,8 +682,22 @@ class MLBiometricAdapter:
                     "similarity_score": 0.0,
                     "threshold": active_thresh,
                     "message": (
-                        f"Template model version '{tmpl_version}' does not match "
-                        f"engine model version '{self.model_version}'."
+                        f"All enrolled templates require biometric re-verification for "
+                        f"engine '{self.model_version}'."
+                    ),
+                }
+        else:
+            compatible_templates = enrolled_templates
+            if incompatible_count > 0 and (enrolled_matrix is None or enrolled_matrix.shape[0] == 0):
+                return {
+                    "matched": False,
+                    "status": "VERSION_MISMATCH",
+                    "matched_user_id": None,
+                    "matched_username": None,
+                    "similarity_score": 0.0,
+                    "threshold": active_thresh,
+                    "message": (
+                        f"Stored biometric templates require update for active engine '{self.model_version}'."
                     ),
                 }
 
@@ -434,23 +719,26 @@ class MLBiometricAdapter:
                 "metrics": diag.get("metrics", {}),
             }
 
-        # Step 4: Decrypt active templates
         decrypted_enrolled = []
-        for item in enrolled_templates:
-            try:
-                vec = item.get("vector")
-                if vec is None and "encrypted_template" in item:
-                    vec = self.decrypt_template_to_vector(item["encrypted_template"])
-                if vec is not None:
-                    decrypted_enrolled.append({
-                        "user_id": item["user_id"],
-                        "username": item.get("username", "Customer"),
-                        "template_id": item.get("template_id"),
-                        "template_status": item.get("template_status", "Active"),
-                        "vector": vec,
-                    })
-            except Exception as e:
-                print(f"[!] Error decrypting template {item.get('template_id')}: {e}")
+        if not has_matrix:
+            for item in compatible_templates:
+                try:
+                    compat = self.assess_template_compatibility(
+                        model_version=item.get("model_version"),
+                        preprocessing_version=item.get("preprocessing_version"),
+                        encrypted_template=item.get("encrypted_template") if item.get("vector") is None else None,
+                        vector=item.get("vector"),
+                    )
+                    if compat["compatible"] and compat["vector"] is not None:
+                        decrypted_enrolled.append({
+                            "user_id": item["user_id"],
+                            "username": item.get("username", "Customer"),
+                            "template_id": item.get("template_id"),
+                            "template_status": item.get("template_status", "Active"),
+                            "vector": compat["vector"],
+                        })
+                except Exception as e:
+                    print(f"[!] Skipped invalid template {item.get('template_id')}: {e}")
 
         # Step 5: Calibrated open-set 1:N matching
         match_res = self.matcher.match(
@@ -458,6 +746,8 @@ class MLBiometricAdapter:
             enrolled_templates=decrypted_enrolled,
             threshold=active_thresh,
             candidate_margin=self.candidate_separation_margin,
+            enrolled_matrix=enrolled_matrix if has_matrix else None,
+            enrolled_meta=enrolled_meta if has_matrix else None,
         )
         match_res["metrics"] = diag.get("metrics", {})
         match_res["geometry"] = diag.get("geometry", {})
@@ -469,8 +759,9 @@ class MLBiometricAdapter:
 
         top_cand = match_res["candidates"][0] if match_res.get("candidates") else None
         second_cand = match_res["candidates"][1] if len(match_res.get("candidates", [])) > 1 else None
+        cand_count = len({(m["user_id"], m.get("template_id")) for m in (enrolled_meta or [])}) if has_matrix else len(decrypted_enrolled)
         print(
-            f"[FACEPAY-DIAG] model={self.model_version} candidates={len(decrypted_enrolled)} "
+            f"[FACEPAY-DIAG] model={self.model_version} candidates={cand_count} "
             f"query_norm={float(np.linalg.norm(query_vec)):.4f} decision={match_res.get('status')} "
             f"top_score={match_res.get('similarity_score', 0):.4f} "
             f"separation={match_res.get('candidate_separation', 0):.4f} "

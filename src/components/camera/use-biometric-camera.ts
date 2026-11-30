@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback } from "react";
+import { detectFacePresence } from "./palm-camera";
 
 export type CameraStatus =
   | "idle"
@@ -168,8 +169,11 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const activeDeviceIdRef = useRef<string>("");
   const generationRef = useRef(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const analysisCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const prevSampleLumaRef = useRef<number[] | null>(null);
   const isCleaningUpRef = useRef(false);
 
   const [status, setStatus] = useState<CameraStatus>("idle");
@@ -181,9 +185,20 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
     height: 0,
   });
 
+  const statusRef = useRef<CameraStatus>(status);
+  statusRef.current = status;
+  const selectedDeviceIdRef = useRef<string>(selectedDeviceId);
+  selectedDeviceIdRef.current = selectedDeviceId;
+  const onFrameQualityRef = useRef(onFrameQuality);
+  onFrameQualityRef.current = onFrameQuality;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+
   // Stop active media stream cleanly without triggering onended false errors
   const stopTracks = useCallback(() => {
     isCleaningUpRef.current = true;
+    prevSampleLumaRef.current = null;
+    activeDeviceIdRef.current = "";
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => {
         track.onended = null;
@@ -229,9 +244,36 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
     }
   }, []);
 
-  // Start camera stream with progressive fallbacks
+  // Start camera stream once per active session, reusing live stream when unchanged
   const startCamera = useCallback(
     async (deviceIdOverride?: string) => {
+      const targetDeviceId =
+        deviceIdOverride !== undefined ? deviceIdOverride : selectedDeviceIdRef.current;
+
+      // Reuse active live stream instead of restarting hardware tracks
+      const existingStream = streamRef.current;
+      const existingTrack = existingStream?.getVideoTracks()?.[0];
+      if (
+        existingStream &&
+        existingTrack &&
+        existingTrack.readyState === "live" &&
+        deviceIdOverride === undefined
+      ) {
+        const videoEl = videoRef.current;
+        if (videoEl) {
+          if (videoEl.srcObject !== existingStream) {
+            videoEl.srcObject = existingStream;
+          }
+          if (videoEl.paused) {
+            void videoEl.play().catch(() => {});
+          }
+        }
+        if (statusRef.current !== "streaming") {
+          setStatus("streaming");
+        }
+        return true;
+      }
+
       // Security Context Check
       if (typeof window !== "undefined") {
         const host = window.location?.hostname || "";
@@ -239,7 +281,7 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
           const err = "Camera access requires HTTPS or localhost. Please navigate via https://.";
           setErrorMessage(err);
           setStatus("error");
-          onError?.(err);
+          onErrorRef.current?.(err);
           return false;
         }
       }
@@ -251,7 +293,7 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
           "Browser camera API (getUserMedia) is unsupported or blocked in this environment.";
         setErrorMessage(err);
         setStatus("error");
-        onError?.(err);
+        onErrorRef.current?.(err);
         return false;
       }
 
@@ -262,9 +304,7 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
       setStatus("requesting");
       setErrorMessage(null);
 
-      const targetDeviceId = deviceIdOverride !== undefined ? deviceIdOverride : selectedDeviceId;
-
-      // Progressive constraint list: ideal HD -> ideal SD -> fallback true
+      // Progressive constraint list: ideal 720p -> ideal SD -> fallback true
       const constraintAttempts: MediaStreamConstraints[] = targetDeviceId
         ? [
             {
@@ -279,14 +319,14 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
             {
               audio: false,
               video: {
-                deviceId: { exact: targetDeviceId },
+                deviceId: { ideal: targetDeviceId },
                 width: { ideal: 640 },
                 height: { ideal: 480 },
               },
             },
             {
               audio: false,
-              video: { deviceId: { exact: targetDeviceId } },
+              video: { deviceId: { ideal: targetDeviceId } },
             },
             {
               audio: false,
@@ -334,7 +374,6 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
         } catch (err) {
           lastErr = err;
           const name = (err as { name?: string })?.name || "";
-          // If permission is denied or device not found, don't keep looping fallbacks
           if (
             name === "NotAllowedError" ||
             name === "PermissionDeniedError" ||
@@ -356,13 +395,13 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
         const errorText = mapCameraError(lastErr);
         setErrorMessage(errorText);
         setStatus("error");
-        onError?.(errorText);
+        onErrorRef.current?.(errorText);
         return false;
       }
 
       streamRef.current = stream;
+      activeDeviceIdRef.current = targetDeviceId;
 
-      // Handle track disconnection (e.g., unplugged webcam)
       const primaryTrack = stream.getVideoTracks()[0];
       if (primaryTrack) {
         primaryTrack.onended = () => {
@@ -372,12 +411,11 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
               "Camera hardware was disconnected. Please reconnect your webcam and retry.";
             setErrorMessage(disconnectMsg);
             setStatus("error");
-            onError?.(disconnectMsg);
+            onErrorRef.current?.(disconnectMsg);
           }
         };
       }
 
-      // Attach to video element
       const videoEl = videoRef.current;
       if (videoEl) {
         videoEl.muted = true;
@@ -387,7 +425,6 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
         videoEl.srcObject = stream;
 
         try {
-          // Wait for metadata loaded to guarantee real dimensions
           await new Promise<void>((resolve, reject) => {
             if (videoEl.readyState >= 1 && videoEl.videoWidth > 0) {
               resolve();
@@ -421,7 +458,7 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
             const playErrText = mapCameraError(playErr);
             setErrorMessage(playErrText);
             setStatus("error");
-            onError?.(playErrText);
+            onErrorRef.current?.(playErrText);
             stopTracks();
             return false;
           }
@@ -430,34 +467,75 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
         setStatus("ready");
       }
 
-      // Update devices list after permission is granted
       void refreshDevices();
       return true;
     },
-    [
-      facingMode,
-      idealHeight,
-      idealWidth,
-      onError,
-      refreshDevices,
-      selectedDeviceId,
-      stopCamera,
-      stopTracks,
-    ],
+    [facingMode, idealHeight, idealWidth, refreshDevices, stopCamera, stopTracks],
   );
 
-  // Switch camera device
+  // Switch camera device cleanly without waiting on React state propagation
   const switchDevice = useCallback(
     async (deviceId: string) => {
+      selectedDeviceIdRef.current = deviceId;
       setSelectedDeviceId(deviceId);
-      if (status === "streaming" || status === "ready" || status === "requesting") {
+      const cur = statusRef.current;
+      if (cur === "streaming" || cur === "ready" || cur === "requesting") {
         await startCamera(deviceId);
       }
     },
-    [startCamera, status],
+    [startCamera],
   );
 
-  // Capture current video frame to JPEG data URL
+  // Lightweight 320x240 frame presence, quality & natural-motion delta analyzer
+  const analyzeVideoFrame = useCallback((): {
+    presence: { detected: boolean; skinRatio: number; centered: boolean };
+    quality: FrameQuality;
+    hasMotion: boolean;
+  } | null => {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth || !video.videoHeight || video.readyState < 2) {
+      return null;
+    }
+    if (!analysisCanvasRef.current) {
+      analysisCanvasRef.current = document.createElement("canvas");
+    }
+    const canvas = analysisCanvasRef.current;
+    const aW = 320;
+    const aH = 240;
+    if (canvas.width !== aW || canvas.height !== aH) {
+      canvas.width = aW;
+      canvas.height = aH;
+    }
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return null;
+
+    ctx.drawImage(video, 0, 0, aW, aH);
+    const imgData = ctx.getImageData(0, 0, aW, aH);
+    const quality = evaluateFrameQuality(imgData.data, aW, aH);
+    const presence = detectFacePresence(imgData.data, aW, aH);
+
+    // Check subtle frame delta to avoid wasting backend bandwidth on frozen pixels
+    let hasMotion = true;
+    const px = imgData.data;
+    const step = Math.max(4, Math.floor(px.length / 256)) & ~3;
+    const sampleVec: number[] = [];
+    for (let i = 0; i < px.length; i += step) {
+      sampleVec.push(px[i + 1]);
+    }
+    if (prevSampleLumaRef.current && prevSampleLumaRef.current.length === sampleVec.length) {
+      let diffSum = 0;
+      for (let i = 0; i < sampleVec.length; i++) {
+        diffSum += Math.abs(sampleVec[i] - prevSampleLumaRef.current[i]);
+      }
+      hasMotion = diffSum / sampleVec.length >= 0.35;
+    }
+    prevSampleLumaRef.current = sampleVec;
+
+    onFrameQualityRef.current?.(quality);
+    return { presence, quality, hasMotion };
+  }, []);
+
+  // Capture current video frame to crisp JPEG data URL (max 560px wide for sharp PAD + small payload)
   const captureCurrentFrame = useCallback((): {
     imageDataUrl: string | null;
     quality: FrameQuality | null;
@@ -474,8 +552,7 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
     const vW = video.videoWidth;
     const vH = video.videoHeight;
 
-    // Standardize to max 640px wide for optimal ArcFace inference performance
-    const targetScale = Math.min(1, 640 / vW);
+    const targetScale = Math.min(1, 560 / vW);
     const cW = Math.round(vW * targetScale);
     const cH = Math.round(vH * targetScale);
 
@@ -491,11 +568,11 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
     const imgData = ctx.getImageData(0, 0, cW, cH);
 
     const quality = evaluateFrameQuality(imgData.data, cW, cH);
-    onFrameQuality?.(quality);
+    onFrameQualityRef.current?.(quality);
 
-    const imageDataUrl = canvas.toDataURL("image/jpeg", 0.85);
+    const imageDataUrl = canvas.toDataURL("image/jpeg", 0.82);
     return { imageDataUrl, quality };
-  }, [onFrameQuality]);
+  }, []);
 
   // Clean hardware tracks on page unmount or tab hidden
   useEffect(() => {
@@ -527,5 +604,6 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
     stopCamera,
     switchDevice,
     captureCurrentFrame,
+    analyzeVideoFrame,
   };
 }

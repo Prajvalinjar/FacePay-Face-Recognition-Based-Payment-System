@@ -19,6 +19,7 @@ from backend.app.db.models.identification import IdentificationLog
 from backend.app.db.models.audit import AuditLog, PaymentAuditLog
 from backend.app.db.models.biometric import BiometricTemplate, Enrollment
 from backend.app.db.models.notification import Notification
+from backend.app.ml.adapter import ml_adapter
 
 router = APIRouter(prefix="/admin", tags=["Super Admin Command Center"])
 
@@ -369,6 +370,7 @@ async def decide_biometric_review(
             type="security",
         ))
     await db.commit()
+    ml_adapter.invalidate_template_cache(tmpl.id)
 
     await event_bus.publish(
         "BIOMETRIC_REVIEW_UPDATED",

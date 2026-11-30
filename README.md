@@ -115,26 +115,56 @@ Camera Frame(s)
    npm run dev
    ```
 
-Open [http://localhost:3000](http://localhost:3000) in your browser.
+Open [http://localhost:3000](http://localhost:3000) in your browser. For the simulated DemoMart retail checkout portal, sign in as a store owner or admin and open [http://localhost:3000/demo-pos](http://localhost:3000/demo-pos) (see [DEMOMART_POS_SETUP.md](./DEMOMART_POS_SETUP.md)).
+
+### Docker Compose (Local Production Simulation)
+1. Ensure required secrets (`SECRET_KEY`, `BIOMETRIC_ENCRYPTION_KEY`, `POSTGRES_PASSWORD`) are configured in `.env`.
+2. Start PostgreSQL, Alembic migrations, FastAPI ML backend, and Next.js frontend in dependency order:
+   ```bash
+   docker compose up --build
+   ```
+   The `backend` service waits for `postgres` readiness, runs `alembic upgrade head`, warms SCRFD / ArcFace / MiniFASNet graphs on startup, and exposes `/health` and `/health/ready`.
+
+---
+
+## 🔧 Recognition, Compatibility & Maintenance
+
+- **Model warm-up & vectorized matching**: `backend/app/main.py` warms ONNXRuntime and MiniFASNet inference graphs on boot; `MLBiometricAdapter.get_enrolled_templates_cached` fetches lightweight template metadata first and caches decrypted unit-normalized `512`-d ArcFace vectors in memory with automatic invalidation on enrollment, review, or revocation.
+- **Biometric compatibility audit & targeted repair** (non-destructive; never deletes accounts or wallets):
+  ```bash
+  # Dry-run audit report
+  python -m backend.app.db.repair_biometrics
+  # Supersede duplicate active copies and flag legacy/corrupted templates as ReEnrollmentRequired
+  python -m backend.app.db.repair_biometrics --apply
+  ```
+- **Environment variables & production deployment**: See [.env.example](./.env.example), [backend/.env.example](./backend/.env.example), and [DEPLOYMENT_ROLLOUT_PLAN.md](./DEPLOYMENT_ROLLOUT_PLAN.md) for Vercel + Railway + Supabase variables, backup/restore checks, and Resend domain setup.
 
 ---
 
 ## 🧪 Testing
 
-Run backend presentation attack and biometric test suites:
+Run backend presentation attack, security, Alembic migration, and biometric test suites:
 ```bash
-python -m pytest backend/tests/test_presentation_attack_and_spoof_detection.py backend/tests/test_facepay_biometrics_and_payments.py -v
+python -m pytest backend/tests/test_presentation_attack_and_spoof_detection.py backend/tests/test_facepay_biometrics_and_payments.py backend/tests/test_demomart_pos_payment_security.py backend/tests/test_alembic_migrations_safety.py -v
 ```
 
-Run frontend integration and component tests:
+Run frontend integration, camera stability, and component tests:
 ```bash
 npm run test
 ```
 
-Typecheck the codebase:
+Typecheck and verify production build:
 ```bash
-npm run typecheck
+npm run typecheck && npm run build
 ```
+
+---
+
+## 🔍 Troubleshooting
+
+- **Browser camera fails on mobile LAN IP**: `navigator.mediaDevices.getUserMedia` requires a secure context (`https://`) or `localhost`. Access deployed builds over HTTPS.
+- **Legacy enrolled customer sees `RE_ENROLLMENT_REQUIRED`**: Accounts whose templates were generated under an obsolete model or corrupted ciphertext cannot be compared in the `512`-d ArcFace space and are routed cleanly to targeted re-enrollment while preserving wallet balances and account history.
+- **Production Resend email OTP returns HTTP 403**: Ensure `RESEND_API_KEY` is paired with a verified custom sender domain in `EMAIL_FROM` (sandbox sender `onboarding@resend.dev` cannot send to external addresses).
 
 ---
 

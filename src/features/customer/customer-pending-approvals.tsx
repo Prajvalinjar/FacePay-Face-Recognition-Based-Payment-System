@@ -25,8 +25,9 @@ export function CustomerPendingApprovals({ me }: { me: Person | null }) {
       }
     },
     enabled: Boolean(me),
-    refetchInterval: 4000,
-    staleTime: 0,
+    refetchInterval: 6000,
+    refetchIntervalInBackground: false,
+    staleTime: 3000,
   });
 
   const customerApprovalMutation = useMutation({

@@ -988,15 +988,6 @@ Thank you for using FacePay contactless payments!
                   {liveHint}
                 </div>
               )}
-
-              {/* Real Responsive Biometric Camera Scanner */}
-              <BiometricCameraScanner
-                isActive={session.status === "AWAITING_SCAN"}
-                isScanning={scanMutation.isPending}
-                liveHint={liveHint}
-                onCaptureFrame={handleCapture}
-                onCancelScan={handleReset}
-              />
             </div>
           )}
 
@@ -1105,13 +1096,6 @@ Thank you for using FacePay contactless payments!
                         "Perform the requested live head movement clearly to prove physical human presence."}
                     </div>
                   </div>
-                  <BiometricCameraScanner
-                    isActive={session.status === "AWAITING_AUTHORIZATION" && session.liveness_status !== "LIVE"}
-                    isScanning={verifyLivenessMutation.isPending}
-                    liveHint={liveHint}
-                    onCaptureFrame={handleCapture}
-                    onCancelScan={handleReset}
-                  />
                 </div>
               ) : (
                 <p
@@ -1143,6 +1127,24 @@ Thank you for using FacePay contactless payments!
               </div>
             </div>
           )}
+
+          {/* Persistent single camera instance across scan & active liveness to avoid hardware restart/blinking */}
+          {session &&
+            (session.status === "AWAITING_SCAN" ||
+              (session.status === "AWAITING_AUTHORIZATION" && session.liveness_status !== "LIVE")) && (
+              <BiometricCameraScanner
+                key="live-scanner"
+                isActive={true}
+                isScanning={
+                  session.status === "AWAITING_SCAN"
+                    ? scanMutation.isPending
+                    : verifyLivenessMutation.isPending
+                }
+                liveHint={liveHint}
+                onCaptureFrame={handleCapture}
+                onCancelScan={handleReset}
+              />
+            )}
 
           {/* STATE 4: PAYMENT SUCCESSFUL & OFFICIAL RECEIPT */}
           {session?.status === "SUCCEEDED" && (

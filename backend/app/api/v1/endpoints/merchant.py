@@ -1693,34 +1693,23 @@ async def scan_customer_face(
                 await db.commit()
                 return await _build_payment_response(payment, db, include_challenge_nonce=True)
 
-    # Load enrolled FacePay customer templates (Active + ReviewRequired for explicit unvalidated failure)
-    stmt = (
-        select(BiometricTemplate, User)
-        .join(User, BiometricTemplate.user_id == User.id)
-        .where(BiometricTemplate.status.in_(["Active", "ReviewRequired"]), User.status == "active")
+    # Load compatible active/review-required templates via cached unit-normalized BLAS matrix
+    enrolled_matrix, enrolled_meta, comp_cnt, incomp_cnt = await ml_adapter.get_enrolled_templates_cached(
+        db,
+        statuses=("Active", "ReviewRequired"),
     )
-    rows = (await db.execute(stmt)).all()
-    enrolled_data = [
-        {
-            "template_id": tmpl.id,
-            "user_id": tmpl.user_id,
-            "username": u.name,
-            "encrypted_template": tmpl.template_data,
-            "template_status": tmpl.status,
-            "model_version": getattr(tmpl, "model_version", "insightface_buffalo_s_mbf_v1"),
-            "preprocessing_version": getattr(tmpl, "preprocessing_version", "insightface_5pt_align_112_v1"),
-        }
-        for tmpl, u in rows
-    ]
 
     req_input_mode = getattr(req.capture, "input_mode", None)
     input_mode = f"{req_input_mode or ''} {source_str}".strip() or "RAW_RGB"
 
     match_outcome = ml_adapter.identify(
         query_image=img,
-        enrolled_templates=enrolled_data,
+        enrolled_templates=[],
         threshold=settings.BIOMETRIC_MATCH_THRESHOLD,
         input_mode=input_mode,
+        enrolled_matrix=enrolled_matrix,
+        enrolled_meta=enrolled_meta,
+        incompatible_count=incomp_cnt,
     )
 
     log_id = f"ID-{uuid.uuid4().hex[:10].upper()}"

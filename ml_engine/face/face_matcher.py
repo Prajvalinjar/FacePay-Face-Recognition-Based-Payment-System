@@ -29,25 +29,24 @@ class FaceMatcher:
         enrolled_templates: List[Dict[str, Any]],
         threshold: Optional[float] = None,
         candidate_margin: Optional[float] = None,
+        enrolled_matrix: Optional[np.ndarray] = None,
+        enrolled_meta: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Open-set 1:N face identification.
         
         Parameters:
-            query_vector: (128,) normalized probe vector
-            enrolled_templates: list of dicts with:
-                - user_id: str
-                - username: str
-                - template_id: str
-                - template_status: str ("Active", "ReviewRequired", etc.)
-                - vector: (128,) or (K, 128) reference array
+            query_vector: (512,) or (128,) normalized probe vector
+            enrolled_templates: list of dicts with user_id, username, template_id, template_status, vector
             threshold: optional custom acceptance threshold (default: 0.45)
             candidate_margin: minimum required score gap between 1st and 2nd candidate
+            enrolled_matrix: optional pre-stacked (R, D) unit-normalized matrix for BLAS matching
+            enrolled_meta: optional metadata list aligned 1:1 with rows of enrolled_matrix
         """
         thresh = threshold if threshold is not None else self.default_threshold
         margin = candidate_margin if candidate_margin is not None else self.candidate_margin
 
-        if query_vector is None or len(enrolled_templates) == 0:
+        if query_vector is None or (len(enrolled_templates) == 0 and (enrolled_matrix is None or len(enrolled_meta or []) == 0)):
             return {
                 "matched": False,
                 "status": "UNKNOWN_USER",
@@ -61,7 +60,7 @@ class FaceMatcher:
             }
 
         q_norm = float(np.linalg.norm(query_vector))
-        if q_norm == 0.0:
+        if q_norm == 0.0 or not np.isfinite(q_norm):
             return {
                 "matched": False,
                 "status": "EXTRACTION_FAILED",
@@ -71,37 +70,76 @@ class FaceMatcher:
                 "threshold": thresh,
                 "candidate_separation": 0.0,
                 "candidates": [],
-                "message": "Query vector has zero norm.",
+                "message": "Query vector has zero or non-finite norm.",
             }
 
-        q_unit = query_vector / q_norm
+        q_unit = (query_vector / q_norm).astype(np.float32)
+        q_dim = int(q_unit.shape[0])
         candidates = []
 
-        for cand in enrolled_templates:
-            ref = cand.get("vector")
-            if ref is None:
-                continue
+        if (
+            enrolled_matrix is not None
+            and enrolled_meta is not None
+            and enrolled_matrix.ndim == 2
+            and enrolled_matrix.shape[0] == len(enrolled_meta)
+            and enrolled_matrix.shape[0] > 0
+            and enrolled_matrix.shape[1] == q_dim
+        ):
+            sims = np.dot(enrolled_matrix, q_unit)
+            grouped: Dict[tuple, Dict[str, Any]] = {}
+            for idx, raw_sim in enumerate(sims):
+                sim_val = float(raw_sim)
+                if not np.isfinite(sim_val):
+                    continue
+                meta = enrolled_meta[idx]
+                key = (meta["user_id"], meta.get("template_id"))
+                prev = grouped.get(key)
+                if prev is None or sim_val > prev["similarity"]:
+                    grouped[key] = {
+                        "user_id": meta["user_id"],
+                        "username": meta.get("username", "Customer"),
+                        "template_id": meta.get("template_id"),
+                        "template_status": meta.get("template_status", "Active"),
+                        "similarity": round(sim_val, 4),
+                    }
+            candidates = list(grouped.values())
+        else:
+            for cand in enrolled_templates:
+                ref = cand.get("vector")
+                if ref is None:
+                    continue
 
-            ref_arr = np.array(ref, dtype=np.float32)
-            if ref_arr.ndim == 2:
-                # Multi-embedding reference set (centroid + medoids)
-                # Compute cosine similarity with each representative embedding
-                norms = np.linalg.norm(ref_arr, axis=1, keepdims=True) + 1e-8
-                unit_refs = ref_arr / norms
-                sims = np.dot(unit_refs, q_unit)
-                sim = float(np.max(sims))
-            else:
-                ref_norm = float(np.linalg.norm(ref_arr)) + 1e-8
-                unit_ref = ref_arr / ref_norm
-                sim = float(np.dot(unit_ref, q_unit))
+                ref_arr = np.asarray(ref, dtype=np.float32)
+                if ref_arr.ndim not in (1, 2) or ref_arr.size == 0 or not np.all(np.isfinite(ref_arr)):
+                    continue
+                if ref_arr.shape[-1] != q_dim:
+                    continue
 
-            candidates.append({
-                "user_id": cand["user_id"],
-                "username": cand.get("username", "Customer"),
-                "template_id": cand.get("template_id"),
-                "template_status": cand.get("template_status", "Active"),
-                "similarity": round(sim, 4),
-            })
+                if ref_arr.ndim == 2:
+                    norms = np.linalg.norm(ref_arr, axis=1, keepdims=True)
+                    valid_rows = norms[:, 0] > 1e-8
+                    if not np.any(valid_rows):
+                        continue
+                    unit_refs = ref_arr[valid_rows] / norms[valid_rows]
+                    sims = np.dot(unit_refs, q_unit)
+                    sim = float(np.max(sims))
+                else:
+                    ref_norm = float(np.linalg.norm(ref_arr))
+                    if ref_norm <= 1e-8:
+                        continue
+                    unit_ref = ref_arr / ref_norm
+                    sim = float(np.dot(unit_ref, q_unit))
+
+                if not np.isfinite(sim):
+                    continue
+
+                candidates.append({
+                    "user_id": cand["user_id"],
+                    "username": cand.get("username", "Customer"),
+                    "template_id": cand.get("template_id"),
+                    "template_status": cand.get("template_status", "Active"),
+                    "similarity": round(sim, 4),
+                })
 
         if not candidates:
             return {

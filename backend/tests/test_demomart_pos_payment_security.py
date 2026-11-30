@@ -2172,3 +2172,164 @@ async def test_store_portal_still_phone_photo_attack_and_active_liveness_separat
         async with AsyncSessionLocal() as db:
             assert (await db.get(Wallet, cw.id)).balance_paise == 100_000
             assert (await db.get(Wallet, mw.id)).balance_paise == 0
+
+
+@pytest.mark.anyio
+async def test_legacy_and_corrupt_biometric_templates_isolated_without_crashing_valid_users():
+    """
+    Ensures incompatible legacy templates (mobilenet_v3_siamese_v1 / 128-d sface / corrupt ciphertext)
+    1. Never crash 1:N recognition or cause global VERSION_MISMATCH for valid 512-d customers.
+    2. Surface RE_ENROLLMENT_REQUIRED cleanly on /auth/session & /auth/login for the affected user.
+    3. Can be safely audited and remediated by audit_and_repair_biometrics without deleting users or wallets.
+    """
+    from backend.app.core.security import encrypt_biometric_template
+    from backend.app.db.repair_biometrics import audit_and_repair_biometrics
+
+    rate_limiter.reset()
+    ml_adapter.invalidate_template_cache()
+
+    genuine_face = cv2.imread("ml_engine/test_data/anti_spoof/image_T1.jpg")
+    assert genuine_face is not None
+    emb, st_code, _ = ml_adapter.extract_embedding_detailed(genuine_face)
+    assert emb is not None and st_code == "SUCCESS"
+    valid_tpl_data, _ = ml_adapter.create_enrolled_template([emb])
+
+    # Simulated 128-d SFace vector encrypted under active key (incompatible with 512-d MBF model)
+    vec_128 = np.ones((128,), dtype=np.float32) / np.sqrt(128.0)
+    wrong_dim_cipher = encrypt_biometric_template(vec_128.tobytes())
+
+    sfx = uuid.uuid4().hex[:6]
+    async with AsyncSessionLocal() as db:
+        m = User(
+            id=f"USR-MC-{sfx}",
+            name="Compat Store",
+            email=f"mc.{sfx}@facepay.local",
+            password_hash=hash_password("StoreCompat#2026"),
+            role="store",
+            status="active",
+        )
+        valid_u = User(
+            id=f"USR-VC-{sfx}",
+            name="Valid Enrolled User",
+            email=f"vc.{sfx}@facepay.local",
+            password_hash=hash_password("ValidCompat#2026"),
+            role="user",
+            status="active",
+            email_verified=True,
+            identity_verified=True,
+            payment_eligible=True,
+        )
+        legacy_u = User(
+            id=f"USR-LC-{sfx}",
+            name="Legacy Palm User",
+            email=f"lc.{sfx}@facepay.local",
+            password_hash=hash_password("LegacyCompat#2026"),
+            role="user",
+            status="active",
+            email_verified=True,
+            identity_verified=True,
+            payment_eligible=True,
+        )
+        corrupt_u = User(
+            id=f"USR-CC-{sfx}",
+            name="Corrupt Cipher User",
+            email=f"cc.{sfx}@facepay.local",
+            password_hash=hash_password("CorruptCompat#2026"),
+            role="user",
+            status="active",
+            email_verified=True,
+            identity_verified=True,
+            payment_eligible=True,
+        )
+        store = Store(id=f"STR-MC-{sfx}", name="Compat Mart", owner_id=m.id, status="Active")
+        dev = Device(id=f"DEV-MC-{sfx}", store_id=store.id, name="Compat POS", status="Active")
+        mw = Wallet(id=f"WLT-MC-{sfx}", user_id=m.id, balance_paise=0, wallet_type="merchant", status="active")
+        vw = Wallet(id=f"WLT-VC-{sfx}", user_id=valid_u.id, balance_paise=75_000, wallet_type="customer", status="active")
+        lw = Wallet(id=f"WLT-LC-{sfx}", user_id=legacy_u.id, balance_paise=42_000, wallet_type="customer", status="active")
+        cw = Wallet(id=f"WLT-CC-{sfx}", user_id=corrupt_u.id, balance_paise=33_000, wallet_type="customer", status="active")
+
+        t_valid_old = BiometricTemplate(
+            id=f"TPL-VC-OLD-{sfx}",
+            user_id=valid_u.id,
+            template_data=valid_tpl_data,
+            version=1,
+            status="Active",
+            model_version="insightface_buffalo_s_mbf_v1",
+            preprocessing_version="insightface_5pt_align_112_v1",
+        )
+        t_valid_new = BiometricTemplate(
+            id=f"TPL-VC-NEW-{sfx}",
+            user_id=valid_u.id,
+            template_data=valid_tpl_data,
+            version=2,
+            status="Active",
+            model_version="insightface_buffalo_s_mbf_v1",
+            preprocessing_version="insightface_5pt_align_112_v1",
+        )
+        t_legacy = BiometricTemplate(
+            id=f"TPL-LC-{sfx}",
+            user_id=legacy_u.id,
+            template_data=wrong_dim_cipher,
+            version=1,
+            status="Active",
+            model_version="mobilenet_v3_siamese_v1",
+            preprocessing_version="palm_roi_v1",
+        )
+        t_corrupt = BiometricTemplate(
+            id=f"TPL-CC-{sfx}",
+            user_id=corrupt_u.id,
+            template_data="not-valid-base64-aesgcm-ciphertext-payload-1234567890",
+            version=1,
+            status="Active",
+            model_version="insightface_buffalo_s_mbf_v1",
+            preprocessing_version="insightface_5pt_align_112_v1",
+        )
+        db.add_all([m, valid_u, legacy_u, corrupt_u, store, dev, mw, vw, lw, cw, t_valid_old, t_valid_new, t_legacy, t_corrupt])
+        await db.commit()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1. Valid customer retains ACTIVE biometric status; legacy/corrupt customers get RE_ENROLLMENT_REQUIRED
+        r_valid = await client.post("/auth/login", json={"email": valid_u.email, "password": "ValidCompat#2026"})
+        assert r_valid.status_code == 200
+        assert r_valid.json()["biometric_canonical_status"] == "ACTIVE"
+        assert r_valid.json()["payment_eligible"] is True
+
+        r_legacy = await client.post("/auth/login", json={"email": legacy_u.email, "password": "LegacyCompat#2026"})
+        assert r_legacy.status_code == 200
+        assert r_legacy.json()["biometric_canonical_status"] == "RE_ENROLLMENT_REQUIRED"
+        assert r_legacy.json()["payment_eligible"] is False
+
+        r_corrupt = await client.post("/auth/login", json={"email": corrupt_u.email, "password": "CorruptCompat#2026"})
+        assert r_corrupt.status_code == 200
+        assert r_corrupt.json()["biometric_canonical_status"] == "RE_ENROLLMENT_REQUIRED"
+        assert r_corrupt.json()["payment_eligible"] is False
+
+        # 2. Store POS /scan STILL recognizes the valid customer seamlessly without crashing or VERSION_MISMATCH
+        assert (await client.post("/auth/login", json={"email": m.email, "password": "StoreCompat#2026"})).status_code == 200
+        p = (await client.post("/merchant/payments", json={"amount_paise": 5_000, "device_id": dev.id})).json()
+        sc = await client.post(
+            f"/merchant/payments/{p['id']}/scan",
+            json={"capture": {"image": _encode_frame(genuine_face), "source": "browser-rgb", "sampleId": f"CMP-{sfx}"}, "challenge_nonce": p["challenge_nonce"]},
+        )
+        assert sc.status_code == 200
+        sc_body = sc.json()
+        assert sc_body["status"] == "AWAITING_AUTHORIZATION"
+        assert sc_body["customer_user_id"] == valid_u.id
+
+    # 3. Audit & apply non-destructive remediation
+    async with AsyncSessionLocal() as db:
+        dry = await audit_and_repair_biometrics(db, apply=False)
+        assert dry["duplicate_active_found"] >= 1
+        assert len(dry["incompatible_or_corrupt"]) >= 2
+
+        applied = await audit_and_repair_biometrics(db, apply=True)
+        assert applied["duplicate_active_superseded"] >= 1
+        assert applied["repaired_count"] >= 3
+
+        assert (await db.get(BiometricTemplate, t_valid_new.id)).status == "Active"
+        assert (await db.get(BiometricTemplate, t_valid_old.id)).status == "Superseded"
+        assert (await db.get(BiometricTemplate, t_legacy.id)).status == "ReEnrollmentRequired"
+        assert (await db.get(BiometricTemplate, t_corrupt.id)).status == "ReEnrollmentRequired"
+        assert (await db.get(Wallet, lw.id)).balance_paise == 42_000
+        assert (await db.get(Wallet, cw.id)).balance_paise == 33_000

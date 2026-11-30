@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import String, Integer, Float, Boolean, Text, ForeignKey, JSON, DateTime
+from sqlalchemy import String, Integer, Float, Boolean, Text, ForeignKey, JSON, DateTime, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from backend.app.db.base import Base, TimestampMixin, utc_now
 
@@ -9,6 +9,10 @@ def generate_uuid() -> str:
 
 class BiometricTemplate(Base, TimestampMixin):
     __tablename__ = "biometric_templates"
+    __table_args__ = (
+        Index("ix_biometric_templates_status_user", "status", "user_id"),
+        Index("ix_biometric_templates_user_status_ver", "user_id", "status", "version"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -31,6 +35,9 @@ class BiometricTemplate(Base, TimestampMixin):
 
 class Enrollment(Base, TimestampMixin):
     __tablename__ = "enrollments"
+    __table_args__ = (
+        Index("ix_enrollments_user_status_created", "user_id", "status", "created_at"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)

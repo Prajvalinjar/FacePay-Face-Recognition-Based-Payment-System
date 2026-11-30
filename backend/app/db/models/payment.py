@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import String, BigInteger, Text, ForeignKey, DateTime, JSON, CheckConstraint
+from sqlalchemy import String, BigInteger, Text, ForeignKey, DateTime, JSON, CheckConstraint, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from backend.app.db.base import Base, TimestampMixin, utc_now
 
@@ -9,6 +9,10 @@ def generate_uuid() -> str:
 
 class PaymentSession(Base, TimestampMixin):
     __tablename__ = "payment_sessions"
+    __table_args__ = (
+        Index("ix_payment_sessions_merchant_created", "merchant_user_id", "created_at"),
+        Index("ix_payment_sessions_cust_status_live", "customer_user_id", "status", "liveness_status"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
     store_id: Mapped[str] = mapped_column(String(36), ForeignKey("stores.id", ondelete="CASCADE"), nullable=False, index=True)

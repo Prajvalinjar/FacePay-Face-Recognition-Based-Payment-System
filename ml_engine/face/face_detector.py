@@ -80,8 +80,8 @@ class FaceDetector:
                 print(f"[!] Warning: Failed to load SCRFD model: {e}")
                 self.scrfd = None
 
-        # 2. YuNet Fallback
-        if os.path.exists(DEFAULT_YUNET_PATH):
+        # 2. YuNet Fallback (only initialized if primary SCRFD model failed to load)
+        if self.scrfd is None and os.path.exists(DEFAULT_YUNET_PATH):
             try:
                 self.yunet = cv2.FaceDetectorYN.create(
                     DEFAULT_YUNET_PATH, "", self.input_size, self.conf_threshold, self.nms_threshold
@@ -89,10 +89,11 @@ class FaceDetector:
             except Exception:
                 self.yunet = None
 
-        # 3. Haar Cascade Fallback
-        haar_xml = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-        if os.path.exists(haar_xml):
-            self.haar_cascade = cv2.CascadeClassifier(haar_xml)
+        # 3. Haar Cascade Fallback (only initialized if both ONNX detectors are unavailable)
+        if self.scrfd is None and self.yunet is None:
+            haar_xml = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+            if os.path.exists(haar_xml):
+                self.haar_cascade = cv2.CascadeClassifier(haar_xml)
 
     def is_available(self) -> bool:
         return self.scrfd is not None or self.yunet is not None or self.haar_cascade is not None
