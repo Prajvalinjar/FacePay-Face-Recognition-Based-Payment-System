@@ -222,29 +222,78 @@ class PresentationAttackDetector:
 
         return sat_std, val_std, specular_clip_ratio, print_suspected, screen_suspected
 
-    def _detect_bezel_edges(self, scale_crop: Optional[np.ndarray]) -> bool:
-        """Detect rectangular smartphone/tablet frame or paper border in expanded context."""
-        if scale_crop is None or scale_crop.size < 1000:
-            return False
+    def _detect_bezel_edges(
+        self,
+        scale_crop: Optional[np.ndarray],
+        full_image: Optional[np.ndarray] = None,
+        face_box: Optional[Tuple[int, int, int, int]] = None,
+    ) -> bool:
+        """
+        Detect rectangular smartphone/tablet frame or paper border in expanded context.
+        Checks both axis-aligned lines on scale_crop and enclosing tilted/rectangular
+        screen bezels surrounding face_box on the full camera frame without triggering
+        false positives on ordinary room backgrounds.
+        """
+        candidates: List[np.ndarray] = []
+        if scale_crop is not None and scale_crop.size >= 1000:
+            candidates.append(cv2.resize(scale_crop, (160, 160), interpolation=cv2.INTER_AREA))
 
-        gray = cv2.cvtColor(scale_crop, cv2.COLOR_BGR2GRAY) if scale_crop.ndim == 3 else scale_crop
-        edges = cv2.Canny(gray, 80, 180)
-        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=90, minLineLength=50, maxLineGap=10)
-        if lines is None:
-            return False
+        if full_image is not None and face_box is not None and full_image.size >= 4000:
+            ih, iw = full_image.shape[:2]
+            bx, by, bw, bh = face_box
+            if bw >= 30 and bh >= 30:
+                pad_x = int(bw * 0.85)
+                pad_y = int(bh * 0.70)
+                x1, y1 = max(0, bx - pad_x), max(0, by - pad_y)
+                x2, y2 = min(iw, bx + bw + pad_x), min(ih, by + bh + pad_y)
+                expanded = full_image[y1:y2, x1:x2]
+                if expanded.size >= 4000:
+                    candidates.append(cv2.resize(expanded, (200, 200), interpolation=cv2.INTER_AREA))
 
-        h_lines = 0
-        v_lines = 0
-        for line in lines:
-            x1, y1, x2, y2 = line[0]
-            dx = abs(x2 - x1)
-            dy = abs(y2 - y1)
-            if dy <= 4 and dx >= 45:
-                h_lines += 1
-            elif dx <= 4 and dy >= 45:
-                v_lines += 1
+        for roi in candidates:
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+            edges = cv2.Canny(gray, 75, 175)
+            # Uniform random noise produces extreme edge density rather than structured geometric bezels
+            if cv2.countNonZero(edges) > int(edges.size * 0.25):
+                continue
+            lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=70, minLineLength=65, maxLineGap=10)
+            if lines is None:
+                continue
 
-        return (h_lines >= 2 and v_lines >= 1) or (h_lines >= 1 and v_lines >= 2)
+            rh, rw = gray.shape[:2]
+            margin_lines_top = 0
+            margin_lines_bottom = 0
+            margin_lines_left = 0
+            margin_lines_right = 0
+            for line in lines:
+                x1, y1, x2, y2 = line[0]
+                dx = x2 - x1
+                dy = y2 - y1
+                length = float(np.hypot(dx, dy))
+                if length < 65.0:
+                    continue
+                angle = abs(float(np.degrees(np.arctan2(dy, dx)))) % 180.0
+                mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                # Horizontal or gently tilted top/bottom phone bezel (<20 deg) outside central face band
+                if angle <= 20.0 or angle >= 160.0:
+                    if my < rh * 0.24:
+                        margin_lines_top += 1
+                    elif my > rh * 0.76:
+                        margin_lines_bottom += 1
+                # Vertical or gently tilted left/right phone bezel (<20 deg from vertical) outside central face band
+                elif 70.0 <= angle <= 110.0:
+                    if mx < rw * 0.24:
+                        margin_lines_left += 1
+                    elif mx > rw * 0.76:
+                        margin_lines_right += 1
+
+            sides_with_edges = sum(
+                1 for cnt in (margin_lines_top, margin_lines_bottom, margin_lines_left, margin_lines_right) if cnt >= 1
+            )
+            if sides_with_edges >= 3:
+                return True
+
+        return False
 
     def evaluate_single_frame(
         self,
@@ -287,21 +336,28 @@ class PresentationAttackDetector:
             crop_v1se = self.cropper.crop(image, face_box, scale=4.0, out_w=80, out_h=80)
 
             predictions = []
+            individual_spoofs = []
             if self.model_v2 is not None:
                 probs_v2 = self._predict_minifasnet(self.model_v2, crop_v2)
                 predictions.append(probs_v2)
                 metrics["minifasnet_v2_probs"] = [round(float(p), 4) for p in probs_v2]
                 metrics["minifasnet_v2_live_score"] = round(float(probs_v2[1]), 4)
+                if int(np.argmax(probs_v2)) != 1 and float(probs_v2[1]) < 0.40:
+                    individual_spoofs.append(probs_v2)
 
             if self.model_v1se is not None:
                 probs_v1se = self._predict_minifasnet(self.model_v1se, crop_v1se)
                 predictions.append(probs_v1se)
                 metrics["minifasnet_v1se_probs"] = [round(float(p), 4) for p in probs_v1se]
                 metrics["minifasnet_v1se_live_score"] = round(float(probs_v1se[1]), 4)
+                if int(np.argmax(probs_v1se)) != 1 and float(probs_v1se[1]) < 0.40:
+                    individual_spoofs.append(probs_v1se)
 
             # Ensemble softmax probabilities
             ensemble_probs = np.mean(predictions, axis=0)
             live_prob = float(ensemble_probs[1])
+            if individual_spoofs:
+                live_prob = min(live_prob, min(float(p[1]) for p in individual_spoofs))
             predicted_class = int(np.argmax(ensemble_probs))  # 1=Live, 0 or 2=Spoof
             metrics["ensemble_live_prob"] = round(live_prob, 4)
             metrics["combined_liveness_score"] = round(live_prob, 4)
@@ -328,7 +384,7 @@ class PresentationAttackDetector:
             metrics["sat_std"] = round(sat_std, 3)
             metrics["specular_clip_ratio"] = round(spec_clip_ratio, 4)
 
-            bezel_detected = self._detect_bezel_edges(crop_v2)
+            bezel_detected = self._detect_bezel_edges(crop_v1se, full_image=image, face_box=face_box)
             metrics["bezel_detected"] = bezel_detected
 
             # 4. Attack Classification & Decision Synthesis
@@ -350,11 +406,12 @@ class PresentationAttackDetector:
                 attack_type = AttackType.PRINT
                 reasons.append("Flat paper reflectance and color saturation compression detected.")
 
-            # Neural PAD Decision
-            if predicted_class != 1 or live_prob < self.spoof_threshold:
+            # Non-compensating Neural PAD Decision
+            if individual_spoofs or predicted_class != 1 or live_prob < self.spoof_threshold:
                 if attack_type == AttackType.NONE:
+                    worst_probs = individual_spoofs[0] if individual_spoofs else ensemble_probs
                     # Class 2 in MiniFASNet corresponds predominantly to screen/digital attacks, 0 to prints
-                    attack_type = AttackType.SCREEN if ensemble_probs[2] > ensemble_probs[0] else AttackType.PRINT
+                    attack_type = AttackType.SCREEN if worst_probs[2] > worst_probs[0] else AttackType.PRINT
                 reasons.append(f"Pretrained MiniFASNet identified presentation attack (confidence: {live_prob:.2f}).")
 
             # Final Decision

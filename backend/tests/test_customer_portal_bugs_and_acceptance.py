@@ -21,6 +21,7 @@ from backend.app.db.models import (
 )
 from backend.app.db.session import AsyncSessionLocal
 from backend.app.main import app
+from backend.app.ml.adapter import ml_adapter
 
 
 TEST_DATA_DIR = os.path.abspath(
@@ -253,7 +254,34 @@ async def test_final_acceptance_two_independent_customers_wallet_debit_credit_an
         ).json()
         assert scan_ok["status"] == "AWAITING_AUTHORIZATION"
         assert scan_ok["customer_user_id"] == cust_a_id
+        assert scan_ok["liveness_status"] == "PENDING_ACTIVE_LIVENESS"
         assert scan_ok.get("capture_auth_token") is None
+
+        from unittest.mock import patch
+        with patch.object(
+            ml_adapter,
+            "verify_express_consent_sequence",
+            return_value={
+                "verified": True,
+                "status": "CONSENT_VERIFIED",
+                "similarity_min": 0.96,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.99,
+                "attack_type": "NONE",
+                "metrics": {},
+            },
+        ):
+            v_live = await client.post(
+                f"/merchant/payments/{pay['id']}/verify-liveness",
+                json={
+                    "liveness_challenge_nonce": scan_ok["liveness_challenge_nonce"],
+                    "captures": [
+                        {"image": _encode_b64(frames[2]), "source": "browser-rgb", "sampleId": str(uuid.uuid4())},
+                        {"image": _encode_b64(frames[4]), "source": "browser-rgb", "sampleId": str(uuid.uuid4())},
+                    ],
+                },
+            )
+        assert v_live.status_code == 200 and v_live.json()["liveness_status"] == "LIVE"
 
         # Customer A authenticates and approves via genuine approval challenge + idempotency key
         client.cookies.set("facepay_session", a_cookie)

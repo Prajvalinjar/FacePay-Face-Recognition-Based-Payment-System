@@ -103,6 +103,8 @@ async def test_payment_success_event_payload_and_voice_fields():
                     customer_user_id=cust_id,
                     amount_paise=75000, # ₹750.00
                     status="AWAITING_AUTHORIZATION",
+                    liveness_status="LIVE",
+                    liveness_score=0.98,
                     challenge_nonce=uuid.uuid4().hex,
                     expires_at=now + timedelta(minutes=5),
                     created_at=now,

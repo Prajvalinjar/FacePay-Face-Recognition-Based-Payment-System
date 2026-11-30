@@ -17,6 +17,7 @@ from backend.app.core.security import hash_password
 from backend.app.db.models import CashfreeTopupOrder, Device, LedgerTransaction, Store, User, Wallet
 from backend.app.db.session import AsyncSessionLocal
 from backend.app.main import app
+from backend.app.ml.adapter import ml_adapter
 from backend.app.services import cashfree_service
 
 
@@ -303,6 +304,33 @@ async def test_cashfree_sandbox_successful_topup_idempotent_webhook_failure_and_
         ).json()
         assert scan["status"] == "AWAITING_AUTHORIZATION"
         assert scan["customer_user_id"] == cust_id
+        assert scan["liveness_status"] == "PENDING_ACTIVE_LIVENESS"
+        assert scan["liveness_challenge_nonce"]
+
+        monkeypatch.setattr(
+            ml_adapter,
+            "verify_express_consent_sequence",
+            lambda **_kw: {
+                "verified": True,
+                "status": "CONSENT_VERIFIED",
+                "similarity_min": 0.96,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.99,
+                "attack_type": "NONE",
+                "metrics": {},
+            },
+        )
+        v_live = await client.post(
+            f"/merchant/payments/{pay['id']}/verify-liveness",
+            json={
+                "liveness_challenge_nonce": scan["liveness_challenge_nonce"],
+                "captures": [
+                    {"image": _encode_b64(frames[2]), "source": "browser-rgb", "sampleId": str(uuid.uuid4())},
+                    {"image": _encode_b64(frames[4]), "source": "browser-rgb", "sampleId": str(uuid.uuid4())},
+                ],
+            },
+        )
+        assert v_live.status_code == 200 and v_live.json()["liveness_status"] == "LIVE"
 
         client.cookies.set("facepay_session", cust_cookie)
         chal = (await client.get(f"/merchant/payments/{pay['id']}/approval-challenge")).json()

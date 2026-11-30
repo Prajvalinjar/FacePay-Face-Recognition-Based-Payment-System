@@ -311,6 +311,50 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
     [syncPaymentUpdate],
   );
 
+  const submitActiveLivenessSequence = useCallback(
+    async (targetSession: PaymentSession, captures: Capture[]) => {
+      if (
+        !targetSession.liveness_challenge_nonce ||
+        targetSession.liveness_status === "LIVE" ||
+        captures.length < 2 ||
+        expressBusy.current
+      ) {
+        return;
+      }
+      expressBusy.current = true;
+      setFeedback("Verifying randomized active liveness gesture…");
+      setError("");
+      try {
+        const result = await api.verifyPaymentLiveness(targetSession.id, {
+          liveness_challenge_nonce: targetSession.liveness_challenge_nonce,
+          captures,
+        });
+        expressBuffer.current = [];
+        setExpressBufferedCount(0);
+        if (result.status === "AWAITING_AUTHORIZATION" && result.liveness_status === "LIVE") {
+          setSession(result);
+          setFeedback("Active liveness verified. Ask the customer to approve & pay on their device.");
+        } else if (result.status === "AWAITING_AUTHORIZATION") {
+          setSession(result);
+          setFeedback(
+            result.failure_reason?.replace(/^EXPRESS_GESTURE_NOT_DETECTED:\s*/i, "") ||
+              result.liveness_challenge_prompt ||
+              "Perform the requested head movement clearly while looking at the camera.",
+          );
+        } else {
+          syncPaymentUpdate(result);
+        }
+      } catch (e: unknown) {
+        expressBuffer.current = [];
+        setExpressBufferedCount(0);
+        setError(messageFrom(e));
+      } finally {
+        expressBusy.current = false;
+      }
+    },
+    [syncPaymentUpdate],
+  );
+
   // Poll authoritative backend settlement status + SSE while awaiting genuine customer confirmation
   useEffect(() => {
     if (phase !== "confirm" || !session?.id) return;
@@ -587,9 +631,40 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
         expressBuffer.current = [];
         setExpressBufferedCount(2);
         void submitExpressSequence(session, burst);
+        return;
+      }
+
+      if (
+        phase === "confirm" &&
+        !session.express_eligible &&
+        !session.express_consent_required &&
+        session.liveness_status !== "LIVE" &&
+        session.liveness_challenge_nonce
+      ) {
+        if (expressBusy.current) return;
+        const now = Date.now();
+        if (expressBuffer.current.length === 0) {
+          expressBuffer.current = [capture];
+          expressFrameStartRef.current = now;
+          setExpressBufferedCount(1);
+          setFeedback(
+            session.liveness_challenge_prompt
+              ? `${session.liveness_challenge_prompt} (frame 1/2 captured — perform movement now)`
+              : "Frame 1/2 captured — perform your head movement now.",
+          );
+          return;
+        }
+        const isMockOrTest = capture.source === "fixture" || (typeof process !== "undefined" && process.env.NODE_ENV === "test");
+        if (!isMockOrTest && now - expressFrameStartRef.current < 250) {
+          return;
+        }
+        const burst = [expressBuffer.current[0], capture];
+        expressBuffer.current = [];
+        setExpressBufferedCount(2);
+        void submitActiveLivenessSequence(session, burst);
       }
     },
-    [session, phase, loadHistory, submitExpressSequence, consentBusy, submitExpressConsent],
+    [session, phase, loadHistory, submitExpressSequence, submitActiveLivenessSequence, consentBusy, submitExpressConsent],
   );
 
   const cancelActiveCheckout = async () => {
@@ -1145,6 +1220,23 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
                           {consentBusy ? "Verifying live frame…" : "Agree & Continue to Gesture Check"}
                         </button>
                       </div>
+                    ) : !session.express_eligible &&
+                      !session.express_consent_required &&
+                      session.liveness_status !== "LIVE" &&
+                      session.liveness_challenge_nonce ? (
+                      <div className={styles.expressBox} data-testid="active-liveness-box">
+                        <div className={styles.expressTitle}>
+                          <span>ACTIVE LIVENESS VERIFICATION REQUIRED</span>
+                          <span>Gesture {expressBufferedCount}/2</span>
+                        </div>
+                        <p className={styles.expressPromptText}>
+                          {session.liveness_challenge_prompt ||
+                            "Perform the requested live head movement clearly before customer approval"}
+                        </p>
+                        <p className={styles.expressMeta}>
+                          Face match alone never authorizes payment — complete the randomized live-human gesture check first.
+                        </p>
+                      </div>
                     ) : (
                       <>
                         <div className={styles.successIcon} style={{ marginTop: "0.75rem" }}>
@@ -1172,7 +1264,9 @@ export function DemoMartPOS({ merchantName }: { merchantName: string }) {
 
                 {(phase === "scan" ||
                   (phase === "confirm" &&
-                    (Boolean(session.express_eligible) || Boolean(session.express_consent_required)))) && (
+                    (Boolean(session.express_eligible) ||
+                      Boolean(session.express_consent_required) ||
+                      (session.liveness_status !== "LIVE" && Boolean(session.liveness_challenge_nonce))))) && (
                   <div key="live-scanner" className={styles.scannerBox}>
                     <CaptureStation
                       mock={false}

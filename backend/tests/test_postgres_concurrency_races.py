@@ -164,6 +164,19 @@ async def test_postgres_concurrency_races_and_constraints(monkeypatch):
             "attack_type": "NONE",
         },
     )
+    monkeypatch.setattr(
+        ml_adapter,
+        "verify_express_consent_sequence",
+        lambda **_kw: {
+            "verified": True,
+            "status": "CONSENT_VERIFIED",
+            "similarity_min": 0.96,
+            "liveness_status": "LIVE",
+            "liveness_score": 0.99,
+            "attack_type": "NONE",
+            "metrics": {},
+        },
+    )
 
     transport = ASGITransport(app=app)
     async with (
@@ -176,6 +189,19 @@ async def test_postgres_concurrency_races_and_constraints(monkeypatch):
         assert (await m_client.post("/auth/login", json={"email": env["m_email"], "password": "MerchantPg#2026"})).status_code == 200
         for cli in (c1, c2, c3, c4):
             assert (await cli.post("/auth/login", json={"email": env["c_email"], "password": "CustomerPg#2026"})).status_code == 200
+
+        async def _verify_pg_liveness(scan_body: dict, tag: str) -> None:
+            v_res = await m_client.post(
+                f"/merchant/payments/{scan_body['id']}/verify-liveness",
+                json={
+                    "liveness_challenge_nonce": scan_body["liveness_challenge_nonce"],
+                    "captures": [
+                        {"image": _dummy_b64(101 + abs(hash(tag)) % 900), "source": "browser-rgb", "sampleId": f"{tag}-L1"},
+                        {"image": _dummy_b64(102 + abs(hash(tag)) % 900), "source": "browser-rgb", "sampleId": f"{tag}-L2"},
+                    ],
+                },
+            )
+            assert v_res.status_code == 200 and v_res.json()["liveness_status"] == "LIVE"
 
         # ------------------------------------------------------------------
         # 1. Simultaneous Double Confirmation (4 parallel confirms -> 1 winner)
@@ -193,6 +219,7 @@ async def test_postgres_concurrency_races_and_constraints(monkeypatch):
             json={"capture": {"image": _dummy_b64(1), "source": "browser-rgb", "sampleId": "PG-D1"}, "challenge_nonce": co["payment_session"]["challenge_nonce"]},
         )
         assert scan.status_code == 200 and scan.json()["status"] == "AWAITING_AUTHORIZATION"
+        await _verify_pg_liveness(scan.json(), "DBL")
 
         tok = (await c1.get(f"/merchant/payments/{s_dbl}/approval-challenge")).json()["capture_auth_token"]
         confirm_results = await asyncio.gather(
@@ -220,10 +247,13 @@ async def test_postgres_concurrency_races_and_constraints(monkeypatch):
         merch_expected = 3_000
         for idx in range(3):
             ps = (await m_client.post("/merchant/payments", json={"amount_paise": 2_000, "device_id": env["dev_id"]})).json()
-            await m_client.post(
-                f"/merchant/payments/{ps['id']}/scan",
-                json={"capture": {"image": _dummy_b64(10 + idx), "source": "browser-rgb", "sampleId": f"PG-CC-{idx}"}, "challenge_nonce": ps["challenge_nonce"]},
-            )
+            sc_cc = (
+                await m_client.post(
+                    f"/merchant/payments/{ps['id']}/scan",
+                    json={"capture": {"image": _dummy_b64(10 + idx), "source": "browser-rgb", "sampleId": f"PG-CC-{idx}"}, "challenge_nonce": ps["challenge_nonce"]},
+                )
+            ).json()
+            await _verify_pg_liveness(sc_cc, f"CC{idx}")
             tk = (await c1.get(f"/merchant/payments/{ps['id']}/approval-challenge")).json()["capture_auth_token"]
             rc, rx = await asyncio.gather(
                 c1.post(f"/merchant/payments/{ps['id']}/authorize", json={"confirmed": True, "capture_auth_token": tk, "expected_amount_paise": 2000, "expected_merchant_id": env["m_id"], "expected_store_id": env["store_id"]}),
@@ -247,10 +277,13 @@ async def test_postgres_concurrency_races_and_constraints(monkeypatch):
         competing = []
         for idx in range(3):
             ps = (await m_client.post("/merchant/payments", json={"amount_paise": 30_000, "device_id": env["dev_id"]})).json()
-            await m_client.post(
-                f"/merchant/payments/{ps['id']}/scan",
-                json={"capture": {"image": _dummy_b64(30 + idx), "source": "browser-rgb", "sampleId": f"PG-OV-{idx}"}, "challenge_nonce": ps["challenge_nonce"]},
-            )
+            sc_ov = (
+                await m_client.post(
+                    f"/merchant/payments/{ps['id']}/scan",
+                    json={"capture": {"image": _dummy_b64(30 + idx), "source": "browser-rgb", "sampleId": f"PG-OV-{idx}"}, "challenge_nonce": ps["challenge_nonce"]},
+                )
+            ).json()
+            await _verify_pg_liveness(sc_ov, f"OV{idx}")
             tk = (await c1.get(f"/merchant/payments/{ps['id']}/approval-challenge")).json()["capture_auth_token"]
             competing.append((ps["id"], tk))
 
@@ -379,12 +412,26 @@ async def test_postgres_express_concurrency_races(monkeypatch):
                 json={"capture": {"image": f0, "source": "browser-rgb", "sampleId": "PGE2"}, "challenge_nonce": p2["challenge_nonce"]},
             )
         ).json()
+        # Complete active liveness first so mobile challenge unlocks cleanly before racing Express vs Mobile
+        v2 = (
+            await m1.post(
+                f"/merchant/payments/{p2['id']}/verify-liveness",
+                json={
+                    "liveness_challenge_nonce": s2["liveness_challenge_nonce"],
+                    "captures": [
+                        {"image": _dummy_b64(174), "source": "browser-rgb", "sampleId": "PM-LV1"},
+                        {"image": _dummy_b64(175), "source": "browser-rgb", "sampleId": "PM-LV2"},
+                    ],
+                },
+            )
+        ).json()
+        assert v2["liveness_status"] == "LIVE" and v2["express_challenge_nonce"]
         mob_tok = (await c1.get(f"/merchant/payments/{p2['id']}/approval-challenge")).json()["capture_auth_token"]
         rex, rmob = await asyncio.gather(
             m1.post(
                 f"/merchant/payments/{p2['id']}/express-authorize",
                 json={
-                    "express_challenge_nonce": s2["express_challenge_nonce"],
+                    "express_challenge_nonce": v2["express_challenge_nonce"],
                     "captures": [
                         {"image": f1, "source": "browser-rgb", "sampleId": "PM-A"},
                         {"image": f2, "source": "browser-rgb", "sampleId": "PM-B"},

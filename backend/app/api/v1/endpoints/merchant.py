@@ -37,6 +37,7 @@ from backend.app.ml.adapter import ml_adapter
 from backend.app.schemas.payment import (
     ExpressAuthorizeRequest,
     ExpressConsentRequest,
+    LivenessVerifyRequest,
     POSCatalogItemResponse,
     POSCheckoutCreateResponse,
     POSInvoiceCreateRequest,
@@ -308,6 +309,7 @@ async def _build_payment_response(
     *,
     include_challenge_nonce: bool = False,
     include_express_challenge: bool = False,
+    include_liveness_challenge: bool = False,
 ) -> PaymentSessionResponse:
     receipt_resp: Optional[ReceiptResponse] = None
     if payment.receipt_id:
@@ -341,6 +343,10 @@ async def _build_payment_response(
     express_prompt: Optional[str] = None
     express_proof: Optional[str] = None
     express_exp_iso: Optional[str] = None
+    liveness_type: Optional[str] = None
+    liveness_prompt: Optional[str] = None
+    liveness_proof: Optional[str] = None
+    liveness_exp_iso: Optional[str] = None
 
     if payment.customer_user_id:
         has_consent, has_opt_out = await _resolve_express_consent_state(cust_user, db)
@@ -358,13 +364,21 @@ async def _build_payment_response(
         )
         express_reason = reason
         express_cap = cap
-        if payment.status == "AWAITING_AUTHORIZATION" and elig and payment.express_challenge_type:
-            express_type = payment.express_challenge_type
-            express_prompt = express_challenge_prompt(express_type)
-            if payment.express_challenge_expires_at:
-                express_exp_iso = ensure_utc(payment.express_challenge_expires_at).isoformat()
-            if include_express_challenge and payment.express_challenge_nonce:
-                express_proof = compute_express_challenge_proof(payment)
+        if payment.status == "AWAITING_AUTHORIZATION" and payment.express_challenge_type:
+            if elig:
+                express_type = payment.express_challenge_type
+                express_prompt = express_challenge_prompt(express_type)
+                if payment.express_challenge_expires_at:
+                    express_exp_iso = ensure_utc(payment.express_challenge_expires_at).isoformat()
+                if include_express_challenge and payment.express_challenge_nonce:
+                    express_proof = compute_express_challenge_proof(payment)
+            if payment.liveness_status != "LIVE" and payment.express_challenge_nonce:
+                liveness_type = payment.express_challenge_type
+                liveness_prompt = express_challenge_prompt(liveness_type)
+                if payment.express_challenge_expires_at:
+                    liveness_exp_iso = ensure_utc(payment.express_challenge_expires_at).isoformat()
+                if include_liveness_challenge:
+                    liveness_proof = compute_express_challenge_proof(payment)
 
     updated_cust_bal_paise: Optional[int] = None
     updated_cust_bal_rupees: Optional[float] = None
@@ -401,6 +415,10 @@ async def _build_payment_response(
         liveness_status=payment.liveness_status,
         liveness_score=payment.liveness_score,
         attack_type=payment.attack_type,
+        liveness_challenge_type=liveness_type,
+        liveness_challenge_prompt=liveness_prompt,
+        liveness_challenge_nonce=liveness_proof,
+        liveness_challenge_expires_at=liveness_exp_iso,
         capture_auth_token=None,
         pos_invoice_id=payment.pos_invoice_id,
         authorized_at=ensure_utc(payment.authorized_at).isoformat() if payment.authorized_at else None,
@@ -700,6 +718,31 @@ async def _settle_payment_atomically(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "TERMINAL_UNAVAILABLE", "message": "Merchant store or terminal device is no longer active."},
+        )
+
+    if (
+        payment.liveness_status != "LIVE"
+        or float(payment.liveness_score or 0.0) < float(settings.BIOMETRIC_PAD_THRESHOLD)
+    ):
+        db.add(
+            PaymentAuditLog(
+                payment_session_id=payment.id,
+                actor_id=authorizer_user_id,
+                previous_state=payment.status,
+                new_state=payment.status,
+                reason=(
+                    f"Blocked payment authorization: active liveness verification incomplete "
+                    f"(status={payment.liveness_status}, score={payment.liveness_score})."
+                ),
+            )
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "LIVENESS_INCOMPLETE",
+                "message": "Active live-human liveness verification must be completed before authorizing payment.",
+            },
         )
 
     if require_challenge_proof:
@@ -1573,6 +1616,83 @@ async def scan_customer_face(
 
     payment.capture_hash = img_hash
 
+    if req.auxiliary_captures:
+        aux_imgs = [img]
+        aux_hashes = {img_hash}
+        for aux in req.auxiliary_captures:
+            aux_src = str(getattr(aux, "source", "") or "")
+            if settings.ENV.strip().lower() == "production" and (
+                "fixture" in aux_src.lower() or "dataset" in aux_src.lower()
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={"code": "FIXTURE_CAPTURE_FORBIDDEN", "message": "Synthetic capture sources are forbidden in production."},
+                )
+            if not aux.image:
+                continue
+            aux_hash = hashlib.sha256(aux.image.encode("utf-8")).hexdigest()
+            if aux_hash in aux_hashes or (payment.capture_hash and secrets.compare_digest(payment.capture_hash, aux_hash)):
+                payment.status = "FAILED"
+                payment.failure_reason = "REPLAY_ATTACK_DETECTED: Duplicate frame bytes submitted across scan burst."
+                payment.liveness_status = "SPOOF_DETECTED"
+                payment.attack_type = "VIDEO_REPLAY"
+                payment.liveness_score = 0.0
+                _next_retry_nonce()
+                db.add(
+                    PaymentAuditLog(
+                        payment_session_id=payment.id,
+                        actor_id=actor_id,
+                        previous_state="AWAITING_SCAN",
+                        new_state="FAILED",
+                        reason="Security alert: Duplicate frame bytes in scan burst rejected (VIDEO_REPLAY). Zero debit.",
+                    )
+                )
+                await db.commit()
+                return await _build_payment_response(payment, db, include_challenge_nonce=True)
+            aux_img = ml_adapter.decode_base64_image(aux.image)
+            if aux_img is None:
+                raise HTTPException(status_code=422, detail={"code": "INVALID_IMAGE", "message": "Invalid base64 image in auxiliary captures."})
+            det_aux = ml_adapter.detector.detect(aux_img)
+            if det_aux.count == 1:
+                aux_live, aux_stat, aux_atk, aux_score, aux_reasons, _ = ml_adapter.evaluate_liveness(
+                    aux_img, face_box=det_aux.faces[0].box
+                )
+                if not aux_live:
+                    payment.status = "FAILED"
+                    payment.liveness_status = "SPOOF_DETECTED" if aux_stat == "SPOOF" else aux_stat
+                    payment.attack_type = aux_atk
+                    payment.liveness_score = float(aux_score)
+                    payment.failure_reason = (
+                        f"SPOOF_DETECTED: Presentation attack ({aux_atk}) detected in live scan burst."
+                        if aux_stat == "SPOOF"
+                        else f"LIVENESS_INCONCLUSIVE: {aux_reasons[0] if aux_reasons else 'Auxiliary frame failed liveness check.'}"
+                    )
+                    _next_retry_nonce()
+                    await db.commit()
+                    return await _build_payment_response(payment, db, include_challenge_nonce=True)
+            aux_imgs.append(aux_img)
+            aux_hashes.add(aux_hash)
+
+        if len(aux_imgs) >= 2:
+            if ml_adapter.measure_structural_frame_motion(aux_imgs) < 0.45:
+                payment.status = "FAILED"
+                payment.failure_reason = "STATIC_OR_REPLAY_REJECTED: No natural camera motion detected between scan frames. Static photos are rejected."
+                payment.liveness_status = "SPOOF_DETECTED"
+                payment.attack_type = "STATIC_PHOTO"
+                payment.liveness_score = 0.0
+                _next_retry_nonce()
+                db.add(
+                    PaymentAuditLog(
+                        payment_session_id=payment.id,
+                        actor_id=actor_id,
+                        previous_state="AWAITING_SCAN",
+                        new_state="FAILED",
+                        reason="Security alert: Zero inter-frame motion across scan burst (STATIC_PHOTO). Zero debit.",
+                    )
+                )
+                await db.commit()
+                return await _build_payment_response(payment, db, include_challenge_nonce=True)
+
     # Load enrolled FacePay customer templates (Active + ReviewRequired for explicit unvalidated failure)
     stmt = (
         select(BiometricTemplate, User)
@@ -1662,7 +1782,7 @@ async def scan_customer_face(
             failure_reason = "NO_FACE: Position face within camera guide."
         elif match_status == "MULTIPLE_FACES":
             failure_reason = "MULTIPLE_FACES: Multiple faces detected. Only one user may scan."
-        elif match_status == "POOR_QUALITY":
+        elif match_status in ["POOR_QUALITY", "FACE_TOO_FAR"]:
             failure_reason = f"POOR_QUALITY: {match_outcome.get('message', 'Face quality check failed. Hold steady.')}"
         elif match_status in ["INVALID_FACE_POSE", "EXTREME_YAW", "EXTREME_PITCH"]:
             failure_reason = f"POOR_QUALITY: {match_outcome.get('message', 'Face the camera directly.')}"
@@ -1741,13 +1861,14 @@ async def scan_customer_face(
         await db.commit()
         return await _build_payment_response(payment, db, include_challenge_nonce=False)
 
-    # Decouple identification from payment: advance strictly to AWAITING_AUTHORIZATION.
-    # Customer approval secret is NEVER returned to the merchant /scan response.
+    # Decouple identification from payment and from active liveness:
+    # A single-frame match NEVER declares LIVE ("Live Human"); randomized active liveness
+    # gesture verification is strictly required before payment authorization.
     payment.status = "AWAITING_AUTHORIZATION"
     payment.customer_user_id = customer_id
     payment.failure_reason = None
-    payment.liveness_status = "LIVE"
-    payment.liveness_score = match_outcome.get("liveness_score", 1.0)
+    payment.liveness_status = "PENDING_ACTIVE_LIVENESS"
+    payment.liveness_score = match_outcome.get("liveness_score", 0.0)
     payment.attack_type = "NONE"
     payment.capture_auth_token = secrets.token_urlsafe(32)
     payment.auth_token_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=180))
@@ -1759,16 +1880,10 @@ async def scan_customer_face(
         has_consent=has_consent,
         has_explicit_opt_out=has_opt_out,
     )
-    if express_allowed:
-        payment.express_challenge_type = secrets.choice(EXPRESS_CHALLENGE_TYPES)
-        payment.express_challenge_nonce = secrets.token_urlsafe(24)
-        payment.express_challenge_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=45))
-        payment.express_baseline_pose = match_outcome.get("geometry") or {}
-    else:
-        payment.express_challenge_type = None
-        payment.express_challenge_nonce = None
-        payment.express_challenge_expires_at = None
-        payment.express_baseline_pose = None
+    payment.express_challenge_type = secrets.choice(EXPRESS_CHALLENGE_TYPES)
+    payment.express_challenge_nonce = secrets.token_urlsafe(24)
+    payment.express_challenge_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=60))
+    payment.express_baseline_pose = match_outcome.get("geometry") or {}
 
     payment.updated_at = now
 
@@ -1779,14 +1894,15 @@ async def scan_customer_face(
             previous_state="AWAITING_SCAN",
             new_state="AWAITING_AUTHORIZATION",
             reason=(
-                f"Identity and liveness verified ({customer_name}, score {match_outcome['similarity_score']:.2f}). "
+                f"Identity and passive PAD matched ({customer_name}, score {match_outcome['similarity_score']:.2f}). "
+                f"Issued randomized active liveness challenge ({payment.express_challenge_type}); "
                 + (
-                    f"Issued FacePay Express contactless gesture challenge ({payment.express_challenge_type}, cap ₹{express_cap / 100.0:.2f})."
+                    f"Express eligible (cap ₹{express_cap / 100.0:.2f})."
                     if express_allowed
                     else (
-                        "Awaiting one-time POS biometric consent before FacePay Express gesture."
+                        "Express consent required before gesture payment."
                         if express_reason == "EXPRESS_CONSENT_REQUIRED"
-                        else f"Awaiting optional mobile confirmation ({express_reason})."
+                        else f"Active liveness + customer confirmation required ({express_reason})."
                     )
                 )
             ),
@@ -1807,6 +1923,7 @@ async def scan_customer_face(
             "amount_rupees": payment.amount_paise / 100.0,
             "pos_invoice_id": payment.pos_invoice_id,
             "express_eligible": express_allowed,
+            "liveness_status": payment.liveness_status,
             "expires_at": ensure_utc(payment.expires_at).isoformat(),
         },
     )
@@ -1836,7 +1953,289 @@ async def scan_customer_face(
         db,
         include_challenge_nonce=False,
         include_express_challenge=express_allowed,
+        include_liveness_challenge=True,
     )
+
+
+@router.post("/payments/{session_id}/verify-liveness", response_model=PaymentSessionResponse)
+async def verify_payment_liveness(
+    session_id: str,
+    req: LivenessVerifyRequest,
+    request: Request,
+    current_user: User = Depends(require_role(["store", "admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Separate active liveness verification step (does NOT authorize or debit wallet):
+    Validates >= 2 fresh frames against randomized head movement, MiniFASNet PAD (>= BIOMETRIC_PAD_THRESHOLD),
+    temporal pixel motion, and customer identity continuity before unlocking customer authorization.
+    """
+    rate_limiter.check("merchant_liveness", client_identifier(request, current_user.id), settings.RATE_LIMIT_SCAN_PER_MIN, 60)
+    actor_id = current_user.id
+    actor_role = current_user.role
+    now = datetime.now(timezone.utc)
+
+    payment = await db.get(PaymentSession, session_id)
+    if not payment:
+        raise HTTPException(status_code=404, detail={"code": "NOT_FOUND", "message": "Payment session not found"})
+
+    store = await db.get(Store, payment.store_id)
+    if actor_role != "admin" and (not store or store.owner_id != actor_id or payment.merchant_user_id != actor_id):
+        raise HTTPException(status_code=403, detail={"code": "FORBIDDEN", "message": "Not authorized for this payment session."})
+
+    if payment.status == "SUCCEEDED" or payment.liveness_status == "LIVE":
+        return await _build_payment_response(payment, db)
+
+    if ensure_utc(payment.expires_at) <= now:
+        payment.status = "EXPIRED"
+        payment.failure_reason = "Payment session timed out before active liveness verification."
+        await _sync_linked_pos_invoice_status(payment, "FAILED", db)
+        await db.commit()
+        return await _build_payment_response(payment, db)
+
+    if payment.status != "AWAITING_AUTHORIZATION" or not payment.customer_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "INVALID_SESSION_STATE", "message": "Active liveness requires a matched session in AWAITING_AUTHORIZATION."},
+        )
+
+    if (
+        not payment.express_challenge_nonce
+        or not payment.express_challenge_type
+        or not payment.express_challenge_expires_at
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "INVALID_LIVENESS_CHALLENGE", "message": "No active liveness challenge exists for this session."},
+        )
+
+    if ensure_utc(payment.express_challenge_expires_at) <= now:
+        payment.express_challenge_type = secrets.choice(EXPRESS_CHALLENGE_TYPES)
+        payment.express_challenge_nonce = secrets.token_urlsafe(24)
+        payment.express_challenge_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=60))
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "LIVENESS_CHALLENGE_EXPIRED", "message": "Active liveness challenge expired; a fresh challenge was issued."},
+        )
+
+    expected_proof = compute_express_challenge_proof(payment)
+    provided_proof = (req.liveness_challenge_nonce or "").strip()
+    if not provided_proof or not secrets.compare_digest(provided_proof, expected_proof):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "INVALID_LIVENESS_CHALLENGE", "message": "Missing or invalid active liveness challenge proof."},
+        )
+
+    cust_id_val = payment.customer_user_id
+    customer_user = await db.get(User, cust_id_val)
+    tmpl = (
+        await db.execute(
+            select(BiometricTemplate)
+            .where(BiometricTemplate.user_id == cust_id_val, BiometricTemplate.status == "Active")
+            .order_by(BiometricTemplate.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not customer_user or customer_user.status != "active" or not bool(customer_user.payment_eligible) or not tmpl:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "BIOMETRIC_PAYMENT_NOT_ELIGIBLE", "message": "Customer biometric payment eligibility is inactive."},
+        )
+
+    enrolled_template_dict = {
+        "template_id": tmpl.id,
+        "user_id": tmpl.user_id,
+        "username": customer_user.name,
+        "encrypted_template": tmpl.template_data,
+    }
+
+    decoded_frames = []
+    frame_hashes = []
+    source_parts = []
+    req_input_modes = []
+    for cap in req.captures:
+        source_str = str(getattr(cap, "source", "") or "")
+        if settings.ENV.strip().lower() == "production" and (
+            "fixture" in source_str.lower() or "dataset" in source_str.lower()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "FIXTURE_CAPTURE_FORBIDDEN", "message": "Synthetic capture sources are forbidden in production."},
+            )
+        if not cap.image:
+            raise HTTPException(status_code=422, detail={"code": "INVALID_IMAGE", "message": "Liveness frame missing image data."})
+        img = ml_adapter.decode_base64_image(cap.image)
+        if img is None:
+            raise HTTPException(status_code=422, detail={"code": "INVALID_IMAGE", "message": "Invalid base64 liveness image."})
+        decoded_frames.append(img)
+        frame_hashes.append(hashlib.sha256(cap.image.encode("utf-8")).hexdigest())
+        if source_str:
+            source_parts.append(source_str)
+        cap_mode = getattr(cap, "input_mode", None)
+        if cap_mode:
+            req_input_modes.append(str(cap_mode))
+
+    if len(set(frame_hashes)) != len(frame_hashes) or (
+        payment.capture_hash and any(secrets.compare_digest(payment.capture_hash, fh) for fh in frame_hashes)
+    ):
+        payment.status = "FAILED"
+        payment.failure_reason = "REPLAY_ATTACK_DETECTED: Static or replayed frame rejected during active liveness."
+        payment.liveness_status = "SPOOF_DETECTED"
+        payment.attack_type = "VIDEO_REPLAY"
+        payment.liveness_score = 0.0
+        payment.capture_auth_token = None
+        payment.auth_token_expires_at = None
+        payment.express_challenge_nonce = None
+        payment.express_challenge_type = None
+        payment.express_challenge_expires_at = None
+        await _sync_linked_pos_invoice_status(payment, "FAILED", db)
+        db.add(
+            PaymentAuditLog(
+                payment_session_id=payment.id,
+                actor_id=actor_id,
+                previous_state="AWAITING_AUTHORIZATION",
+                new_state="FAILED",
+                reason="Security alert: Duplicate or replayed frame bytes rejected during active liveness. Zero debit.",
+            )
+        )
+        await db.commit()
+        return await _build_payment_response(payment, db)
+
+    expected_seed = payment.express_challenge_nonce
+    expected_type = payment.express_challenge_type
+    expected_baseline = payment.express_baseline_pose
+    expected_exp = ensure_utc(payment.express_challenge_expires_at)
+
+    await _begin_serialized_sqlite_if_needed(db)
+    claim_stmt = (
+        update(PaymentSession)
+        .where(
+            PaymentSession.id == session_id,
+            PaymentSession.status == "AWAITING_AUTHORIZATION",
+            PaymentSession.express_challenge_nonce == expected_seed,
+        )
+        .values(express_challenge_nonce=None, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if (await db.execute(claim_stmt)).rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"code": "INVALID_LIVENESS_CHALLENGE", "message": "Liveness challenge was already consumed concurrently."},
+        )
+    await db.commit()
+
+    payment = (await db.execute(select(PaymentSession).where(PaymentSession.id == session_id))).scalar_one()
+    input_mode = f"{' '.join(req_input_modes)} {' '.join(source_parts)}".strip() or "RAW_RGB"
+
+    try:
+        verify_res = ml_adapter.verify_express_consent_sequence(
+            frames=decoded_frames,
+            challenge_type=expected_type,
+            baseline_pose=expected_baseline,
+            enrolled_template=enrolled_template_dict,
+            match_threshold=settings.BIOMETRIC_MATCH_THRESHOLD,
+            input_mode=input_mode,
+        )
+    except Exception:
+        verify_res = {
+            "verified": False,
+            "status": "EXPRESS_POSE_UNAVAILABLE",
+            "message": "Facial pose orientation could not be calculated reliably. Keep your face centered and retry.",
+        }
+
+    if not verify_res.get("verified"):
+        v_status = str(verify_res.get("status") or "LIVENESS_FAILED")
+        v_msg = str(verify_res.get("message") or "Active live-human verification failed.")
+        is_hard_spoof = v_status in ("SPOOF", "SPOOF_DETECTED", "STATIC_OR_REPLAY_REJECTED", "MODEL_UNAVAILABLE", "LIVENESS_UNAVAILABLE", "INCONCLUSIVE", "LIVENESS_INCONCLUSIVE")
+        payment.capture_hash = frame_hashes[-1]
+        payment.attack_type = str(verify_res.get("attack_type") or ("STATIC_PHOTO" if v_status == "STATIC_OR_REPLAY_REJECTED" else "NONE"))
+        if verify_res.get("liveness_score") is not None:
+            payment.liveness_score = float(verify_res["liveness_score"])
+
+        if is_hard_spoof:
+            payment.status = "FAILED"
+            payment.liveness_status = "SPOOF_DETECTED" if v_status in ("SPOOF", "SPOOF_DETECTED", "STATIC_OR_REPLAY_REJECTED") else v_status
+            payment.failure_reason = f"{v_status}: {v_msg}"
+            payment.capture_auth_token = None
+            payment.auth_token_expires_at = None
+            payment.express_challenge_nonce = None
+            payment.express_challenge_type = None
+            payment.express_challenge_expires_at = None
+            await _sync_linked_pos_invoice_status(payment, "FAILED", db)
+            db.add(
+                PaymentAuditLog(
+                    payment_session_id=payment.id,
+                    actor_id=actor_id,
+                    previous_state="AWAITING_AUTHORIZATION",
+                    new_state="FAILED",
+                    reason=f"Blocked spoof/static presentation during active liveness ({v_status}): {v_msg}. Zero debit.",
+                )
+            )
+            await db.commit()
+            return await _build_payment_response(payment, db)
+
+        # Transient movement/pose/framing prompt -> keep session AWAITING_AUTHORIZATION with PENDING_ACTIVE_LIVENESS & rotated nonce
+        payment.liveness_status = "PENDING_ACTIVE_LIVENESS"
+        payment.failure_reason = f"{v_status}: {v_msg}"
+        payment.express_challenge_type = expected_type
+        payment.express_challenge_nonce = secrets.token_urlsafe(24)
+        payment.express_challenge_expires_at = expected_exp
+        db.add(
+            PaymentAuditLog(
+                payment_session_id=payment.id,
+                actor_id=cust_id_val,
+                previous_state="AWAITING_AUTHORIZATION",
+                new_state="AWAITING_AUTHORIZATION",
+                reason=f"Active liveness gesture pending ({v_status}, {expected_type}). Zero debit.",
+            )
+        )
+        await db.commit()
+        await db.refresh(payment)
+        return await _build_payment_response(payment, db, include_liveness_challenge=True)
+
+    customer_user = await db.get(User, cust_id_val)
+    has_consent, has_opt_out = await _resolve_express_consent_state(customer_user, db)
+    express_allowed, _, _ = _resolve_express_eligibility(
+        payment,
+        customer_user,
+        has_consent=has_consent,
+        has_explicit_opt_out=has_opt_out,
+    )
+
+    payment.capture_hash = frame_hashes[-1]
+    payment.liveness_status = "LIVE"
+    payment.liveness_score = float(verify_res.get("liveness_score", 1.0))
+    payment.attack_type = "NONE"
+    payment.failure_reason = None
+    if express_allowed:
+        payment.express_challenge_type = secrets.choice(EXPRESS_CHALLENGE_TYPES)
+        payment.express_challenge_nonce = secrets.token_urlsafe(24)
+        payment.express_challenge_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=60))
+    else:
+        payment.express_challenge_nonce = None
+        payment.express_challenge_type = None
+        payment.express_challenge_expires_at = None
+    payment.capture_auth_token = secrets.token_urlsafe(32)
+    payment.auth_token_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=180))
+    payment.updated_at = now
+    db.add(
+        PaymentAuditLog(
+            payment_session_id=payment.id,
+            actor_id=cust_id_val,
+            previous_state="AWAITING_AUTHORIZATION",
+            new_state="AWAITING_AUTHORIZATION",
+            reason=(
+                f"Active randomized liveness verified ({expected_type}, "
+                f"liveness={payment.liveness_score:.2f}, metrics={verify_res.get('metrics', {})}). "
+                f"Awaiting genuine customer consent."
+            ),
+        )
+    )
+    await db.commit()
+    await db.refresh(payment)
+    return await _build_payment_response(payment, db, include_express_challenge=express_allowed)
 
 
 @router.get("/payments/{session_id}/approval-challenge", response_model=PendingApprovalItem)
@@ -1882,6 +2281,18 @@ async def get_customer_approval_challenge(
             detail={
                 "code": "SESSION_NOT_AWAITING_AUTHORIZATION",
                 "message": f"Payment session is in status '{payment.status}'.",
+            },
+        )
+
+    if (
+        payment.liveness_status != "LIVE"
+        or float(payment.liveness_score or 0.0) < float(settings.BIOMETRIC_PAD_THRESHOLD)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "LIVENESS_INCOMPLETE",
+                "message": "Active live-human liveness verification must be completed before accessing customer approval challenge.",
             },
         )
 
@@ -2238,8 +2649,8 @@ async def express_consent_at_terminal(
     )
 
     payment.capture_hash = img_hash
-    payment.liveness_status = str(match_res.get("liveness_status", "LIVE"))
-    payment.liveness_score = float(match_res.get("liveness_score", 1.0))
+    payment.liveness_status = "PENDING_ACTIVE_LIVENESS"
+    payment.liveness_score = float(match_res.get("liveness_score", 0.0))
     payment.failure_reason = None
 
     express_allowed, express_reason, effective_cap = _resolve_express_eligibility(
@@ -2247,12 +2658,11 @@ async def express_consent_at_terminal(
         customer_user,
         has_consent=True,
     )
-    if express_allowed:
-        payment.express_challenge_type = secrets.choice(EXPRESS_CHALLENGE_TYPES)
-        payment.express_challenge_nonce = secrets.token_urlsafe(24)
-        payment.express_challenge_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=45))
-        if match_res.get("geometry"):
-            payment.express_baseline_pose = match_res["geometry"]
+    payment.express_challenge_type = secrets.choice(EXPRESS_CHALLENGE_TYPES)
+    payment.express_challenge_nonce = secrets.token_urlsafe(24)
+    payment.express_challenge_expires_at = min(ensure_utc(payment.expires_at), now + timedelta(seconds=60))
+    if match_res.get("geometry"):
+        payment.express_baseline_pose = match_res["geometry"]
     payment.updated_at = now
 
     db.add(
@@ -2273,7 +2683,12 @@ async def express_consent_at_terminal(
     )
     await db.commit()
     await db.refresh(payment)
-    return await _build_payment_response(payment, db, include_express_challenge=express_allowed)
+    return await _build_payment_response(
+        payment,
+        db,
+        include_express_challenge=express_allowed,
+        include_liveness_challenge=True,
+    )
 
 
 @router.post("/payments/{session_id}/express-authorize", response_model=PaymentSessionResponse)
@@ -2939,7 +3354,13 @@ async def get_payment_session(
 
     store = await db.get(Store, payment.store_id)
     _assert_session_participant(payment, current_user, store)
-    return await _build_payment_response(payment, db, include_challenge_nonce=False)
+    can_view_liveness = current_user.role in ("store", "admin") and payment.liveness_status != "LIVE"
+    return await _build_payment_response(
+        payment,
+        db,
+        include_challenge_nonce=False,
+        include_liveness_challenge=can_view_liveness,
+    )
 
 
 @router.post("/refunds")

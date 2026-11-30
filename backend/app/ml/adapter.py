@@ -18,6 +18,7 @@ from ml_engine.face.face_validator import FaceValidator, FaceValidityStatus
 from ml_engine.face.face_recognizer import FaceRecognizer
 from ml_engine.face.face_matcher import FaceMatcher
 from ml_engine.face.presentation_attack_detector import PresentationAttackDetector, LivenessResult
+from backend.app.core.config import settings
 from backend.app.core.security import encrypt_biometric_template, decrypt_biometric_template
 
 
@@ -35,7 +36,7 @@ class MLBiometricAdapter:
         self.calibrated_threshold: float = 0.38
         self.candidate_separation_margin: float = 0.04
         self.duplicate_threshold: float = 0.75
-        self.pad_threshold: float = 0.50
+        self.pad_threshold: float = float(settings.BIOMETRIC_PAD_THRESHOLD)
 
         self.detector = FaceDetector()
         self.aligner = FaceAligner(target_size=(112, 112))
@@ -186,7 +187,9 @@ class MLBiometricAdapter:
 
         # Strict fail-closed: if PAD detects spoofing, inconclusive liveness, or model is unavailable,
         # HALT pipeline immediately! Do NOT extract ArcFace recognition features.
-        is_fixture = any(k in str(input_mode).upper() for k in ["FIXTURE", "DATASET", "PREEXTRACTED", "SYNTHETIC", "TEST"])
+        is_fixture = settings.ENV.strip().lower() != "production" and any(
+            k in str(input_mode).upper() for k in ["FIXTURE", "DATASET", "PREEXTRACTED", "SYNTHETIC", "TEST"]
+        )
         if not liveness_res.is_live and not is_fixture:
             diag["stage_failed"] = "presentation_attack_detection"
             diag["error"] = liveness_res.reasons[0] if liveness_res.reasons else f"Presentation attack detected: {liveness_res.status}"
@@ -552,6 +555,23 @@ class MLBiometricAdapter:
                 return False
         return True
 
+    @staticmethod
+    def measure_structural_frame_motion(frames: List[np.ndarray]) -> float:
+        """
+        Compute maximum adjacent blurred structural luminance diff across frames.
+        Downsampling + 5x5 Gaussian smoothing suppresses JPEG quantization / sensor jitter
+        on stationary printed/screen photos while preserving real head motion.
+        """
+        if not frames or len(frames) < 2:
+            return 0.0
+        thumbs = []
+        for frame in frames:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+            small = cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
+            thumbs.append(cv2.GaussianBlur(small, (5, 5), 0).astype(np.float32))
+        diffs = [float(np.mean(np.abs(thumbs[i] - thumbs[i - 1]))) for i in range(1, len(thumbs))]
+        return max(diffs) if diffs else 0.0
+
     def verify_express_consent_sequence(
         self,
         *,
@@ -598,11 +618,12 @@ class MLBiometricAdapter:
         except Exception:
             return {"verified": False, "status": "UNVALIDATED_BIOMETRIC", "message": "Customer template decryption failed."}
 
-        is_fixture = any(k in str(input_mode).upper() for k in ["FIXTURE", "DATASET", "PREEXTRACTED", "SYNTHETIC", "TEST"])
+        is_fixture = settings.ENV.strip().lower() != "production" and any(
+            k in str(input_mode).upper() for k in ["FIXTURE", "DATASET", "PREEXTRACTED", "SYNTHETIC", "TEST"]
+        )
         geoms: List[Dict[str, Any]] = []
         sims: List[float] = []
         liveness_scores: List[float] = []
-        gray_thumbs: List[np.ndarray] = []
 
         for idx, frame in enumerate(frames):
             if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
@@ -684,8 +705,6 @@ class MLBiometricAdapter:
             sims.append(sim)
 
             geoms.append(geom)
-            small_gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame, (160, 160))
-            gray_thumbs.append(small_gray.astype(np.float32))
 
         min_sim = min(sims)
         max_sim = max(sims)
@@ -700,8 +719,7 @@ class MLBiometricAdapter:
                 "message": "Face during consent gesture did not consistently match the verified customer account.",
             }
 
-        frame_diffs = [float(np.mean(np.abs(gray_thumbs[i] - gray_thumbs[i - 1]))) for i in range(1, len(gray_thumbs))]
-        max_pixel_motion = max(frame_diffs) if frame_diffs else 0.0
+        max_pixel_motion = self.measure_structural_frame_motion(frames)
 
         seq_geoms = ([baseline_pose] if baseline_pose and self._is_valid_pose_dict(baseline_pose) else []) + geoms
         yaw_vals = [float(g["yaw_norm"]) for g in seq_geoms]
@@ -714,9 +732,9 @@ class MLBiometricAdapter:
         pitch_ratio_span = max(pitch_ratio_vals) - min(pitch_ratio_vals)
         roll_span = max(roll_vals) - min(roll_vals)
 
-        # Natural movement validation: static photo presented to webcam will have negligible pixel motion.
-        # Live human faces naturally exhibit micro-expressions, subtle sway, and lighting changes >= 0.8.
-        if max_pixel_motion < 0.8:
+        # Natural movement validation: static photo presented to webcam will have negligible structural motion.
+        # Live human faces naturally exhibit micro-expressions, subtle sway, and pose changes >= 0.45.
+        if max_pixel_motion < 0.45:
             return {
                 "verified": False,
                 "status": "STATIC_OR_REPLAY_REJECTED",

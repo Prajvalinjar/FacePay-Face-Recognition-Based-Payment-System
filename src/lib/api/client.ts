@@ -252,11 +252,34 @@ export const api = {
       device_id,
       ...(pos_invoice_id ? { pos_invoice_id } : {}),
     }),
-  scanPayment: (session_id: string, capture: Capture, challenge_nonce?: string) =>
+  scanPayment: (
+    session_id: string,
+    capture: Capture,
+    challenge_nonce?: string,
+    auxiliary_captures?: Capture[],
+  ) =>
     request<import("@/types").PaymentSession>(
       `merchant/payments/${encodeURIComponent(session_id)}/scan`,
       "POST",
-      { capture, challenge_nonce },
+      {
+        capture,
+        challenge_nonce,
+        ...(auxiliary_captures && auxiliary_captures.length > 0
+          ? { auxiliary_captures }
+          : {}),
+      },
+    ),
+  verifyPaymentLiveness: (
+    session_id: string,
+    body: {
+      liveness_challenge_nonce: string;
+      captures: Capture[];
+    },
+  ) =>
+    request<import("@/types").PaymentSession>(
+      `merchant/payments/${encodeURIComponent(session_id)}/verify-liveness`,
+      "POST",
+      body,
     ),
   authorizePayment: (
     session_id: string,

@@ -398,10 +398,44 @@ async def test_demomart_pos_invoice_and_genuine_customer_authorization_controls(
             )
         ).json()
         assert scan["status"] == "AWAITING_AUTHORIZATION"
+        assert scan["liveness_status"] == "PENDING_ACTIVE_LIVENESS"
+        assert scan["liveness_challenge_nonce"]
 
         # Security check A: Merchant cookie ALONE cannot authorize Customer 1's payment
         merch_auth = await client.post(f"/merchant/payments/{sess_id}/authorize", json={"confirmed": True})
         assert merch_auth.status_code == 403 and merch_auth.json()["code"] == "CUSTOMER_AUTHORIZATION_REQUIRED"
+
+        # Security check A2: Incomplete active liveness blocks customer approval challenge & debit
+        client.cookies.set("facepay_session", c1_cookie)
+        assert (await client.get(f"/merchant/payments/{sess_id}/approval-challenge")).status_code == 403
+        assert (await client.get("/wallet/pending-approvals")).json() == []
+
+        # Complete active liveness verification on merchant terminal before customer authorization
+        client.cookies.set("facepay_session", m1_cookie)
+        monkeypatch.setattr(
+            ml_adapter,
+            "verify_express_consent_sequence",
+            lambda **_kw: {
+                "verified": True,
+                "status": "CONSENT_VERIFIED",
+                "similarity_min": 0.96,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.98,
+                "attack_type": "NONE",
+                "metrics": {},
+            },
+        )
+        v_live = await client.post(
+            f"/merchant/payments/{sess_id}/verify-liveness",
+            json={
+                "liveness_challenge_nonce": scan["liveness_challenge_nonce"],
+                "captures": [
+                    {"image": _dummy_b64(12), "source": "browser-rgb", "sampleId": "DM-L1"},
+                    {"image": _dummy_b64(13), "source": "browser-rgb", "sampleId": "DM-L2"},
+                ],
+            },
+        )
+        assert v_live.status_code == 200 and v_live.json()["liveness_status"] == "LIVE"
 
         # Security check B: Cashier-terminal customer password consent fallback is strictly disabled (even with valid password)
         disabled_kiosk = await client.post(
@@ -565,6 +599,20 @@ async def test_customer_decline_and_disabled_password_consent_fallback(monkeypat
             },
         )
 
+        monkeypatch.setattr(
+            ml_adapter,
+            "verify_express_consent_sequence",
+            lambda **_kw: {
+                "verified": True,
+                "status": "CONSENT_VERIFIED",
+                "similarity_min": 0.94,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.96,
+                "attack_type": "NONE",
+                "metrics": {},
+            },
+        )
+
         # Path 1: Explicit customer decline
         client.cookies.set("facepay_session", m1_cookie)
         co1 = (
@@ -573,10 +621,24 @@ async def test_customer_decline_and_disabled_password_consent_fallback(monkeypat
                 json={"device_id": env["d1_id"], "items": [{"sku": "DM-103", "quantity": 2}]},
             )
         ).json()
-        await client.post(
-            f"/merchant/payments/{co1['payment_session']['id']}/scan",
-            json={"capture": {"image": _dummy_b64(21), "source": "browser-rgb", "sampleId": "D1"}, "challenge_nonce": co1["payment_session"]["challenge_nonce"]},
-        )
+        s_co1 = (
+            await client.post(
+                f"/merchant/payments/{co1['payment_session']['id']}/scan",
+                json={"capture": {"image": _dummy_b64(21), "source": "browser-rgb", "sampleId": "D1"}, "challenge_nonce": co1["payment_session"]["challenge_nonce"]},
+            )
+        ).json()
+        assert (
+            await client.post(
+                f"/merchant/payments/{co1['payment_session']['id']}/verify-liveness",
+                json={
+                    "liveness_challenge_nonce": s_co1["liveness_challenge_nonce"],
+                    "captures": [
+                        {"image": _dummy_b64(121), "source": "browser-rgb", "sampleId": "D1-L1"},
+                        {"image": _dummy_b64(122), "source": "browser-rgb", "sampleId": "D1-L2"},
+                    ],
+                },
+            )
+        ).json()["liveness_status"] == "LIVE"
 
         client.cookies.set("facepay_session", c1_cookie)
         chal1 = (await client.get(f"/merchant/payments/{co1['payment_session']['id']}/approval-challenge")).json()
@@ -607,10 +669,24 @@ async def test_customer_decline_and_disabled_password_consent_fallback(monkeypat
                 json={"device_id": env["d1_id"], "items": [{"sku": "DM-103", "quantity": 1}]},
             )
         ).json()
-        await client.post(
-            f"/merchant/payments/{co2['payment_session']['id']}/scan",
-            json={"capture": {"image": _dummy_b64(22), "source": "browser-rgb", "sampleId": "D2"}, "challenge_nonce": co2["payment_session"]["challenge_nonce"]},
-        )
+        s_co2 = (
+            await client.post(
+                f"/merchant/payments/{co2['payment_session']['id']}/scan",
+                json={"capture": {"image": _dummy_b64(22), "source": "browser-rgb", "sampleId": "D2"}, "challenge_nonce": co2["payment_session"]["challenge_nonce"]},
+            )
+        ).json()
+        assert (
+            await client.post(
+                f"/merchant/payments/{co2['payment_session']['id']}/verify-liveness",
+                json={
+                    "liveness_challenge_nonce": s_co2["liveness_challenge_nonce"],
+                    "captures": [
+                        {"image": _dummy_b64(123), "source": "browser-rgb", "sampleId": "D2-L1"},
+                        {"image": _dummy_b64(124), "source": "browser-rgb", "sampleId": "D2-L2"},
+                    ],
+                },
+            )
+        ).json()["liveness_status"] == "LIVE"
         kiosk_blocked = await client.post(
             f"/merchant/payments/{co2['payment_session']['id']}/customer-consent",
             json={
@@ -686,6 +762,19 @@ async def test_concurrency_races_and_ledger_constraints(monkeypatch):
             "attack_type": "NONE",
         },
     )
+    monkeypatch.setattr(
+        ml_adapter,
+        "verify_express_consent_sequence",
+        lambda **_kw: {
+            "verified": True,
+            "status": "CONSENT_VERIFIED",
+            "similarity_min": 0.97,
+            "liveness_status": "LIVE",
+            "liveness_score": 0.99,
+            "attack_type": "NONE",
+            "metrics": {},
+        },
+    )
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as m_client, AsyncClient(
@@ -697,9 +786,21 @@ async def test_concurrency_races_and_ledger_constraints(monkeypatch):
 
         # --- RACE 1: Simultaneous Confirm + Confirm on Session 1 (₹150 = 15,000 paise against ₹500 balance) ---
         s1 = (await m_client.post("/merchant/payments", json={"amount_paise": 15_000, "device_id": env["d1_id"]})).json()
+        sc1 = (
+            await m_client.post(
+                f"/merchant/payments/{s1['id']}/scan",
+                json={"capture": {"image": _dummy_b64(31), "source": "browser-rgb", "sampleId": "RACE1"}, "challenge_nonce": s1["challenge_nonce"]},
+            )
+        ).json()
         await m_client.post(
-            f"/merchant/payments/{s1['id']}/scan",
-            json={"capture": {"image": _dummy_b64(31), "source": "browser-rgb", "sampleId": "RACE1"}, "challenge_nonce": s1["challenge_nonce"]},
+            f"/merchant/payments/{s1['id']}/verify-liveness",
+            json={
+                "liveness_challenge_nonce": sc1["liveness_challenge_nonce"],
+                "captures": [
+                    {"image": _dummy_b64(131), "source": "browser-rgb", "sampleId": "RACE1-L1"},
+                    {"image": _dummy_b64(132), "source": "browser-rgb", "sampleId": "RACE1-L2"},
+                ],
+            },
         )
         tok1 = (await c_client1.get(f"/merchant/payments/{s1['id']}/approval-challenge")).json()["capture_auth_token"]
 
@@ -723,9 +824,21 @@ async def test_concurrency_races_and_ledger_constraints(monkeypatch):
 
         # --- RACE 2: Simultaneous Confirm vs Cancel on Session 2 (₹100 = 10,000 paise) ---
         s2 = (await m_client.post("/merchant/payments", json={"amount_paise": 10_000, "device_id": env["d1_id"]})).json()
+        sc2 = (
+            await m_client.post(
+                f"/merchant/payments/{s2['id']}/scan",
+                json={"capture": {"image": _dummy_b64(32), "source": "browser-rgb", "sampleId": "RACE2"}, "challenge_nonce": s2["challenge_nonce"]},
+            )
+        ).json()
         await m_client.post(
-            f"/merchant/payments/{s2['id']}/scan",
-            json={"capture": {"image": _dummy_b64(32), "source": "browser-rgb", "sampleId": "RACE2"}, "challenge_nonce": s2["challenge_nonce"]},
+            f"/merchant/payments/{s2['id']}/verify-liveness",
+            json={
+                "liveness_challenge_nonce": sc2["liveness_challenge_nonce"],
+                "captures": [
+                    {"image": _dummy_b64(133), "source": "browser-rgb", "sampleId": "RACE2-L1"},
+                    {"image": _dummy_b64(134), "source": "browser-rgb", "sampleId": "RACE2-L2"},
+                ],
+            },
         )
         tok2 = (await c_client1.get(f"/merchant/payments/{s2['id']}/approval-challenge")).json()["capture_auth_token"]
 
@@ -754,13 +867,37 @@ async def test_concurrency_races_and_ledger_constraints(monkeypatch):
         charge_each = 24_000
         sa = (await m_client.post("/merchant/payments", json={"amount_paise": charge_each, "device_id": env["d1_id"]})).json()
         sb = (await m_client.post("/merchant/payments", json={"amount_paise": charge_each, "device_id": env["d1_id"]})).json()
+        sca = (
+            await m_client.post(
+                f"/merchant/payments/{sa['id']}/scan",
+                json={"capture": {"image": _dummy_b64(33), "source": "browser-rgb", "sampleId": "RACE3A"}, "challenge_nonce": sa["challenge_nonce"]},
+            )
+        ).json()
+        scb = (
+            await m_client.post(
+                f"/merchant/payments/{sb['id']}/scan",
+                json={"capture": {"image": _dummy_b64(34), "source": "browser-rgb", "sampleId": "RACE3B"}, "challenge_nonce": sb["challenge_nonce"]},
+            )
+        ).json()
         await m_client.post(
-            f"/merchant/payments/{sa['id']}/scan",
-            json={"capture": {"image": _dummy_b64(33), "source": "browser-rgb", "sampleId": "RACE3A"}, "challenge_nonce": sa["challenge_nonce"]},
+            f"/merchant/payments/{sa['id']}/verify-liveness",
+            json={
+                "liveness_challenge_nonce": sca["liveness_challenge_nonce"],
+                "captures": [
+                    {"image": _dummy_b64(135), "source": "browser-rgb", "sampleId": "RACE3A-L1"},
+                    {"image": _dummy_b64(136), "source": "browser-rgb", "sampleId": "RACE3A-L2"},
+                ],
+            },
         )
         await m_client.post(
-            f"/merchant/payments/{sb['id']}/scan",
-            json={"capture": {"image": _dummy_b64(34), "source": "browser-rgb", "sampleId": "RACE3B"}, "challenge_nonce": sb["challenge_nonce"]},
+            f"/merchant/payments/{sb['id']}/verify-liveness",
+            json={
+                "liveness_challenge_nonce": scb["liveness_challenge_nonce"],
+                "captures": [
+                    {"image": _dummy_b64(137), "source": "browser-rgb", "sampleId": "RACE3B-L1"},
+                    {"image": _dummy_b64(138), "source": "browser-rgb", "sampleId": "RACE3B-L2"},
+                ],
+            },
         )
         tok_a = (await c_client1.get(f"/merchant/payments/{sa['id']}/approval-challenge")).json()["capture_auth_token"]
         tok_b = (await c_client2.get(f"/merchant/payments/{sb['id']}/approval-challenge")).json()["capture_auth_token"]
@@ -800,6 +937,19 @@ async def test_refund_ownership_isolation_and_double_refund_prevention(monkeypat
             "attack_type": "NONE",
         },
     )
+    monkeypatch.setattr(
+        ml_adapter,
+        "verify_express_consent_sequence",
+        lambda **_kw: {
+            "verified": True,
+            "status": "CONSENT_VERIFIED",
+            "similarity_min": 0.96,
+            "liveness_status": "LIVE",
+            "liveness_score": 0.98,
+            "attack_type": "NONE",
+            "metrics": {},
+        },
+    )
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as m1, AsyncClient(
@@ -814,9 +964,21 @@ async def test_refund_ownership_isolation_and_double_refund_prevention(monkeypat
 
         # Customer Two initial balance = 50,000 paise; create & settle ₹120 payment on Merchant 1
         sess = (await m1.post("/merchant/payments", json={"amount_paise": 12_000, "device_id": env["d1_id"]})).json()
+        sc_ref = (
+            await m1.post(
+                f"/merchant/payments/{sess['id']}/scan",
+                json={"capture": {"image": _dummy_b64(41), "source": "browser-rgb", "sampleId": "REF1"}, "challenge_nonce": sess["challenge_nonce"]},
+            )
+        ).json()
         await m1.post(
-            f"/merchant/payments/{sess['id']}/scan",
-            json={"capture": {"image": _dummy_b64(41), "source": "browser-rgb", "sampleId": "REF1"}, "challenge_nonce": sess["challenge_nonce"]},
+            f"/merchant/payments/{sess['id']}/verify-liveness",
+            json={
+                "liveness_challenge_nonce": sc_ref["liveness_challenge_nonce"],
+                "captures": [
+                    {"image": _dummy_b64(141), "source": "browser-rgb", "sampleId": "REF1-L1"},
+                    {"image": _dummy_b64(142), "source": "browser-rgb", "sampleId": "REF1-L2"},
+                ],
+            },
         )
         tok = (await c2.get(f"/merchant/payments/{sess['id']}/approval-challenge")).json()["capture_auth_token"]
         auth_res = await c2.post(f"/merchant/payments/{sess['id']}/authorize", json={"confirmed": True, "capture_auth_token": tok})
@@ -1845,3 +2007,168 @@ async def test_pos_invoice_idempotent_retry_and_static_motion_rejection_recovery
         data3 = res3.json()
         assert data3["invoice"]["id"] != inv1_id
         assert data3["payment_session"]["id"] != sess1_id
+
+
+@pytest.mark.anyio
+async def test_store_portal_still_phone_photo_attack_and_active_liveness_separation():
+    """
+    Reproduces and verifies the fix for Store Owner Portal -> Payment Requests phone-photo vulnerability:
+    1. Tilted 640x480 smartphone screen photo, print (image_F1.jpg), and screen (image_F2.jpg) fail closed in /scan.
+    2. Even if a crisp full-screen portrait (image_T1.jpg) passes single-frame passive PAD + ArcFace match,
+       /scan MUST return liveness_status='PENDING_ACTIVE_LIVENESS' (never 'LIVE'), zero capture_auth_token,
+       and block both merchant self-/authorize (403 CUSTOMER_AUTHORIZATION_REQUIRED) and incomplete-liveness
+       customer approval (403 LIVENESS_INCOMPLETE).
+    3. Re-submitting stationary frames in /scan auxiliary_captures or /verify-liveness fails closed as
+       STATIC_OR_REPLAY_REJECTED / REPLAY_ATTACK_DETECTED with SPOOF_DETECTED and zero wallet debit.
+    4. PAD threshold aligns strictly with settings.BIOMETRIC_PAD_THRESHOLD (0.65).
+    """
+    rate_limiter.reset()
+    assert ml_adapter.pad_threshold == pytest.approx(settings.BIOMETRIC_PAD_THRESHOLD)
+    assert ml_adapter.pad.liveness_threshold == pytest.approx(settings.BIOMETRIC_PAD_THRESHOLD)
+
+    genuine_face = cv2.imread("ml_engine/test_data/anti_spoof/image_T1.jpg")
+    print_face = cv2.imread("ml_engine/test_data/anti_spoof/image_F1.jpg")
+    screen_face = cv2.imread("ml_engine/test_data/anti_spoof/image_F2.jpg")
+    assert genuine_face is not None and print_face is not None and screen_face is not None
+
+    emb, st_code, _ = ml_adapter.extract_embedding_detailed(genuine_face)
+    assert emb is not None and st_code == "SUCCESS"
+    enc_tpl, _ = ml_adapter.create_enrolled_template([emb])
+
+    sfx = uuid.uuid4().hex[:6]
+    async with AsyncSessionLocal() as db:
+        m = User(
+            id=f"USR-SP-{sfx}",
+            name="Portal Store Owner",
+            email=f"sp.{sfx}@facepay.local",
+            password_hash=hash_password("StorePortal#2026"),
+            role="store",
+            status="active",
+        )
+        c = User(
+            id=f"USR-CP-{sfx}",
+            name="Portal Enrolled Customer",
+            email=f"cp.{sfx}@facepay.local",
+            password_hash=hash_password("CustPortal#2026"),
+            role="user",
+            status="active",
+            email_verified=True,
+            identity_verified=True,
+            payment_eligible=True,
+        )
+        store = Store(id=f"STR-P-{sfx}", name="Portal Mart", owner_id=m.id, status="Active")
+        dev = Device(id=f"DEV-P-{sfx}", store_id=store.id, name="Portal Cam 1", status="Active")
+        mw = Wallet(id=f"WLT-MP-{sfx}", user_id=m.id, balance_paise=0, wallet_type="merchant", status="active")
+        cw = Wallet(id=f"WLT-CP-{sfx}", user_id=c.id, balance_paise=100_000, wallet_type="customer", status="active")
+        tpl = BiometricTemplate(id=f"TPL-CP-{sfx}", user_id=c.id, template_data=enc_tpl, status="Active")
+        db.add_all([m, c, store, dev, mw, cw, tpl])
+        await db.commit()
+
+    # Build a tilted 640x480 smartphone screen canvas holding image_T1.jpg at realistic POS camera distance
+    canvas = np.full((720, 1280, 3), (195, 195, 190), dtype=np.uint8)
+    px1, py1, px2, py2 = 340, 30, 940, 690
+    cv2.rectangle(canvas, (px1 - 24, py1 - 28), (px2 + 24, py2 + 28), (18, 18, 22), -1)
+    canvas[py1:py2, px1:px2] = np.clip(cv2.resize(genuine_face, (px2 - px1, py2 - py1)).astype(np.int16) + 12, 0, 255).astype(np.uint8)
+    rot_m = cv2.getRotationMatrix2D((640, 360), 7.0, 1.0)
+    phone_tilted = cv2.resize(cv2.warpAffine(canvas, rot_m, (1280, 720), borderValue=(195, 195, 190)), (640, 480))
+    ok_jpg, enc_phone = cv2.imencode(".jpg", phone_tilted, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    assert ok_jpg
+    phone_b64 = "data:image/jpeg;base64," + base64.b64encode(enc_phone.tobytes()).decode("ascii")
+
+    ok_q82, enc_t1_q82 = cv2.imencode(".jpg", genuine_face, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    assert ok_q82
+    still_recompressed_b64 = "data:image/jpeg;base64," + base64.b64encode(enc_t1_q82.tobytes()).decode("ascii")
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as m_cli, AsyncClient(
+        transport=transport, base_url="http://test"
+    ) as c_cli:
+        assert (await m_cli.post("/auth/login", json={"email": m.email, "password": "StorePortal#2026"})).status_code == 200
+        assert (await c_cli.post("/auth/login", json={"email": c.email, "password": "CustPortal#2026"})).status_code == 200
+
+        p1 = (await m_cli.post("/merchant/payments", json={"amount_paise": 25_000, "device_id": dev.id})).json()
+        # Attack 1: Tilted phone screen + Print + Screen spoofs fail closed at /scan
+        s_phone = (
+            await m_cli.post(
+                f"/merchant/payments/{p1['id']}/scan",
+                json={"capture": {"image": phone_b64, "source": "browser-rgb", "sampleId": "PH-1"}, "challenge_nonce": p1["challenge_nonce"]},
+            )
+        ).json()
+        assert s_phone["status"] == "FAILED" and "SPOOF_DETECTED" in (s_phone.get("failure_reason") or "")
+
+        s_print = (
+            await m_cli.post(
+                f"/merchant/payments/{p1['id']}/scan",
+                json={"capture": {"image": _encode_frame(print_face), "source": "browser-rgb", "sampleId": "PR-1"}, "challenge_nonce": s_phone["challenge_nonce"]},
+            )
+        ).json()
+        assert s_print["status"] == "FAILED" and "SPOOF_DETECTED" in (s_print.get("failure_reason") or "")
+
+        s_scr = (
+            await m_cli.post(
+                f"/merchant/payments/{p1['id']}/scan",
+                json={"capture": {"image": _encode_frame(screen_face), "source": "browser-rgb", "sampleId": "SC-1"}, "challenge_nonce": s_print["challenge_nonce"]},
+            )
+        ).json()
+        assert s_scr["status"] == "FAILED" and "SPOOF_DETECTED" in (s_scr.get("failure_reason") or "")
+
+        # Attack 2: Stationary multi-frame burst in /scan auxiliary_captures rejects static photos fail-closed
+        s_static_burst = (
+            await m_cli.post(
+                f"/merchant/payments/{p1['id']}/scan",
+                json={
+                    "capture": {"image": _encode_frame(genuine_face), "source": "browser-rgb", "sampleId": "SB-1"},
+                    "auxiliary_captures": [{"image": still_recompressed_b64, "source": "browser-rgb", "sampleId": "SB-2"}],
+                    "challenge_nonce": s_scr["challenge_nonce"],
+                },
+            )
+        ).json()
+        assert s_static_burst["status"] == "FAILED"
+        assert "STATIC_OR_REPLAY_REJECTED" in (s_static_burst.get("failure_reason") or "")
+        assert s_static_burst["liveness_status"] == "SPOOF_DETECTED"
+
+        # Attack 3: Single crisp photo reaching AWAITING_AUTHORIZATION NEVER gets 'LIVE' & cannot settle
+        p2 = (await m_cli.post("/merchant/payments", json={"amount_paise": 25_000, "device_id": dev.id})).json()
+        s_match = (
+            await m_cli.post(
+                f"/merchant/payments/{p2['id']}/scan",
+                json={"capture": {"image": _encode_frame(genuine_face), "source": "browser-rgb", "sampleId": "CR-1"}, "challenge_nonce": p2["challenge_nonce"]},
+            )
+        ).json()
+        assert s_match["status"] == "AWAITING_AUTHORIZATION"
+        assert s_match["customer_user_id"] == c.id
+        assert s_match["liveness_status"] == "PENDING_ACTIVE_LIVENESS"
+        assert s_match["liveness_challenge_nonce"]
+        assert s_match.get("capture_auth_token") is None
+
+        # Pending approvals & /authorize are strictly blocked before active liveness completes
+        assert (await c_cli.get("/wallet/pending-approvals")).json() == []
+        c_chal_blocked = await c_cli.get(f"/merchant/payments/{p2['id']}/approval-challenge")
+        assert c_chal_blocked.status_code == 403 and c_chal_blocked.json()["code"] == "LIVENESS_INCOMPLETE"
+        m_auth_blocked = await m_cli.post(f"/merchant/payments/{p2['id']}/authorize", json={"confirmed": True})
+        assert m_auth_blocked.status_code == 403 and m_auth_blocked.json()["code"] == "CUSTOMER_AUTHORIZATION_REQUIRED"
+
+        # Attack 4: Holding the still phone photo for /verify-liveness fails closed as STATIC_OR_REPLAY_REJECTED / SPOOF_DETECTED
+        ok_q75, enc_t1_q75 = cv2.imencode(".jpg", genuine_face, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        assert ok_q75
+        static_2 = "data:image/jpeg;base64," + base64.b64encode(enc_t1_q75.tobytes()).decode("ascii")
+        v_static = await m_cli.post(
+            f"/merchant/payments/{p2['id']}/verify-liveness",
+            json={
+                "liveness_challenge_nonce": s_match["liveness_challenge_nonce"],
+                "captures": [
+                    {"image": still_recompressed_b64, "source": "browser-rgb", "sampleId": "VS-1"},
+                    {"image": static_2, "source": "browser-rgb", "sampleId": "VS-2"},
+                ],
+            },
+        )
+        assert v_static.status_code == 200
+        vs_body = v_static.json()
+        assert vs_body["status"] == "FAILED"
+        assert vs_body["liveness_status"] == "SPOOF_DETECTED"
+        assert "STATIC_OR_REPLAY_REJECTED" in (vs_body.get("failure_reason") or "")
+
+        # Verify zero debit after all spoof attacks & incomplete authorization checks
+        async with AsyncSessionLocal() as db:
+            assert (await db.get(Wallet, cw.id)).balance_paise == 100_000
+            assert (await db.get(Wallet, mw.id)).balance_paise == 0

@@ -15,7 +15,15 @@ class PaymentScanRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     capture: Capture
+    auxiliary_captures: Optional[List[Capture]] = Field(default=None, max_length=4)
     challenge_nonce: Optional[str] = None
+
+
+class LivenessVerifyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    liveness_challenge_nonce: str = Field(..., min_length=16, max_length=256)
+    captures: List[Capture] = Field(..., min_length=2, max_length=5)
 
 
 class PaymentAuthorizeRequest(BaseModel):
@@ -77,6 +85,10 @@ class PaymentSessionResponse(BaseModel):
     liveness_status: Optional[str] = None
     liveness_score: Optional[float] = None
     attack_type: Optional[str] = None
+    liveness_challenge_type: Optional[str] = None
+    liveness_challenge_prompt: Optional[str] = None
+    liveness_challenge_nonce: Optional[str] = None
+    liveness_challenge_expires_at: Optional[str] = None
     capture_auth_token: Optional[str] = None
     pos_invoice_id: Optional[str] = None
     authorized_at: Optional[str] = None

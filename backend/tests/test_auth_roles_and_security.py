@@ -496,6 +496,8 @@ async def test_scanners_fallback_and_fail_closed_biometric_payment(seeded_role_a
                         customer_user_id="ROLE-INELIG-01",
                         amount_paise=12_000,
                         status="AWAITING_AUTHORIZATION",
+                        liveness_status="LIVE",
+                        liveness_score=0.98,
                         expires_at=now + timedelta(minutes=5),
                     ),
                     PaymentSession(
@@ -506,6 +508,8 @@ async def test_scanners_fallback_and_fail_closed_biometric_payment(seeded_role_a
                         customer_user_id="ROLE-REVIEW-ONLY-01",
                         amount_paise=12_000,
                         status="AWAITING_AUTHORIZATION",
+                        liveness_status="LIVE",
+                        liveness_score=0.98,
                         expires_at=now + timedelta(minutes=5),
                     ),
                 ])

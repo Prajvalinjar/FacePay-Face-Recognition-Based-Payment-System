@@ -90,6 +90,7 @@ async def list_pending_payment_approvals(
         .where(
             PaymentSession.customer_user_id == current_user.id,
             PaymentSession.status == "AWAITING_AUTHORIZATION",
+            PaymentSession.liveness_status == "LIVE",
         )
         .order_by(PaymentSession.created_at.desc())
         .limit(10)

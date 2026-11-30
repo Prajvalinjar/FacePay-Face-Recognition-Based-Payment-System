@@ -365,7 +365,42 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
         scan_ok = ok_scan.json()
         assert scan_ok["status"] == "AWAITING_AUTHORIZATION"
         assert scan_ok["customer_user_id"] == cust_id
-        assert scan_ok["liveness_status"] == "LIVE"
+        assert scan_ok["liveness_status"] == "PENDING_ACTIVE_LIVENESS"
+        assert scan_ok["liveness_challenge_nonce"]
+
+        # Incomplete active liveness MUST block customer approval challenge & debit
+        client.cookies.set("facepay_session", cust_cookie)
+        blocked_chal = await client.get(f"/merchant/payments/{p2['id']}/approval-challenge")
+        assert blocked_chal.status_code == 403 and blocked_chal.json()["code"] == "LIVENESS_INCOMPLETE"
+
+        # Merchant completes randomized active liveness sequence before customer can authorize
+        client.cookies.set("facepay_session", m_login.cookies["facepay_session"])
+        from unittest.mock import patch
+        from backend.app.ml.adapter import ml_adapter
+        with patch.object(
+            ml_adapter,
+            "verify_express_consent_sequence",
+            return_value={
+                "verified": True,
+                "status": "CONSENT_VERIFIED",
+                "similarity_min": 0.95,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.99,
+                "attack_type": "NONE",
+                "metrics": {},
+            },
+        ):
+            live_res = await client.post(
+                f"/merchant/payments/{p2['id']}/verify-liveness",
+                json={
+                    "liveness_challenge_nonce": scan_ok["liveness_challenge_nonce"],
+                    "captures": [
+                        {"image": _encode_b64(live_frames[0]), "source": "browser-rgb", "sampleId": "LV-1"},
+                        {"image": _encode_b64(live_frames[2]), "source": "browser-rgb", "sampleId": "LV-2"},
+                    ],
+                },
+            )
+        assert live_res.status_code == 200 and live_res.json()["liveness_status"] == "LIVE"
 
         client.cookies.set("facepay_session", cust_cookie)
         chal = (await client.get(f"/merchant/payments/{p2['id']}/approval-challenge")).json()

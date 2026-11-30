@@ -186,6 +186,10 @@ export interface PaymentSession {
   liveness_status?: string | null;
   liveness_score?: number | null;
   attack_type?: string | null;
+  liveness_challenge_type?: string | null;
+  liveness_challenge_prompt?: string | null;
+  liveness_challenge_nonce?: string | null;
+  liveness_challenge_expires_at?: string | null;
   capture_auth_token?: string | null;
   pos_invoice_id?: string | null;
   authorized_at?: string | null;
