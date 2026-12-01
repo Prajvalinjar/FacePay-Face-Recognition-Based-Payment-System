@@ -2,6 +2,7 @@ import base64
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 import cv2
 import numpy as np
 import pytest
@@ -320,6 +321,41 @@ async def test_demo_gateway_multi_step_tests_1_through_12(monkeypatch):
         ).json()
         assert scan["status"] == "AWAITING_AUTHORIZATION"
         assert scan["customer_user_id"] == cust_a_id
+        assert scan["liveness_status"] == "PENDING_ACTIVE_LIVENESS"
+
+        # Pre-liveness customer approval challenge must fail closed (403 LIVENESS_INCOMPLETE)
+        client.cookies.set("facepay_session", a_cookie)
+        blocked_chal = await client.get(f"/merchant/payments/{pay['id']}/approval-challenge")
+        assert blocked_chal.status_code == 403
+
+        # Merchant completes separate active liveness step before customer can authorize
+        client.cookies.set("facepay_session", merch_login.cookies["facepay_session"])
+        from backend.app.ml.adapter import ml_adapter
+        with patch.object(
+            ml_adapter,
+            "verify_express_consent_sequence",
+            return_value={
+                "verified": True,
+                "status": "CONSENT_VERIFIED",
+                "similarity_min": 0.94,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.99,
+                "attack_type": "NONE",
+                "metrics": {},
+            },
+        ):
+            v_res = await client.post(
+                f"/merchant/payments/{pay['id']}/verify-liveness",
+                json={
+                    "liveness_challenge_nonce": scan["liveness_challenge_nonce"],
+                    "captures": [
+                        {"image": _encode_b64(np.roll(frames[0], 8, axis=1)), "source": "browser-rgb", "sampleId": str(uuid.uuid4())},
+                        {"image": _encode_b64(np.roll(frames[0], -8, axis=1)), "source": "browser-rgb", "sampleId": str(uuid.uuid4())},
+                    ],
+                },
+            )
+        assert v_res.status_code == 200
+        assert v_res.json()["liveness_status"] == "LIVE"
 
         # Customer authorizes from authenticated customer session
         client.cookies.set("facepay_session", a_cookie)
