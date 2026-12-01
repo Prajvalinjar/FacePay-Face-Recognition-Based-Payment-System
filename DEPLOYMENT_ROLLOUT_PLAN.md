@@ -43,7 +43,7 @@ This document covers safe promotion of DemoMart POS (`/demo-pos`), FacePay Expre
 
 ## 2. Database Migrations Review (`alembic upgrade head`)
 
-Production Supabase is ahead of initial schema (`04ab43da23e7` .. `e7b9a4c2d801`). The three new migrations on `fix/demomart-payment-security` are strictly additive / guarded:
+Production Supabase is ahead of initial schema (`04ab43da23e7` .. `e7b9a4c2d801`). The four new migrations on `fix/demomart-payment-security` are strictly additive / guarded:
 
 1. **`f1a2b3c4d5e6_add_pos_invoices_and_payment_auth_fields.py`**
    - Adds 5 nullable columns to `payment_sessions` (`pos_invoice_id`, `auth_token_expires_at`, `authorized_at`, `authorized_by_user_id`, `auth_idempotency_key`) + index.
@@ -66,20 +66,24 @@ Production Supabase is ahead of initial schema (`04ab43da23e7` .. `e7b9a4c2d801`
      - No prior `user.express_preference_updated` audit opt-out
    - Normalizes `express_max_amount_paise = 200000` where `NULL` or `<= 0`.
 
+4. **`c4d5e6f7a8b9_add_performance_indexes.py`**
+   - Safely adds composite indexes (`CREATE INDEX IF NOT EXISTS`) on biometric template lookup, approvals/payment sessions, ledger entries, and notifications without modifying existing rows.
+
 ---
 
 ## 3. Pre-Migration Backup, Restore Verification & Rollout Procedure
 
-**Do NOT run against production until Draft PR #1 is reviewed and approved for release.**
+**Do NOT run against production until PR #1 is reviewed and approved for release.**
 
 ### Step A — Pre-Migration Logical Backup (Production Supabase)
-Run from an operator machine with `pg_dump` (PostgreSQL 16+ matching Supabase major version):
+Check Supabase Dashboard → **Database → Backups** first to record whether managed daily backups / Point-in-Time Recovery (PITR) are active on the production plan. Regardless of managed schedule, take an independent encrypted/access-controlled custom-format logical backup using the direct non-pooler Postgres connection (`--schema=public` avoids Supabase internal platform schemas `auth`/`storage`/`vault`):
 
 ```bash
 mkdir -p db_backups
 TS=$(date +%Y%m%d-%H%M%S)
 pg_dump "$PROD_DIRECT_DATABASE_URL" \
   --format=custom \
+  --schema=public \
   --no-owner \
   --no-privileges \
   --file="db_backups/supabase_prod_pre_demomart_${TS}.dump"
@@ -91,11 +95,11 @@ pg_restore --list "db_backups/supabase_prod_pre_demomart_${TS}.dump" | head -n 4
 ```
 
 ### Step B — Isolated Restore Test Before Production Migration
-Restore the dump into a temporary local PostgreSQL test database (`facepay_restore_verify`), run `alembic upgrade head`, and verify existing data invariants:
+Restore the dump into a temporary isolated PostgreSQL test database (`facepay_restore_verify`, using `--clean --if-exists --exit-on-error` so existing `public` schema objects cleanly reset inside the disposable DB), run `alembic upgrade head`, and verify existing data invariants:
 
 ```bash
 createdb facepay_restore_verify
-pg_restore --no-owner --no-privileges -d facepay_restore_verify "db_backups/supabase_prod_pre_demomart_${TS}.dump"
+pg_restore --clean --if-exists --no-owner --no-privileges --exit-on-error -d facepay_restore_verify "db_backups/supabase_prod_pre_demomart_${TS}.dump"
 DATABASE_URL="postgresql://postgres:postgres@127.0.0.1:5432/facepay_restore_verify" alembic upgrade head
 ```
 
@@ -130,10 +134,10 @@ dropdb facepay_restore_verify
 
 ### Step D — Rollback Procedure
 If an unexpected issue occurs after migration:
-1. Roll back Railway/Vercel deployment to commit `48b648b` (previous `main` release).
-2. Either downgrade the three migrations in reverse order:
+1. Roll back Railway/Vercel deployment to commit `00b0ebc` (current `main` release).
+2. Either downgrade the four migrations in reverse order:
    ```bash
    DATABASE_URL="$PROD_DIRECT_DATABASE_URL" alembic downgrade e7b9a4c2d801
    ```
    (Only safe if no new `pos_invoices` data needs retention; otherwise keep additive schema and roll back app code only.)
-3. For full state restoration if needed: restore `db_backups/supabase_prod_pre_demomart_${TS}.dump` with `pg_restore --clean --if-exists`.
+3. For full state restoration if needed: restore `db_backups/supabase_prod_pre_demomart_${TS}.dump` with `pg_restore --clean --if-exists --no-owner --no-privileges`. Note that a database restore overwrites any transactions or registrations created *after* the backup timestamp and must only be executed after halting live writes.
