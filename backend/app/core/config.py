@@ -140,7 +140,28 @@ class Settings(BaseSettings):
     FACEPAY_DEMO_MODE: bool = (
         os.getenv("FACEPAY_DEMO_MODE", "true").strip().lower() == "true"
     )
+    FACEPAY_EXPRESS_ENABLED: bool = Field(
+        default_factory=lambda: (
+            os.getenv(
+                "FACEPAY_EXPRESS_ENABLED",
+                "true" if os.getenv("FACEPAY_DEMO_MODE", "true").strip().lower() == "true" else "false",
+            )
+            .strip()
+            .lower()
+            == "true"
+        )
+    )
+    FACEPAY_EXPRESS_MAX_AMOUNT_PAISE: int = int(os.getenv("FACEPAY_EXPRESS_MAX_AMOUNT_PAISE", "200000"))  # ₹2,000.00 Express cap
     GATEWAY_ORDER_EXPIRY_MINUTES: int = int(os.getenv("GATEWAY_ORDER_EXPIRY_MINUTES", "15"))
+
+    # Transactional Email (Resend)
+    # Set RESEND_API_KEY and EMAIL_FROM to enable real OTP delivery.
+    # When RESEND_API_KEY is absent and EXPOSE_DEV_OTP=true the OTP is returned
+    # in the API response for local development only; never in production.
+    RESEND_API_KEY: str = Field(default_factory=lambda: os.getenv("RESEND_API_KEY", ""))
+    EMAIL_FROM: str = Field(
+        default_factory=lambda: os.getenv("EMAIL_FROM", "FacePay <noreply@facepay.dev>")
+    )
 
     # Cashfree Payment Gateway (SANDBOX / TEST MODE ONLY — Real-money production disabled)
     CASHFREE_ENV: str = "sandbox" if os.getenv("CASHFREE_ENV", "sandbox").strip().lower() != "sandbox" else os.getenv("CASHFREE_ENV", "sandbox").strip().lower()
@@ -161,6 +182,18 @@ class Settings(BaseSettings):
         """True only when explicitly running academic demo/sandbox mode (never real-money production)."""
         return (
             bool(self.DEMO_AUTO_ACTIVATE_TEMPLATE)
+            and bool(self.FACEPAY_DEMO_MODE)
+            and not bool(self.REAL_MONEY_PAYMENTS_ENABLED)
+            and self.PAYMENT_MODE != "production"
+        )
+
+    def is_express_checkout_enabled(self) -> bool:
+        """
+        Restrict mobile-free FacePay Express strictly to demo/sandbox mode with small
+        capped simulated balances. Never enabled when REAL_MONEY_PAYMENTS_ENABLED=True or PAYMENT_MODE=production.
+        """
+        return (
+            bool(self.FACEPAY_EXPRESS_ENABLED)
             and bool(self.FACEPAY_DEMO_MODE)
             and not bool(self.REAL_MONEY_PAYMENTS_ENABLED)
             and self.PAYMENT_MODE != "production"

@@ -24,7 +24,11 @@ insightface>=0.7.3
 torch>=2.4.0
 torchvision>=0.19.0
 
+# Email delivery
+resend>=2.0.0
+
 # Testing & Diagnostics
 httpx>=0.27.2
 pytest>=8.3.0
 anyio>=4.6.0
+pytest-mock>=3.14.0

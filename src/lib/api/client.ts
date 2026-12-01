@@ -246,23 +246,137 @@ export const api = {
       "POST",
       {},
     ),
-  createPayment: (amount_paise: number, device_id: string) =>
+  createPayment: (amount_paise: number, device_id: string, pos_invoice_id?: string) =>
     request<import("@/types").PaymentSession>("merchant/payments", "POST", {
       amount_paise,
       device_id,
+      ...(pos_invoice_id ? { pos_invoice_id } : {}),
     }),
-  scanPayment: (session_id: string, capture: Capture, challenge_nonce?: string) =>
+  scanPayment: (
+    session_id: string,
+    capture: Capture,
+    challenge_nonce?: string,
+    auxiliary_captures?: Capture[],
+  ) =>
     request<import("@/types").PaymentSession>(
       `merchant/payments/${encodeURIComponent(session_id)}/scan`,
       "POST",
-      { capture, challenge_nonce },
+      {
+        capture,
+        challenge_nonce,
+        ...(auxiliary_captures && auxiliary_captures.length > 0
+          ? { auxiliary_captures }
+          : {}),
+      },
     ),
-  authorizePayment: (session_id: string, confirmed: boolean, pin?: string, capture_auth_token?: string) =>
+  verifyPaymentLiveness: (
+    session_id: string,
+    body: {
+      liveness_challenge_nonce: string;
+      captures: Capture[];
+    },
+  ) =>
+    request<import("@/types").PaymentSession>(
+      `merchant/payments/${encodeURIComponent(session_id)}/verify-liveness`,
+      "POST",
+      body,
+    ),
+  authorizePayment: (
+    session_id: string,
+    confirmed: boolean,
+    pin?: string,
+    capture_auth_token?: string,
+    opts?: {
+      expected_amount_paise?: number;
+      expected_merchant_id?: string;
+      expected_store_id?: string;
+      idempotency_key?: string;
+    },
+  ) =>
     request<import("@/types").PaymentSession>(
       `merchant/payments/${encodeURIComponent(session_id)}/authorize`,
       "POST",
-      { confirmed, pin, capture_auth_token },
+      {
+        confirmed,
+        ...(pin !== undefined ? { pin } : {}),
+        ...(capture_auth_token !== undefined ? { capture_auth_token } : {}),
+        ...(opts?.expected_amount_paise !== undefined
+          ? { expected_amount_paise: opts.expected_amount_paise }
+          : {}),
+        ...(opts?.expected_merchant_id !== undefined
+          ? { expected_merchant_id: opts.expected_merchant_id }
+          : {}),
+        ...(opts?.expected_store_id !== undefined
+          ? { expected_store_id: opts.expected_store_id }
+          : {}),
+        ...(opts?.idempotency_key !== undefined
+          ? { idempotency_key: opts.idempotency_key }
+          : {}),
+      },
     ),
+  submitExpressConsent: (
+    session_id: string,
+    body: {
+      consent_given: boolean;
+      capture: Capture;
+      privacy_notice_version?: string;
+      consent_version?: string;
+    },
+  ) =>
+    request<import("@/types").PaymentSession>(
+      `merchant/payments/${encodeURIComponent(session_id)}/express-consent`,
+      "POST",
+      body,
+    ),
+  expressAuthorizePayment: (
+    session_id: string,
+    body: {
+      express_challenge_nonce: string;
+      captures: Capture[];
+      expected_amount_paise?: number;
+      expected_merchant_id?: string;
+      expected_store_id?: string;
+      idempotency_key?: string;
+    },
+  ) =>
+    request<import("@/types").PaymentSession>(
+      `merchant/payments/${encodeURIComponent(session_id)}/express-authorize`,
+      "POST",
+      body,
+    ),
+  updateExpressPreferences: (body: { enabled: boolean; max_amount_paise?: number }) =>
+    request<{
+      express_checkout_enabled: boolean;
+      express_max_amount_paise: number;
+      express_system_cap_paise: number;
+      message: string;
+    }>("biometrics/express-preferences", "PATCH", body),
+  cancelPayment: (session_id: string) =>
+    request<import("@/types").PaymentSession>(
+      `merchant/payments/${encodeURIComponent(session_id)}/cancel`,
+      "POST",
+      {},
+    ),
+  pendingApprovals: () =>
+    request<import("@/types").PendingPaymentApproval[]>("wallet/pending-approvals"),
+  paymentApprovalChallenge: (session_id: string) =>
+    request<import("@/types").PendingPaymentApproval>(
+      `merchant/payments/${encodeURIComponent(session_id)}/approval-challenge`,
+    ),
+  posCatalog: () =>
+    request<import("@/types").POSCatalogItem[]>("merchant/pos/catalog"),
+  createPosInvoiceCheckout: (
+    device_id: string,
+    items: Array<{ sku: string; quantity: number }>,
+    invoice_reference?: string,
+  ) =>
+    request<import("@/types").POSCheckoutResponse>("merchant/pos/invoices", "POST", {
+      device_id,
+      items,
+      ...(invoice_reference ? { invoice_reference } : {}),
+    }),
+  posInvoices: () =>
+    request<import("@/types").POSInvoice[]>("merchant/pos/invoices"),
   getPayment: (session_id: string) =>
     request<import("@/types").PaymentSession>(
       `merchant/payments/${encodeURIComponent(session_id)}`,
@@ -299,7 +413,7 @@ export const api = {
   adminTransactions: () =>
     request<import("@/types").MerchantTransactionRecord[]>("admin/transactions"),
   sendVerification: (channel: "email" | "phone") =>
-    request<{ sent: boolean; channel: string; destination_masked: string; expires_in_seconds: number; dev_otp_preview?: string | null }>(
+    request<{ sent: boolean; channel: string; destination_masked: string; expires_in_seconds: number; dev_otp_preview?: string | null; error_message?: string | null }>(
       "auth/send-verification",
       "POST",
       { channel },
@@ -334,4 +448,22 @@ export const api = {
       decision,
       notes,
     }),
+  adminMerchants: (statusFilter: "pending" | "active" | "rejected" | "all" = "pending") =>
+    request<import("@/types").AdminMerchantApprovalItem[]>(
+      `admin/merchants?status_filter=${encodeURIComponent(statusFilter)}`,
+    ),
+  decideMerchantApproval: (
+    userId: string,
+    body: {
+      decision: import("@/types").MerchantApprovalDecisionAction;
+      notes?: string;
+      store_name?: string;
+      store_address?: string;
+    },
+  ) =>
+    request<import("@/types").MerchantApprovalDecisionResult>(
+      `admin/merchants/${encodeURIComponent(userId)}/decision`,
+      "POST",
+      body,
+    ),
 };

@@ -179,21 +179,30 @@ async def test_financial_characterization_payment_and_refund():
         assert create_res.status_code == 200
         session_id = create_res.json()["id"]
 
-        # Advance session to AWAITING_AUTHORIZATION with customer linked
+        # Advance session to AWAITING_AUTHORIZATION with customer linked & active liveness verified
         async with AsyncSessionLocal() as db:
             s_obj = (await db.execute(select(PaymentSession).where(PaymentSession.id == session_id))).scalar_one()
             s_obj.status = "AWAITING_AUTHORIZATION"
             s_obj.customer_user_id = uid_cust
+            s_obj.liveness_status = "LIVE"
+            s_obj.liveness_score = 0.99
             await db.commit()
 
-        # 2. Customer authorizes payment
+        # 2. Customer fetches single-use approval challenge and authorizes payment
         res_c = await client.post("/auth/login", json={"email": f"{uid_cust}@facepay.local", "password": "pw123"})
         assert res_c.status_code == 200
         client.cookies.set("facepay_session", res_c.cookies["facepay_session"])
 
+        pending_res = await client.get("/wallet/pending-approvals")
+        assert pending_res.status_code == 200
+        pending_items = pending_res.json()
+        matching = [item for item in pending_items if item["session_id"] == session_id]
+        assert len(matching) == 1
+        capture_auth_token = matching[0]["capture_auth_token"]
+
         auth_res = await client.post(
             f"/merchant/payments/{session_id}/authorize",
-            json={"confirmed": True}
+            json={"confirmed": True, "capture_auth_token": capture_auth_token}
         )
         assert auth_res.status_code == 200
         assert auth_res.json()["status"] == "SUCCEEDED"

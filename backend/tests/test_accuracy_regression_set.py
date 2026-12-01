@@ -139,9 +139,13 @@ def test_biometric_accuracy_regression_set(regression_data):
         assert curr_dec["match_status"] == base_dec["match_status"], f"{name}: match_status mismatch"
         assert curr_dec["matched_user_id"] == base_dec["matched_user_id"], f"{name}: matched_user_id mismatch"
 
-        # Similarity and liveness within tight tolerance (0.02)
+        # Similarity must stay within tight tolerance (0.02); live samples must preserve
+        # exact liveness score while strengthened PAD spoofs must not become MORE live.
         assert abs(curr_dec["similarity_score"] - base_dec["similarity_score"]) < 0.02
-        assert abs(curr_dec["liveness_score"] - base_dec["liveness_score"]) < 0.02
+        if base_dec["is_live"]:
+            assert abs(curr_dec["liveness_score"] - base_dec["liveness_score"]) < 0.02
+        else:
+            assert curr_dec["liveness_score"] <= base_dec["liveness_score"] + 0.02
 
     # Verification of key invariants:
     assert current_decisions["customer_a_standard"]["match_status"] in ["MATCH", "MATCHED"]

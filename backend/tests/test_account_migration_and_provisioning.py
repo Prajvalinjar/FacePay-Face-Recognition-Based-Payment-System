@@ -1,17 +1,21 @@
 import hashlib
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+import numpy as np
 import pytest
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
 
-from backend.app.core.security import verify_password
+from backend.app.core.config import settings
+from backend.app.core.security import hash_password, verify_password
 from backend.app.db.migrate_local_to_postgres import (
     _decrypt_with_cipher,
+    _encrypt_with_cipher,
     backup_target_database,
     compare_local_databases,
     inspect_target_database,
@@ -20,8 +24,10 @@ from backend.app.db.migrate_local_to_postgres import (
 )
 from backend.app.db.models import (
     AgentProfile,
+    BiometricSample,
     BiometricTemplate,
     Device,
+    Enrollment,
     LedgerEntry,
     LedgerTransaction,
     PaymentSession,
@@ -51,10 +57,267 @@ def _init_alembic_sqlite_target(db_path: Path) -> str:
     return url
 
 
+def _seed_deterministic_facepay_source_db(db_path: Path) -> Path:
+    """Create a self-contained deterministic SQLite source DB free of live workspace mutations."""
+    _init_alembic_sqlite_target(db_path)
+    sync_url = f"sqlite:///{db_path.as_posix()}"
+    eng = create_engine(sync_url)
+    try:
+        src_cipher = AESGCM(hashlib.sha256(settings.BIOMETRIC_ENCRYPTION_KEY.encode("utf-8")).digest())
+        raw_vecs = np.full((5, 512), 1.0 / np.sqrt(512.0), dtype=np.float32).tobytes()
+        encrypted_tpl = _encrypt_with_cipher(src_cipher, raw_vecs)
+        user_pw_hash = hash_password("password123")
+
+        with Session(eng) as db:
+            db.add_all([
+                User(
+                    id="USR-ADMIN-01",
+                    name="System Administrator",
+                    email="admin@facepay.local",
+                    phone="",
+                    password_hash=user_pw_hash,
+                    role="admin",
+                    status="active",
+                    workspace="Admin",
+                    payment_eligible=True,
+                ),
+                User(
+                    id="USR-STORE-01",
+                    name="D-Mart Store Owner",
+                    email="store@facepay.local",
+                    phone="",
+                    password_hash=user_pw_hash,
+                    role="store",
+                    status="active",
+                    workspace="Merchant",
+                    payment_eligible=True,
+                ),
+                User(
+                    id="USR-USER-01",
+                    name="Aarav Sharma",
+                    email="user@facepay.local",
+                    phone="",
+                    password_hash=user_pw_hash,
+                    role="user",
+                    status="active",
+                    workspace="Personal",
+                    email_verified=True,
+                    identity_verified=True,
+                    payment_eligible=True,
+                ),
+                User(
+                    id="USR-AGENT-01",
+                    name="Vikram Patel",
+                    email="agent@facepay.local",
+                    phone="",
+                    password_hash=user_pw_hash,
+                    role="agent",
+                    status="active",
+                    workspace="Agent",
+                    payment_eligible=True,
+                ),
+                User(
+                    id="USR-DEMO-FUNDING-POOL",
+                    name="FacePay Demo Treasury Pool",
+                    email="demo-funding-pool@facepay.internal",
+                    phone="",
+                    password_hash=user_pw_hash,
+                    role="system",
+                    status="system",
+                    workspace="Treasury",
+                    payment_eligible=False,
+                ),
+                User(
+                    id="USR-SHREY-LOCAL",
+                    name="Shreyash Desai",
+                    email="shreyashdesai@gmail.com",
+                    phone="",
+                    password_hash=user_pw_hash,
+                    role="user",
+                    status="active",
+                    workspace="Personal",
+                    payment_eligible=True,
+                ),
+            ])
+            db.flush()
+
+            db.add(Store(
+                id="STR-101",
+                name="D-Mart - Store 001",
+                owner_id="USR-STORE-01",
+                status="Active",
+            ))
+            db.flush()
+
+            db.add_all([
+                Device(id="DEV-101", store_id="STR-101", name="FACEPAY TERMINAL #001", status="Active"),
+                Device(id="DEV-102", store_id="STR-101", name="FACEPAY TERMINAL #002", status="Active"),
+            ])
+            db.add(AgentProfile(
+                id="AGT-01",
+                user_id="USR-AGENT-01",
+                agent_code="FP-AGT-4401",
+                name="Vikram Patel",
+            ))
+            db.add_all([
+                Wallet(
+                    id="WLT-DEMO-FUNDING-POOL",
+                    user_id="USR-DEMO-FUNDING-POOL",
+                    wallet_type="demo_funding_source",
+                    balance_paise=9_997_740_000,
+                    status="active",
+                    daily_limit_paise=10_000_000_000,
+                ),
+                Wallet(
+                    id="WLT-USER-01",
+                    user_id="USR-USER-01",
+                    wallet_type="customer",
+                    balance_paise=152300,
+                    status="active",
+                    daily_limit_paise=2_500_000,
+                ),
+                Wallet(
+                    id="WLT-MERCHANT-01",
+                    user_id="USR-STORE-01",
+                    wallet_type="merchant",
+                    balance_paise=2107700,
+                    status="active",
+                    daily_limit_paise=10_000_000,
+                ),
+            ])
+            db.flush()
+
+            db.add_all([
+                LedgerTransaction(
+                    id="TX-SEED-01",
+                    transaction_type="topup",
+                    idempotency_key="SEED-TOPUP-01",
+                    description="Seed User Topup",
+                    amount_paise=152300,
+                    status="completed",
+                ),
+                LedgerTransaction(
+                    id="TX-SEED-02",
+                    transaction_type="payment",
+                    idempotency_key="SEED-PAY-02",
+                    description="Seed Merchant Settlement",
+                    amount_paise=2107700,
+                    status="completed",
+                ),
+            ])
+            db.flush()
+
+            db.add_all([
+                LedgerEntry(
+                    id="LE-SEED-1",
+                    transaction_id="TX-SEED-01",
+                    wallet_id="WLT-DEMO-FUNDING-POOL",
+                    entry_type="debit",
+                    amount_paise=152300,
+                    balance_after_paise=9_999_847_700,
+                ),
+                LedgerEntry(
+                    id="LE-SEED-2",
+                    transaction_id="TX-SEED-01",
+                    wallet_id="WLT-USER-01",
+                    entry_type="credit",
+                    amount_paise=152300,
+                    balance_after_paise=152300,
+                ),
+                LedgerEntry(
+                    id="LE-SEED-3",
+                    transaction_id="TX-SEED-02",
+                    wallet_id="WLT-DEMO-FUNDING-POOL",
+                    entry_type="debit",
+                    amount_paise=2107700,
+                    balance_after_paise=9_997_740_000,
+                ),
+                LedgerEntry(
+                    id="LE-SEED-4",
+                    transaction_id="TX-SEED-02",
+                    wallet_id="WLT-MERCHANT-01",
+                    entry_type="credit",
+                    amount_paise=2107700,
+                    balance_after_paise=2107700,
+                ),
+            ])
+            db.add(BiometricTemplate(
+                id="BIO-USER-01",
+                user_id="USR-USER-01",
+                template_data=encrypted_tpl,
+                status="Active",
+                modality="face",
+                model_version=settings.BIOMETRIC_MODEL_VERSION,
+                preprocessing_version=settings.BIOMETRIC_PREPROCESSING_VERSION,
+            ))
+            db.commit()
+    finally:
+        eng.dispose()
+
+    # Add an orphan store cleanly with FK enforcement off to verify orphan filtering
+    with sqlite3.connect(str(db_path)) as con:
+        con.execute("PRAGMA foreign_keys=OFF")
+        con.execute(
+            "INSERT INTO stores (id, name, address, owner_id, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))",
+            ("STR-ORPHAN-99", "Orphan Test Store", "", "USR-NONEXISTENT-99", "Active"),
+        )
+        con.commit()
+    return db_path
+
+
+def _seed_deterministic_palmpass_source_db(db_path: Path) -> Path:
+    """Create a deterministic legacy PalmPass SQLite DB with incompatible palm templates."""
+    _init_alembic_sqlite_target(db_path)
+    sync_url = f"sqlite:///{db_path.as_posix()}"
+    eng = create_engine(sync_url)
+    try:
+        pw_hash = hash_password("password123")
+        with Session(eng) as db:
+            db.add_all([
+                User(id="USR-ADMIN-01", name="Legacy Admin", email="admin@palmpass.local", password_hash=pw_hash, role="admin", status="active"),
+                User(id="USR-STORE-01", name="Legacy Store", email="store@palmpass.local", password_hash=pw_hash, role="store", status="active"),
+                User(id="USR-USER-01", name="Legacy User", email="user@palmpass.local", password_hash=pw_hash, role="user", status="active", payment_eligible=True),
+            ])
+            db.flush()
+            db.add(Enrollment(id="ENR-LEGACY-01", user_id="USR-USER-01", status="completed"))
+            db.flush()
+            db.add_all([
+                BiometricTemplate(
+                    id="BIO-PALM-01",
+                    user_id="USR-USER-01",
+                    template_data="bGVnYWN5",
+                    status="Active",
+                    modality="palm",
+                    model_version="mobilenet_v3_siamese_v1",
+                ),
+                BiometricTemplate(
+                    id="BIO-PALM-02",
+                    user_id="USR-STORE-01",
+                    template_data="bGVnYWN5",
+                    status="Superseded",
+                    modality="palm",
+                    model_version="mobilenet_v3_siamese_v1",
+                ),
+            ])
+            db.add_all([
+                BiometricSample(
+                    id=f"SMP-PALM-{i:03d}",
+                    enrollment_id="ENR-LEGACY-01",
+                    user_id="USR-USER-01",
+                    sample_index=i,
+                    encrypted_embedding="bGVnYWN5",
+                    model_version="mobilenet_v3_siamese_v1",
+                )
+                for i in range(100)
+            ])
+            db.commit()
+    finally:
+        eng.dispose()
+    return db_path
+
+
 def test_dry_run_apply_rollback_and_biometric_reencryption(tmp_path: Path):
-    source_db = Path(__file__).resolve().parents[2] / "facepay.db"
-    if not source_db.exists():
-        pytest.skip("Local facepay.db not present in workspace")
+    source_db = _seed_deterministic_facepay_source_db(tmp_path / "fixture_facepay.db")
 
     target_db = tmp_path / "target_supabase_sim.db"
     target_url = _init_alembic_sqlite_target(target_db)
@@ -161,7 +424,7 @@ def test_dry_run_apply_rollback_and_biometric_reencryption(tmp_path: Path):
             assert active_tmpl.model_version == "insightface_buffalo_s_mbf_v1"
 
             new_cipher = AESGCM(hashlib.sha256(new_railway_bio_key.encode("utf-8")).digest())
-            old_cipher = AESGCM(hashlib.sha256(b"palmpass-aes256-master-key-2026-v2").digest())
+            old_cipher = AESGCM(hashlib.sha256(settings.BIOMETRIC_ENCRYPTION_KEY.encode("utf-8")).digest())
             raw_vec = _decrypt_with_cipher(new_cipher, active_tmpl.template_data)
             assert len(raw_vec) == 10240
             with pytest.raises(Exception):
@@ -228,11 +491,8 @@ def test_provision_individual_account_without_hardcoded_demo_passwords(tmp_path:
 
 
 def test_backup_compare_legacy_palmpass_filter_and_conflict_preservation(tmp_path: Path):
-    repo_root = Path(__file__).resolve().parents[2]
-    facepay_db = repo_root / "facepay.db"
-    palmpass_db = repo_root / "palmpass.db"
-    if not facepay_db.exists() or not palmpass_db.exists():
-        pytest.skip("Local facepay.db / palmpass.db not present")
+    facepay_db = _seed_deterministic_facepay_source_db(tmp_path / "compare_facepay.db")
+    palmpass_db = _seed_deterministic_palmpass_source_db(tmp_path / "compare_palmpass.db")
 
     cmp_report = compare_local_databases(str(facepay_db), str(palmpass_db))
     assert cmp_report["recommended_authoritative_source"] == str(facepay_db)
@@ -299,10 +559,7 @@ def test_backup_compare_legacy_palmpass_filter_and_conflict_preservation(tmp_pat
 
 
 def test_stage1_accounts_migration_preserves_production_pool_and_writes_restorable_sql(tmp_path: Path):
-    repo_root = Path(__file__).resolve().parents[2]
-    facepay_db = repo_root / "facepay.db"
-    if not facepay_db.exists():
-        pytest.skip("Local facepay.db not present")
+    facepay_db = _seed_deterministic_facepay_source_db(tmp_path / "stage1_facepay.db")
 
     target_db = tmp_path / "prod_clone_stage1.db"
     target_url = _init_alembic_sqlite_target(target_db)

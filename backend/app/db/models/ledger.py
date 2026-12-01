@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import String, BigInteger, ForeignKey, DateTime, CheckConstraint
+from sqlalchemy import String, BigInteger, ForeignKey, DateTime, CheckConstraint, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from backend.app.db.base import Base, utc_now
 
@@ -27,6 +27,7 @@ class LedgerEntry(Base):
     __tablename__ = "ledger_entries"
     __table_args__ = (
         CheckConstraint("amount_paise > 0", name="check_positive_entry_amount"),
+        Index("ix_ledger_entries_wallet_created", "wallet_id", "created_at"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)

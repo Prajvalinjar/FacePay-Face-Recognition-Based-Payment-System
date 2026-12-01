@@ -47,6 +47,7 @@ export const nav: Record<Role, NavGroup[]> = {
       title: "Platform Governance",
       items: [
         overview,
+        { slug: "merchant-approvals", label: "Merchant Approvals", icon: Store, badge: "APPROVE" },
         { slug: "enrollment-reviews", label: "Enrollment Review", icon: ShieldCheck, badge: "REVIEW" },
         { slug: "biometric-training", label: "Biometric Models & Audit", icon: Cpu },
         { slug: "users", label: "User Management", icon: Users },

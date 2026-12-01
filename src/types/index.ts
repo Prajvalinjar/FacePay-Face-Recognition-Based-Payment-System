@@ -24,6 +24,8 @@ export interface Person {
   identity_verification_level?: string;
   privacy_notice_accepted?: boolean;
   payment_eligible?: boolean;
+  express_checkout_enabled?: boolean;
+  express_max_amount_paise?: number;
   has_active_biometric?: boolean;
   biometric_status?: string | null;
   biometric_canonical_status?: string | null;
@@ -161,6 +163,7 @@ export interface Receipt {
 export interface PaymentSession {
   id: string;
   store_id: string;
+  store_name?: string | null;
   device_id: string;
   merchant_user_id: string;
   customer_user_id?: string | null;
@@ -183,10 +186,88 @@ export interface PaymentSession {
   liveness_status?: string | null;
   liveness_score?: number | null;
   attack_type?: string | null;
+  liveness_challenge_type?: string | null;
+  liveness_challenge_prompt?: string | null;
+  liveness_challenge_nonce?: string | null;
+  liveness_challenge_expires_at?: string | null;
   capture_auth_token?: string | null;
+  pos_invoice_id?: string | null;
+  authorized_at?: string | null;
+  express_eligible?: boolean;
+  express_consent_required?: boolean;
+  express_ineligible_reason?: string | null;
+  express_challenge_type?: string | null;
+  express_challenge_prompt?: string | null;
+  express_challenge_nonce?: string | null;
+  express_challenge_expires_at?: string | null;
+  express_max_amount_paise?: number | null;
+  updated_customer_balance_paise?: number | null;
+  updated_customer_balance_rupees?: number | null;
+  updated_merchant_balance_paise?: number | null;
+  updated_merchant_balance_rupees?: number | null;
   execution_mode?: string;
   expires_at: string;
   created_at: string;
+}
+
+export interface PendingPaymentApproval {
+  session_id: string;
+  store_id: string;
+  store_name: string;
+  merchant_user_id: string;
+  device_id: string;
+  amount_paise: number;
+  amount_rupees: number;
+  status: string;
+  pos_invoice_id?: string | null;
+  capture_auth_token: string;
+  liveness_status?: string | null;
+  liveness_score?: number | null;
+  token_expires_at?: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface POSCatalogItem {
+  sku: string;
+  name: string;
+  subtitle: string;
+  category: "Groceries" | "Household" | "Personal Care" | "Fresh" | string;
+  price_paise: number;
+  symbol: string;
+}
+
+export interface POSInvoiceLine {
+  sku: string;
+  name: string;
+  subtitle?: string | null;
+  unit_price_paise: number;
+  quantity: number;
+  line_total_paise: number;
+}
+
+export interface POSInvoice {
+  id: string;
+  invoice_reference: string;
+  store_id: string;
+  store_name?: string | null;
+  device_id: string;
+  merchant_user_id: string;
+  payment_session_id?: string | null;
+  status: string;
+  currency: string;
+  subtotal_paise: number;
+  total_paise: number;
+  total_rupees: number;
+  line_items: POSInvoiceLine[];
+  receipt_number?: string | null;
+  paid_at?: string | null;
+  created_at: string;
+}
+
+export interface POSCheckoutResponse {
+  invoice: POSInvoice;
+  payment_session: PaymentSession;
 }
 
 export interface CashfreeConfig {
@@ -329,6 +410,8 @@ type DemoAttemptAlias = DemoPaymentAttempt;
 export interface MerchantTransactionRecord {
   id: string;
   session_id?: string | null;
+  order_id?: string | null;
+  pos_invoice_id?: string | null;
   store_name?: string | null;
   customer_name?: string | null;
   customer_email?: string | null;
@@ -347,6 +430,17 @@ export interface MerchantAnalytics {
   successful_transactions: number;
   failed_transactions: number;
   average_txn_rupees: number;
+  store?: {
+    id: string;
+    name: string;
+    status: string;
+  } | null;
+  approval_notification?: {
+    id: string;
+    title: string;
+    message: string;
+    created_at: string;
+  } | null;
   terminal_node?: {
     device_id?: string;
     esp32_controller?: string;
@@ -455,6 +549,10 @@ export interface BiometricStatusResponse {
   reviewed_by?: string | null;
   retention_days?: number;
   payment_eligible?: boolean;
+  express_checkout_enabled?: boolean;
+  express_max_amount_paise?: number;
+  express_system_enabled?: boolean;
+  express_system_cap_paise?: number;
   email_verified?: boolean;
   phone_verified?: boolean;
   identity_verified?: boolean;
@@ -519,4 +617,44 @@ export interface AdminReviewDecisionResult {
   review_reason?: string | null;
   payment_eligible?: boolean;
   message?: string;
+}
+
+export type MerchantApprovalDecisionAction = "approve" | "reject";
+
+export interface AdminMerchantApprovalItem {
+  user_id: string;
+  name: string;
+  email: string;
+  phone?: string;
+  workspace?: string;
+  status: string;
+  email_verified?: boolean;
+  store_id?: string | null;
+  store_name?: string | null;
+  store_status?: string | null;
+  device_id?: string | null;
+  device_name?: string | null;
+  device_status?: string | null;
+  device_count?: number;
+  wallet_id?: string | null;
+  wallet_status?: string | null;
+  wallet_balance_paise?: number;
+  created_at?: string | null;
+}
+
+export interface MerchantApprovalDecisionResult {
+  user_id: string;
+  name: string;
+  email: string;
+  status: string;
+  store_id?: string | null;
+  store_name?: string | null;
+  store_status?: string | null;
+  device_id?: string | null;
+  device_name?: string | null;
+  device_status?: string | null;
+  wallet_id?: string | null;
+  store_provisioned: boolean;
+  device_provisioned: boolean;
+  idempotent: boolean;
 }

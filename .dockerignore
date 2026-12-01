@@ -27,8 +27,27 @@ scratch/
 .openai/
 docs/
 
-# Exclude 143MB unused 3D landmark model (not used by SCRFD/ArcFace/MiniFASNet)
+# Exclude 143MB unused 3D landmark model & other unused buffalo_s / legacy OpenCV / palm assets
 ml_engine/models/buffalo_s/1k3d68.onnx
+ml_engine/models/buffalo_s/2d106det.onnx
+ml_engine/models/buffalo_s/genderage.onnx
+ml_engine/models/face_recognition_sface_2021dec.onnx
+ml_engine/models/face_detection_yunet_2023mar.onnx
+ml_engine/models/presentation_attack_detector.onnx
+ml_engine/models/presentation_attack_detector.onnx.data
+ml_engine/dataset/
+ml_engine/matching/
+ml_engine/preprocessing/
+ml_engine/test_data/
 
-# Exclude unused upstream sub-repo if present locally
+# Exclude unused upstream sub-repo, starter archives, local DB backups, and non-runtime directories
 ml_engine/silent_face_anti_spoofing/
+FacePay_DemoMart_POS_Starter/
+*.zip
+dataset/
+db_backups/
+scripts/
+tests/
+backend/tests/
+hosting/
+drizzle/

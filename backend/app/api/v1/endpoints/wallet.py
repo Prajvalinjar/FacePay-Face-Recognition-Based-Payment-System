@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from backend.app.db.session import get_db
 from backend.app.core.config import settings
+from backend.app.core.payment_auth import ensure_customer_approval_challenge, ensure_utc
 from backend.app.core.deps import get_current_user
 from backend.app.db.models.user import User
 from backend.app.db.models.wallet import Wallet
@@ -15,6 +16,7 @@ from backend.app.db.models.ledger import LedgerTransaction, LedgerEntry
 from backend.app.db.models.notification import Notification
 from backend.app.db.models.cashfree_order import CashfreeTopupOrder
 from backend.app.core.events import event_bus
+from backend.app.schemas.payment import PendingApprovalItem
 from backend.app.schemas.wallet import (
     WalletResponse, TopUpRequest, TransferRequest, TransactionResponse,
     LedgerEntryResponse, WalletHistoryResponse
@@ -69,6 +71,62 @@ async def get_wallet(
         daily_spent_paise=wallet.daily_spent_paise,
         daily_limit_paise=wallet.daily_limit_paise
     )
+
+
+@router.get("/pending-approvals", response_model=List[PendingApprovalItem])
+async def list_pending_payment_approvals(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Customer-only endpoint returning active face-matched POS payment sessions awaiting
+    this authenticated customer's explicit approval. Mints/returns the customer-bound
+    single-use HMAC approval token strictly to the owning customer session.
+    """
+    now = datetime.now(timezone.utc)
+    stmt = (
+        select(PaymentSession, Store)
+        .outerjoin(Store, PaymentSession.store_id == Store.id)
+        .where(
+            PaymentSession.customer_user_id == current_user.id,
+            PaymentSession.status == "AWAITING_AUTHORIZATION",
+            PaymentSession.liveness_status == "LIVE",
+        )
+        .order_by(PaymentSession.created_at.desc())
+        .limit(10)
+    )
+    rows = (await db.execute(stmt)).all()
+    items: List[PendingApprovalItem] = []
+    for payment, store in rows:
+        if ensure_utc(payment.expires_at) <= now:
+            payment.status = "EXPIRED"
+            payment.failure_reason = "Payment session expired before customer authorization"
+            payment.capture_auth_token = None
+            payment.auth_token_expires_at = None
+            await db.commit()
+            continue
+
+        proof, token_exp = await ensure_customer_approval_challenge(payment, db)
+        items.append(
+            PendingApprovalItem(
+                session_id=payment.id,
+                store_id=payment.store_id,
+                store_name=store.name if store else "Retail Merchant",
+                merchant_user_id=payment.merchant_user_id,
+                device_id=payment.device_id,
+                amount_paise=payment.amount_paise,
+                amount_rupees=payment.amount_paise / 100.0,
+                status=payment.status,
+                pos_invoice_id=payment.pos_invoice_id,
+                capture_auth_token=proof,
+                liveness_status=payment.liveness_status,
+                liveness_score=payment.liveness_score,
+                token_expires_at=token_exp.isoformat(),
+                expires_at=ensure_utc(payment.expires_at).isoformat(),
+                created_at=ensure_utc(payment.created_at).isoformat(),
+            )
+        )
+    return items
 
 
 @router.post("/topups", response_model=TransactionResponse)
@@ -441,7 +499,12 @@ async def transfer_money(
 
     if getattr(recipient, "role", "") == "store":
         receipt_num = f"RCP-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-        store_res = await db.execute(select(Store).where(Store.merchant_user_id == recipient.id))
+        store_res = await db.execute(
+            select(Store)
+            .where(Store.owner_id == recipient.id)
+            .order_by(Store.created_at.asc())
+            .limit(1)
+        )
         st = store_res.scalar_one_or_none()
         s_name = st.name if st else (recipient.workspace or recipient.name)
         p2p_evt_id = f"EVT-P2P-{uuid.uuid4().hex[:10].upper()}"

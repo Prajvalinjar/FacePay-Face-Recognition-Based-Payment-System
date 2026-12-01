@@ -33,7 +33,14 @@ describe("FacePay Soundbox Audio Engine & Speech Service", () => {
   let mockGetVoices: ReturnType<typeof vi.fn>;
   let capturedUtterances: any[] = [];
 
+  let origLocksDesc: PropertyDescriptor | undefined;
+
   beforeEach(() => {
+    origLocksDesc =
+      typeof navigator !== "undefined" ? Object.getOwnPropertyDescriptor(navigator, "locks") : undefined;
+    if (typeof navigator !== "undefined") {
+      Object.defineProperty(navigator, "locks", { configurable: true, value: undefined });
+    }
     resetMemoryPlayedSetForTesting();
     capturedUtterances = [];
 
@@ -79,6 +86,13 @@ describe("FacePay Soundbox Audio Engine & Speech Service", () => {
   });
 
   afterEach(() => {
+    if (typeof navigator !== "undefined") {
+      if (origLocksDesc) {
+        Object.defineProperty(navigator, "locks", origLocksDesc);
+      } else {
+        delete (navigator as unknown as { locks?: unknown }).locks;
+      }
+    }
     vi.restoreAllMocks();
   });
 

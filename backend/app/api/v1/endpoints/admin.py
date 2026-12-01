@@ -1,4 +1,6 @@
-from typing import List, Optional
+import asyncio
+import uuid
+from typing import Dict, List, Optional
 from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,12 +12,14 @@ from backend.app.core.deps import get_current_user, require_role
 from backend.app.core.events import event_bus
 from backend.app.db.models.user import User
 from backend.app.db.models.store import Store, Device
+from backend.app.db.models.wallet import Wallet
 from backend.app.db.models.payment import PaymentSession, Receipt
 from backend.app.db.models.ledger import LedgerTransaction, LedgerEntry
 from backend.app.db.models.identification import IdentificationLog
 from backend.app.db.models.audit import AuditLog, PaymentAuditLog
 from backend.app.db.models.biometric import BiometricTemplate, Enrollment
 from backend.app.db.models.notification import Notification
+from backend.app.ml.adapter import ml_adapter
 
 router = APIRouter(prefix="/admin", tags=["Super Admin Command Center"])
 
@@ -315,6 +319,7 @@ async def decide_biometric_review(
         tmpl.review_reason = note_text or "Administrator requested a fresh front-camera capture under clearer lighting."
         if user:
             user.payment_eligible = False
+            user.express_checkout_enabled = False
         action = "biometric.reenrollment_requested"
         notif_title = "Re-enrollment Required"
         notif_msg = f"Administrator requested a new face capture: {tmpl.review_reason}"
@@ -326,6 +331,7 @@ async def decide_biometric_review(
         tmpl.review_reason = note_text or "Biometric template revoked by administrator."
         if user:
             user.payment_eligible = False
+            user.express_checkout_enabled = False
         action = "biometric.review_revoked"
         notif_title = "Biometric Access Revoked"
         notif_msg = f"Your biometric payment access was revoked: {tmpl.review_reason}"
@@ -337,6 +343,7 @@ async def decide_biometric_review(
         tmpl.review_reason = note_text or "Rejected during administrator review."
         if user:
             user.payment_eligible = False
+            user.express_checkout_enabled = False
         action = "biometric.review_rejected"
         notif_title = "Enrollment Rejected"
         notif_msg = f"Your recent face enrollment was rejected: {tmpl.review_reason}"
@@ -363,6 +370,7 @@ async def decide_biometric_review(
             type="security",
         ))
     await db.commit()
+    ml_adapter.invalidate_template_cache(tmpl.id)
 
     await event_bus.publish(
         "BIOMETRIC_REVIEW_UPDATED",
@@ -382,3 +390,392 @@ async def decide_biometric_review(
         "review_reason": tmpl.review_reason,
         "payment_eligible": bool(user.payment_eligible) if user else False,
     }
+
+
+_merchant_approval_locks: Dict[str, asyncio.Lock] = {}
+
+
+def _get_merchant_lock(user_id: str) -> asyncio.Lock:
+    lock = _merchant_approval_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _merchant_approval_locks[user_id] = lock
+    return lock
+
+
+def _is_postgres_session(db: AsyncSession) -> bool:
+    try:
+        bind = db.get_bind()
+        return bind is not None and bind.dialect.name.startswith("postgres")
+    except Exception:
+        return False
+
+
+class MerchantDecisionRequest(BaseModel):
+    decision: str  # "approve" or "reject"
+    notes: Optional[str] = None
+    store_name: Optional[str] = None
+    store_address: Optional[str] = None
+
+
+@router.get("/merchants")
+async def list_merchant_approvals(
+    status_filter: str = "pending",
+    current_user: User = Depends(require_role(["admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    List merchant (store) accounts for Admin approval governance.
+    Default status_filter='pending' surfaces all pending store registrations,
+    including any existing pending store accounts such as store@facepay.local.
+    """
+    norm_filter = (status_filter or "pending").strip().lower()
+    stmt = select(User).where(User.role == "store")
+    if norm_filter != "all":
+        stmt = stmt.where(func.lower(User.status) == norm_filter)
+    stmt = stmt.order_by(User.created_at.desc()).limit(200)
+
+    merchants = (await db.execute(stmt)).scalars().all()
+    if not merchants:
+        return []
+
+    merchant_ids = [m.id for m in merchants]
+
+    stores = (
+        await db.execute(
+            select(Store)
+            .where(Store.owner_id.in_(merchant_ids))
+            .order_by(Store.created_at.asc())
+        )
+    ).scalars().all()
+    store_by_owner: Dict[str, Store] = {}
+    store_ids: List[str] = []
+    for st in stores:
+        store_ids.append(st.id)
+        if st.owner_id not in store_by_owner:
+            store_by_owner[st.owner_id] = st
+
+    devices_by_store: Dict[str, List[Device]] = {}
+    if store_ids:
+        devices = (
+            await db.execute(
+                select(Device)
+                .where(Device.store_id.in_(store_ids))
+                .order_by(Device.created_at.asc())
+            )
+        ).scalars().all()
+        for dev in devices:
+            devices_by_store.setdefault(dev.store_id, []).append(dev)
+
+    wallets = (
+        await db.execute(select(Wallet).where(Wallet.user_id.in_(merchant_ids)))
+    ).scalars().all()
+    wallet_by_user: Dict[str, Wallet] = {w.user_id: w for w in wallets}
+
+    items = []
+    for m in merchants:
+        st = store_by_owner.get(m.id)
+        devs = devices_by_store.get(st.id, []) if st else []
+        primary_dev = devs[0] if devs else None
+        w = wallet_by_user.get(m.id)
+        items.append({
+            "user_id": m.id,
+            "name": m.name,
+            "email": m.email,
+            "phone": m.phone or "",
+            "workspace": m.workspace or "",
+            "status": (m.status or "pending").lower(),
+            "email_verified": bool(m.email_verified),
+            "store_id": st.id if st else None,
+            "store_name": st.name if st else None,
+            "store_status": st.status if st else None,
+            "device_id": primary_dev.id if primary_dev else None,
+            "device_name": primary_dev.name if primary_dev else None,
+            "device_status": primary_dev.status if primary_dev else None,
+            "device_count": len(devs),
+            "wallet_id": w.id if w else None,
+            "wallet_status": w.status if w else None,
+            "wallet_balance_paise": w.balance_paise if w else 0,
+            "created_at": m.created_at.isoformat() if m.created_at else None,
+        })
+    return items
+
+
+@router.post("/merchants/{user_id}/decision")
+async def decide_merchant_approval(
+    user_id: str,
+    req: MerchantDecisionRequest,
+    current_user: User = Depends(require_role(["admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Approve or reject a merchant (store) registration.
+    On approval, transitions status to 'active' and idempotently provisions
+    an active Store, an authorized DemoMart POS Device, and an active merchant Wallet
+    within a single atomic transaction.
+    """
+    decision = (req.decision or "").strip().lower()
+    if decision not in ("approve", "reject"):
+        raise HTTPException(
+            status_code=400,
+            detail="Decision must be 'approve' or 'reject'.",
+        )
+
+    note_text = (req.notes or "").strip()
+
+    async with _get_merchant_lock(user_id):
+        user_stmt = select(User).where(User.id == user_id)
+        if _is_postgres_session(db):
+            user_stmt = user_stmt.with_for_update()
+
+        merchant = (await db.execute(user_stmt)).scalar_one_or_none()
+        if not merchant:
+            raise HTTPException(status_code=404, detail="Merchant account not found.")
+        if (merchant.role or "").strip().lower() != "store":
+            raise HTTPException(
+                status_code=400,
+                detail="Account is not a merchant (store) registration.",
+            )
+
+        was_status = (merchant.status or "").strip().lower()
+        store: Optional[Store] = None
+        device: Optional[Device] = None
+        wallet: Optional[Wallet] = None
+        store_provisioned = False
+        device_provisioned = False
+        already_approved = False
+
+        if decision == "approve":
+            already_approved = was_status == "active"
+            merchant.status = "active"
+
+            # 1. Provision or activate Store (strictly 1 store per merchant approval)
+            store_stmt = (
+                select(Store)
+                .where(Store.owner_id == merchant.id)
+                .order_by(Store.created_at.asc())
+                .limit(1)
+            )
+            if _is_postgres_session(db):
+                store_stmt = store_stmt.with_for_update()
+            store = (await db.execute(store_stmt)).scalar_one_or_none()
+
+            if store:
+                if (store.status or "").strip().lower() != "active":
+                    store.status = "Active"
+            else:
+                derived_name = (
+                    (req.store_name or "").strip()
+                    or (merchant.workspace or "").replace("'s Workspace", "").strip()
+                    or f"{merchant.name} - DemoMart Store"
+                )[:200]
+                store = Store(
+                    id=f"STR-{uuid.uuid4().hex[:8].upper()}",
+                    name=derived_name,
+                    owner_id=merchant.id,
+                    address=(req.store_address or "").strip() or "DemoMart Retail Terminal",
+                    status="Active",
+                )
+                db.add(store)
+                await db.flush()
+                store_provisioned = True
+
+            # 2. Provision or activate authorized DemoMart POS Device
+            dev_stmt = (
+                select(Device)
+                .where(Device.store_id == store.id)
+                .order_by(Device.created_at.asc())
+                .limit(1)
+            )
+            if _is_postgres_session(db):
+                dev_stmt = dev_stmt.with_for_update()
+            device = (await db.execute(dev_stmt)).scalar_one_or_none()
+
+            if device:
+                device.status = "Active"
+                device.ready = True
+                if not device.message or "inactive" in device.message.lower() or "suspended" in device.message.lower():
+                    device.message = "Online and ready for DemoMart POS checkout"
+            else:
+                device = Device(
+                    id=f"DEV-{uuid.uuid4().hex[:8].upper()}",
+                    store_id=store.id,
+                    name=f"{store.name[:160]} - POS Terminal #01",
+                    device_type="browser-rgb",
+                    hardware_id=f"HW-POS-{uuid.uuid4().hex[:6].upper()}",
+                    status="Active",
+                    ready=True,
+                    message="Online and ready for DemoMart POS checkout",
+                )
+                db.add(device)
+                await db.flush()
+                device_provisioned = True
+
+            # 3. Ensure active merchant Wallet association
+            wallet = (
+                await db.execute(select(Wallet).where(Wallet.user_id == merchant.id))
+            ).scalar_one_or_none()
+            if wallet is None:
+                wallet = Wallet(
+                    user_id=merchant.id,
+                    balance_paise=0,
+                    wallet_type="merchant",
+                    status="active",
+                )
+                db.add(wallet)
+                await db.flush()
+            elif (wallet.status or "").strip().lower() != "active":
+                wallet.status = "active"
+
+            # 4. Audit logs & merchant notification (avoid duplicate logs on idempotent re-approve)
+            if not already_approved:
+                db.add(
+                    AuditLog(
+                        actor_id=current_user.id,
+                        action="merchant.approved",
+                        resource_type="user",
+                        resource_id=merchant.id,
+                        details={
+                            "merchant_email": merchant.email,
+                            "previous_status": was_status,
+                            "resulting_status": "active",
+                            "store_id": store.id,
+                            "device_id": device.id,
+                            "wallet_id": wallet.id,
+                            "notes": note_text,
+                        },
+                    )
+                )
+            if store_provisioned:
+                db.add(
+                    AuditLog(
+                        actor_id=current_user.id,
+                        action="merchant.store_provisioned",
+                        resource_type="store",
+                        resource_id=store.id,
+                        details={
+                            "owner_id": merchant.id,
+                            "store_name": store.name,
+                            "status": store.status,
+                        },
+                    )
+                )
+            if device_provisioned:
+                db.add(
+                    AuditLog(
+                        actor_id=current_user.id,
+                        action="merchant.terminal_assigned",
+                        resource_type="device",
+                        resource_id=device.id,
+                        details={
+                            "store_id": store.id,
+                            "owner_id": merchant.id,
+                            "device_name": device.name,
+                            "device_type": device.device_type,
+                            "hardware_id": device.hardware_id,
+                        },
+                    )
+                )
+
+            if not already_approved or store_provisioned or device_provisioned:
+                db.add(
+                    Notification(
+                        user_id=merchant.id,
+                        title="Merchant Account Approved",
+                        message=(
+                            f"Your merchant account is now active. Store '{store.name}' "
+                            f"and DemoMart POS terminal '{device.id}' are ready for checkout."
+                        ),
+                        type="merchant_approval",
+                    )
+                )
+
+            await db.commit()
+
+            await event_bus.publish(
+                "MERCHANT_APPROVAL_UPDATED",
+                {
+                    "user_id": merchant.id,
+                    "status": merchant.status,
+                    "store_id": store.id,
+                    "device_id": device.id,
+                    "decision": "approve",
+                },
+            )
+
+            return {
+                "user_id": merchant.id,
+                "name": merchant.name,
+                "email": merchant.email,
+                "status": merchant.status,
+                "store_id": store.id,
+                "store_name": store.name,
+                "store_status": store.status,
+                "device_id": device.id,
+                "device_name": device.name,
+                "device_status": device.status,
+                "wallet_id": wallet.id,
+                "store_provisioned": store_provisioned,
+                "device_provisioned": device_provisioned,
+                "idempotent": already_approved and not store_provisioned and not device_provisioned,
+            }
+
+        # Reject path
+        merchant.status = "rejected"
+        existing_stores = (
+            await db.execute(select(Store).where(Store.owner_id == merchant.id))
+        ).scalars().all()
+        for st in existing_stores:
+            st.status = "Suspended"
+            st_devices = (
+                await db.execute(select(Device).where(Device.store_id == st.id))
+            ).scalars().all()
+            for dev in st_devices:
+                dev.status = "Inactive"
+                dev.ready = False
+                dev.message = "Terminal deactivated after merchant rejection"
+
+        db.add(
+            AuditLog(
+                actor_id=current_user.id,
+                action="merchant.rejected",
+                resource_type="user",
+                resource_id=merchant.id,
+                details={
+                    "merchant_email": merchant.email,
+                    "previous_status": was_status,
+                    "resulting_status": "rejected",
+                    "notes": note_text,
+                },
+            )
+        )
+        db.add(
+            Notification(
+                user_id=merchant.id,
+                title="Merchant Registration Rejected",
+                message=note_text or "Your merchant registration was rejected by the administrator.",
+                type="merchant_approval",
+            )
+        )
+        await db.commit()
+
+        await event_bus.publish(
+            "MERCHANT_APPROVAL_UPDATED",
+            {
+                "user_id": merchant.id,
+                "status": merchant.status,
+                "decision": "reject",
+            },
+        )
+
+        return {
+            "user_id": merchant.id,
+            "name": merchant.name,
+            "email": merchant.email,
+            "status": merchant.status,
+            "store_id": None,
+            "device_id": None,
+            "store_provisioned": False,
+            "device_provisioned": False,
+            "idempotent": False,
+        }

@@ -310,7 +310,8 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
                     "image": _encode_b64(live_frames[0]),
                     "source": "browser-rgb",
                     "sampleId": str(uuid.uuid4()),
-                }
+                },
+                "challenge_nonce": p1["challenge_nonce"],
             },
         )
         assert blocked_scan.status_code == 200
@@ -346,7 +347,7 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
         assert approve_res.json()["status"] == "Active"
         assert approve_res.json()["payment_eligible"] is True
 
-        # 9. Now merchant FacePay checkout succeeds with real live face & authorized debit
+        # 9. Now merchant FacePay checkout succeeds with real live face & customer-authenticated debit
         client.cookies.set("facepay_session", m_login.cookies["facepay_session"])
         p2 = (await client.post("/merchant/payments", json={"amount_paise": 15000, "device_id": device_id})).json()
         ok_scan = await client.post(
@@ -356,16 +357,57 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
                     "image": _encode_b64(live_frames[1]),
                     "source": "browser-rgb",
                     "sampleId": str(uuid.uuid4()),
-                }
+                },
+                "challenge_nonce": p2["challenge_nonce"],
             },
         )
         assert ok_scan.status_code == 200
         scan_ok = ok_scan.json()
         assert scan_ok["status"] == "AWAITING_AUTHORIZATION"
         assert scan_ok["customer_user_id"] == cust_id
-        assert scan_ok["liveness_status"] == "LIVE"
+        assert scan_ok["liveness_status"] == "PENDING_ACTIVE_LIVENESS"
+        assert scan_ok["liveness_challenge_nonce"]
 
-        auth_res = await client.post(f"/merchant/payments/{p2['id']}/authorize", json={"confirmed": True})
+        # Incomplete active liveness MUST block customer approval challenge & debit
+        client.cookies.set("facepay_session", cust_cookie)
+        blocked_chal = await client.get(f"/merchant/payments/{p2['id']}/approval-challenge")
+        assert blocked_chal.status_code == 403 and blocked_chal.json()["code"] == "LIVENESS_INCOMPLETE"
+
+        # Merchant completes randomized active liveness sequence before customer can authorize
+        client.cookies.set("facepay_session", m_login.cookies["facepay_session"])
+        from unittest.mock import patch
+        from backend.app.ml.adapter import ml_adapter
+        with patch.object(
+            ml_adapter,
+            "verify_express_consent_sequence",
+            return_value={
+                "verified": True,
+                "status": "CONSENT_VERIFIED",
+                "similarity_min": 0.95,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.99,
+                "attack_type": "NONE",
+                "metrics": {},
+            },
+        ):
+            live_res = await client.post(
+                f"/merchant/payments/{p2['id']}/verify-liveness",
+                json={
+                    "liveness_challenge_nonce": scan_ok["liveness_challenge_nonce"],
+                    "captures": [
+                        {"image": _encode_b64(live_frames[0]), "source": "browser-rgb", "sampleId": "LV-1"},
+                        {"image": _encode_b64(live_frames[2]), "source": "browser-rgb", "sampleId": "LV-2"},
+                    ],
+                },
+            )
+        assert live_res.status_code == 200 and live_res.json()["liveness_status"] == "LIVE"
+
+        client.cookies.set("facepay_session", cust_cookie)
+        chal = (await client.get(f"/merchant/payments/{p2['id']}/approval-challenge")).json()
+        auth_res = await client.post(
+            f"/merchant/payments/{p2['id']}/authorize",
+            json={"confirmed": True, "capture_auth_token": chal["capture_auth_token"]},
+        )
         assert auth_res.status_code == 200
         assert auth_res.json()["status"] == "SUCCEEDED"
 

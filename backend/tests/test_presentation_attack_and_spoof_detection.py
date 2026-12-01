@@ -245,7 +245,7 @@ async def test_zero_debit_across_all_spoof_attacks():
                 email=customer_email,
                 phone=f"+91 98888 {secrets.randbelow(89999)+10000}",
                 password_hash=hash_password("cust123"),
-                role="customer",
+                role="user",
                 status="active"
             )
             cust_wallet = Wallet(id=f"WLT-C-{uid_sfx}", user_id=customer.id, balance_paise=1000000, wallet_type="customer") # ₹10,000
@@ -304,6 +304,8 @@ async def test_zero_debit_across_all_spoof_attacks():
         assert data_a["status"] == "FAILED"
         assert "SPOOF_DETECTED" in data_a["failure_reason"]
         assert data_a["attack_type"] in ["PRINT", "SCREEN"]
+        nonce_b = data_a["challenge_nonce"]
+        assert nonce_b and nonce_b != challenge_nonce
 
         # Verify ZERO debit on customer wallet
         async with AsyncSessionLocal() as db:
@@ -317,7 +319,8 @@ async def test_zero_debit_across_all_spoof_attacks():
         scan_screen_res = await client.post(
             f"/api/v1/merchant/payments/{session_id}/scan",
             json={
-                "capture": {"image": to_b64(screen_face), "sampleId": "SMPL-SCREEN-1", "source": "browser-rgb", "input_mode": "RAW_RGB"}
+                "capture": {"image": to_b64(screen_face), "sampleId": "SMPL-SCREEN-1", "source": "browser-rgb", "input_mode": "RAW_RGB"},
+                "challenge_nonce": nonce_b,
             }
         )
         assert scan_screen_res.status_code == 200
@@ -325,6 +328,7 @@ async def test_zero_debit_across_all_spoof_attacks():
         assert data_b["status"] == "FAILED"
         assert "SPOOF_DETECTED" in data_b["failure_reason"]
         assert data_b["attack_type"] in ["PRINT", "SCREEN"]
+        nonce_c = data_b["challenge_nonce"]
 
         # Verify ZERO debit
         async with AsyncSessionLocal() as db:
@@ -337,13 +341,15 @@ async def test_zero_debit_across_all_spoof_attacks():
         scan_replay_res = await client.post(
             f"/api/v1/merchant/payments/{session_id}/scan",
             json={
-                "capture": {"image": to_b64(screen_face), "sampleId": "SMPL-SCREEN-REPLAY", "source": "browser-rgb", "input_mode": "RAW_RGB"}
+                "capture": {"image": to_b64(screen_face), "sampleId": "SMPL-SCREEN-REPLAY", "source": "browser-rgb", "input_mode": "RAW_RGB"},
+                "challenge_nonce": nonce_c,
             }
         )
         assert scan_replay_res.status_code == 200
         data_c = scan_replay_res.json()
         assert data_c["status"] == "FAILED"
         assert "REPLAY_ATTACK_DETECTED" in data_c["failure_reason"]
+        nonce_live = data_c["challenge_nonce"]
 
         # Verify ZERO debit
         async with AsyncSessionLocal() as db:
@@ -356,27 +362,84 @@ async def test_zero_debit_across_all_spoof_attacks():
         scan_live_res = await client.post(
             f"/api/v1/merchant/payments/{session_id}/scan",
             json={
-                "capture": {"image": to_b64(genuine_face), "sampleId": "SMPL-LIVE-1", "source": "browser-rgb", "input_mode": "RAW_RGB"}
+                "capture": {"image": to_b64(genuine_face), "sampleId": "SMPL-LIVE-1", "source": "browser-rgb", "input_mode": "RAW_RGB"},
+                "challenge_nonce": nonce_live,
             }
         )
         assert scan_live_res.status_code == 200
         data_live = scan_live_res.json()
         assert data_live["status"] == "AWAITING_AUTHORIZATION"
         assert data_live["customer_user_id"] == customer.id
-        auth_token = data_live["capture_auth_token"]
-        assert auth_token is not None
+        # Single-frame scan MUST NOT label LIVE ("Live Human") or leak customer approval token
+        assert data_live["liveness_status"] == "PENDING_ACTIVE_LIVENESS"
+        assert data_live["liveness_challenge_nonce"]
+        assert data_live.get("capture_auth_token") is None
 
-        # Even though identity and liveness passed, ZERO debit occurs before authorization!
+        # Even though identity matched, ZERO debit occurs and /authorize is blocked until active liveness & consent!
         async with AsyncSessionLocal() as db:
             w = (await db.execute(select(Wallet).where(Wallet.user_id == customer.id))).scalar_one()
             assert w.balance_paise == 1000000, "CRITICAL: Funds debited before explicit customer authorization!"
 
+        # Merchant cookie alone CANNOT authorize customer debit
+        blocked_merch_auth = await client.post(
+            f"/api/v1/merchant/payments/{session_id}/authorize",
+            json={"confirmed": True},
+        )
+        assert blocked_merch_auth.status_code == 403
+
+        # Customer CANNOT authorize while active liveness is still PENDING_ACTIVE_LIVENESS
+        cust_login = await client.post("/api/v1/auth/login", json={"email": customer_email, "password": "cust123"})
+        assert cust_login.status_code == 200
+        client.cookies.set("facepay_session", cust_login.cookies["facepay_session"])
+        blocked_chal = await client.get(f"/api/v1/merchant/payments/{session_id}/approval-challenge")
+        assert blocked_chal.status_code == 403 and blocked_chal.json()["code"] == "LIVENESS_INCOMPLETE"
+
+        # Merchant completes randomized active liveness verification before customer authorization
+        merch_login2 = await client.post("/api/v1/auth/login", json={"email": merchant_email, "password": "merch123"})
+        assert merch_login2.status_code == 200
+        client.cookies.set("facepay_session", merch_login2.cookies["facepay_session"])
+        from unittest.mock import patch
+        live_a = np.roll(genuine_face, 8, axis=1)
+        live_b = np.roll(genuine_face, -8, axis=1)
+        with patch.object(
+            ml_adapter,
+            "verify_express_consent_sequence",
+            return_value={
+                "verified": True,
+                "status": "CONSENT_VERIFIED",
+                "similarity_min": 0.94,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.99,
+                "attack_type": "NONE",
+                "metrics": {},
+            },
+        ):
+            v_res = await client.post(
+                f"/api/v1/merchant/payments/{session_id}/verify-liveness",
+                json={
+                    "liveness_challenge_nonce": data_live["liveness_challenge_nonce"],
+                    "captures": [
+                        {"image": to_b64(live_a), "sampleId": "LV-1", "source": "browser-rgb", "input_mode": "RAW_RGB"},
+                        {"image": to_b64(live_b), "sampleId": "LV-2", "source": "browser-rgb", "input_mode": "RAW_RGB"},
+                    ],
+                },
+            )
+        assert v_res.status_code == 200 and v_res.json()["liveness_status"] == "LIVE"
+
         # ----------------------------------------------------------------------
-        # EXPLICIT AUTHORIZATION: Atomic double-entry settlement
+        # EXPLICIT CUSTOMER-AUTHENTICATED AUTHORIZATION: Atomic double-entry settlement
         # ----------------------------------------------------------------------
+        client.cookies.set("facepay_session", cust_login.cookies["facepay_session"])
+        chal = (await client.get(f"/api/v1/merchant/payments/{session_id}/approval-challenge")).json()
+
         auth_res = await client.post(
             f"/api/v1/merchant/payments/{session_id}/authorize",
-            json={"confirmed": True, "capture_auth_token": auth_token}
+            json={
+                "confirmed": True,
+                "capture_auth_token": chal["capture_auth_token"],
+                "expected_amount_paise": 250000,
+                "expected_merchant_id": merchant.id,
+            }
         )
         assert auth_res.status_code == 200
         data_auth = auth_res.json()

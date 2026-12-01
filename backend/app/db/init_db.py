@@ -56,6 +56,15 @@ def ensure_sqlite_columns(sync_conn) -> None:
             ("challenge_nonce", "TEXT"),
             ("capture_hash", "TEXT"),
             ("capture_auth_token", "TEXT"),
+            ("pos_invoice_id", "TEXT"),
+            ("auth_token_expires_at", "DATETIME"),
+            ("authorized_at", "DATETIME"),
+            ("authorized_by_user_id", "TEXT"),
+            ("auth_idempotency_key", "TEXT"),
+            ("express_challenge_type", "TEXT"),
+            ("express_challenge_nonce", "TEXT"),
+            ("express_challenge_expires_at", "DATETIME"),
+            ("express_baseline_pose", "JSON"),
             ("liveness_status", "TEXT"),
             ("liveness_score", "REAL"),
             ("attack_type", "TEXT"),
@@ -69,6 +78,8 @@ def ensure_sqlite_columns(sync_conn) -> None:
             ("privacy_notice_version", "TEXT"),
             ("privacy_notice_accepted_at", "DATETIME"),
             ("payment_eligible", "BOOLEAN DEFAULT 1 NOT NULL"),
+            ("express_checkout_enabled", "BOOLEAN DEFAULT 0 NOT NULL"),
+            ("express_max_amount_paise", "INTEGER DEFAULT 200000 NOT NULL"),
             ("verification_code_hash", "TEXT"),
             ("verification_code_expires_at", "DATETIME"),
             ("verification_attempts", "INTEGER DEFAULT 0 NOT NULL"),
@@ -118,8 +129,24 @@ def ensure_sqlite_columns(sync_conn) -> None:
             "CREATE UNIQUE INDEX IF NOT EXISTS ix_cashfree_topup_orders_idempotency_key "
             "ON cashfree_topup_orders (idempotency_key)"
         )
+        for idx_sql in (
+            "CREATE INDEX IF NOT EXISTS ix_biometric_templates_status_user ON biometric_templates (status, user_id)",
+            "CREATE INDEX IF NOT EXISTS ix_biometric_templates_user_status_ver ON biometric_templates (user_id, status, version)",
+            "CREATE INDEX IF NOT EXISTS ix_payment_sessions_merchant_created ON payment_sessions (merchant_user_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_payment_sessions_cust_status_live ON payment_sessions (customer_user_id, status, liveness_status)",
+            "CREATE INDEX IF NOT EXISTS ix_ledger_entries_wallet_created ON ledger_entries (wallet_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_enrollments_user_status_created ON enrollments (user_id, status, created_at)",
+        ):
+            sync_conn.exec_driver_sql(idx_sql)
     except Exception as e:
-        print(f"[!] Index notice (cashfree_topup_orders): {e}")
+        print(f"[!] Index notice: {e}")
+    try:
+        sync_conn.exec_driver_sql(
+            "UPDATE users SET express_max_amount_paise = 200000 "
+            "WHERE express_max_amount_paise IS NULL OR express_max_amount_paise <= 0"
+        )
+    except Exception as e:
+        print(f"[!] Express backfill notice: {e}")
 
 
 async def init_db():

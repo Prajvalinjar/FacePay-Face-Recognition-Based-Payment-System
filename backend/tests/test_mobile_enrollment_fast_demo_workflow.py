@@ -261,7 +261,10 @@ async def test_demo_mobile_batch_enrollment_auto_activates_with_protected_paymen
         scan = (
             await client.post(
                 f"/merchant/payments/{pay['id']}/scan",
-                json={"capture": {"source": "browser-rgb", "sampleId": "pay-1", "image": _encode_mobile_b64(frames[0])}},
+                json={
+                    "capture": {"source": "browser-rgb", "sampleId": "pay-1", "image": _encode_mobile_b64(frames[0])},
+                    "challenge_nonce": pay["challenge_nonce"],
+                },
             )
         ).json()
         assert scan["status"] == "FAILED"

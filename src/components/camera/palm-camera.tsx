@@ -345,6 +345,14 @@ export function PalmCamera({
   const analysisCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const uploadCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const prevSampleLumaRef = useRef<number[] | null>(null);
+  const onCaptureRef = useRef(onCapture);
+  onCaptureRef.current = onCapture;
+  const onCameraStateChangeRef = useRef(onCameraStateChange);
+  onCameraStateChangeRef.current = onCameraStateChange;
+  const onTelemetryChangeRef = useRef(onTelemetryChange);
+  onTelemetryChangeRef.current = onTelemetryChange;
+  const currentCountRef = useRef(currentCount);
+  currentCountRef.current = currentCount;
 
   // Notify parent telemetry when camera states update
   useEffect(() => {
@@ -362,18 +370,18 @@ export function PalmCamera({
             ? "Face Detected"
             : "Camera Ready";
 
-    onTelemetryChange?.({
+    onTelemetryChangeRef.current?.({
       live,
       ready,
       palmInFrame,
       faceCentered,
       liveQuality,
       qualityRating: rating,
-      lightingOk: !error || !error.includes("dark") && !error.includes("overexposed"),
+      lightingOk: !error || (!error.includes("dark") && !error.includes("overexposed")),
       isPaused,
       statusLabel,
     });
-  }, [live, ready, palmInFrame, faceCentered, liveQuality, isPaused, error, onTelemetryChange]);
+  }, [live, ready, palmInFrame, faceCentered, liveQuality, isPaused, error]);
 
   const release = useCallback(() => {
     seq.current++;
@@ -635,7 +643,7 @@ export function PalmCamera({
     const minInterval = purpose === "payment" ? 450 : 210;
 
     const interval = setInterval(() => {
-      if (purpose !== "payment" && currentCount >= targetFrames) {
+      if (purpose !== "payment" && currentCountRef.current >= targetFrames) {
         stop();
         return;
       }
@@ -703,12 +711,14 @@ export function PalmCamera({
           for (let i = 0; i < px.length; i += step) {
             sampleVec.push(px[i + 1]);
           }
-          if (purpose !== "payment" && prevSampleLumaRef.current && prevSampleLumaRef.current.length === sampleVec.length) {
+          if (prevSampleLumaRef.current && prevSampleLumaRef.current.length === sampleVec.length) {
             let diffSum = 0;
             for (let i = 0; i < sampleVec.length; i++) {
               diffSum += Math.abs(sampleVec[i] - prevSampleLumaRef.current[i]);
             }
-            if (diffSum / sampleVec.length < 0.9) {
+            // Reject frozen/identical canvas capture (threshold: 0.4 for payment gestures, 0.9 for enrollment)
+            const minDelta = purpose === "payment" ? 0.4 : 0.9;
+            if (diffSum / sampleVec.length < minDelta) {
               return;
             }
           }
@@ -731,12 +741,10 @@ export function PalmCamera({
 
           lastCaptureTime.current = now;
           const image = uc.toDataURL("image/jpeg", 0.72);
-          setFlashActive(true);
           setCapturedFeedback(true);
-          setTimeout(() => setFlashActive(false), 120);
           setTimeout(() => setCapturedFeedback(false), 1200);
 
-          onCapture({
+          onCaptureRef.current({
             source: "browser-rgb",
             image,
             sampleId: crypto.randomUUID(),
@@ -751,7 +759,7 @@ export function PalmCamera({
     }, tickMs);
 
     return () => clearInterval(interval);
-  }, [live, ready, autoMode, isPaused, currentCount, targetFrames, onCapture, stop, purpose]);
+  }, [live, ready, autoMode, isPaused, targetFrames, stop, purpose]);
 
   async function simulateBurst() {
     setSimulating(true);

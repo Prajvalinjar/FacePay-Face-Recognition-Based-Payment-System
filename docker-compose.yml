@@ -22,8 +22,23 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    command:
+      [
+        "sh",
+        "-c",
+        "alembic upgrade head && exec uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips=*",
+      ]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health/ready || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
     environment:
       FACEPAY_ENV: ${FACEPAY_ENV:-production}
+      PAYMENT_MODE: ${PAYMENT_MODE:-sandbox}
+      FACEPAY_DEMO_MODE: ${FACEPAY_DEMO_MODE:-true}
+      FACEPAY_EXPRESS_ENABLED: ${FACEPAY_EXPRESS_ENABLED:-true}
       DATABASE_URL: postgresql+asyncpg://facepay_app:${POSTGRES_PASSWORD:-change_me_strong_db_password}@postgres:5432/facepay
       SECRET_KEY: ${SECRET_KEY:?Set a 32+ char SECRET_KEY in .env}
       BIOMETRIC_ENCRYPTION_KEY: ${BIOMETRIC_ENCRYPTION_KEY:?Set a 32+ char BIOMETRIC_ENCRYPTION_KEY in .env}
@@ -43,11 +58,17 @@ services:
       dockerfile: Dockerfile.frontend
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
     environment:
       NODE_ENV: production
-      FACEPAY_MODE: fastapi
-      PALMPASS_MODE: fastapi
+      PALMPASS_MODE: real
       FASTAPI_BASE_URL: http://backend:8000
     ports:
       - "3000:3000"

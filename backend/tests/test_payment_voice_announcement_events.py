@@ -1,7 +1,7 @@
 import pytest
 import uuid
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from httpx import AsyncClient, ASGITransport
 from sqlalchemy import select
 
@@ -103,8 +103,10 @@ async def test_payment_success_event_payload_and_voice_fields():
                     customer_user_id=cust_id,
                     amount_paise=75000, # ₹750.00
                     status="AWAITING_AUTHORIZATION",
+                    liveness_status="LIVE",
+                    liveness_score=0.98,
                     challenge_nonce=uuid.uuid4().hex,
-                    expires_at=now,
+                    expires_at=now + timedelta(minutes=5),
                     created_at=now,
                     updated_at=now
                 )
@@ -118,10 +120,19 @@ async def test_payment_success_event_payload_and_voice_fields():
             assert login_res.status_code == 200
             client.cookies.set("facepay_session", login_res.cookies["facepay_session"])
 
-            # Step 2: Authorize payment via merchant authorize flow
+            chal_res = await client.get(f"/merchant/payments/{session_id}/approval-challenge")
+            assert chal_res.status_code == 200, chal_res.text
+            approval_token = chal_res.json()["capture_auth_token"]
+            idem_key = f"IDEM-{uuid.uuid4().hex[:10]}"
+
+            # Step 2: Authorize payment via genuine customer approval challenge
             resp = await client.post(
                 f"/merchant/payments/{session_id}/authorize",
-                json={"customer_user_id": cust_id}
+                json={
+                    "confirmed": True,
+                    "capture_auth_token": approval_token,
+                    "idempotency_key": idem_key,
+                },
             )
             assert resp.status_code == 200, resp.text
             data = resp.json()
@@ -152,7 +163,11 @@ async def test_payment_success_event_payload_and_voice_fields():
             # Step 3: Idempotency test — calling authorize again must emit NOTHING new
             resp2 = await client.post(
                 f"/merchant/payments/{session_id}/authorize",
-                json={"customer_user_id": cust_id}
+                json={
+                    "confirmed": True,
+                    "capture_auth_token": approval_token,
+                    "idempotency_key": idem_key,
+                },
             )
             assert resp2.status_code == 200
             assert q.empty(), "Duplicate payment authorization must not emit duplicate success event"

@@ -4,6 +4,7 @@ from typing import Any, Dict, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 from backend.app.core.config import settings
 
 LOCAL_DB_HOSTS = {"localhost", "127.0.0.1", "::1", "postgres", "db", ""}
@@ -103,6 +104,14 @@ def build_async_database_config(raw_url: str) -> Tuple[str, Dict[str, Any]]:
         connect_args["ssl"] = effective_ssl
     elif effective_ssl and effective_ssl != "disable":
         connect_args["ssl"] = "require"
+
+    if os.getenv("DB_USE_NULL_POOL", "").strip().lower() == "true":
+        return async_url, {
+            "echo": False,
+            "future": True,
+            "poolclass": NullPool,
+            "connect_args": connect_args,
+        }
 
     engine_kwargs: Dict[str, Any] = {
         "echo": False,

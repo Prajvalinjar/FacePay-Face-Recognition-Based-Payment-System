@@ -91,20 +91,24 @@ async def identify_face(
             score=0.0
         )
     
-    # Load all active enrolled templates via high-performance vector cache
-    enrolled_data, enrolled_matrix, enrolled_meta = await ml_adapter.get_enrolled_templates_cached(db)
-    
+    # Load compatible active enrolled templates via cached BLAS matrix
+    enrolled_matrix, enrolled_meta, comp_cnt, incomp_cnt = await ml_adapter.get_enrolled_templates_cached(
+        db,
+        statuses=("Active",),
+    )
+
     req_input_mode = getattr(req.capture, "input_mode", None)
     input_mode = str(req_input_mode) if req_input_mode else "RAW_RGB"
 
-    # Perform open-set 1:N identification (BLAS accelerated)
+    # Perform open-set 1:N identification
     match_outcome = ml_adapter.identify(
         query_image=img,
-        enrolled_templates=enrolled_data,
+        enrolled_templates=[],
         threshold=settings.BIOMETRIC_MATCH_THRESHOLD,
         input_mode=input_mode,
         enrolled_matrix=enrolled_matrix,
         enrolled_meta=enrolled_meta,
+        incompatible_count=incomp_cnt,
     )
     
     score = match_outcome.get("similarity_score", 0.0)

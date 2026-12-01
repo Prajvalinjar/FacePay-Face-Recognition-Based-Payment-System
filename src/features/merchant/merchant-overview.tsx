@@ -89,6 +89,18 @@ export function MerchantOverviewFeature() {
 
   return (
     <div style={{ display: "grid", gap: "1.5rem" }}>
+      {analyticsQuery.data?.approval_notification && (
+        <div
+          className="notice success"
+          data-testid="merchant-approval-notification"
+        >
+          <CheckCircle2 size={16} />
+          <div>
+            <strong>{analyticsQuery.data.approval_notification.title}:</strong>{" "}
+            <span>{analyticsQuery.data.approval_notification.message}</span>
+          </div>
+        </div>
+      )}
       {/* Store Banner */}
       <div
         className="hero-banner"
@@ -140,6 +152,24 @@ export function MerchantOverviewFeature() {
         </div>
 
         <div style={{ display: "flex", gap: "0.75rem", flexWrap: "wrap" }}>
+          <Link
+            href="/demo-pos"
+            style={{
+              padding: "0.7rem 1.35rem",
+              background: "#f59e0b",
+              color: "#111827",
+              borderRadius: "0.5rem",
+              fontWeight: 700,
+              fontSize: "0.875rem",
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "0.45rem",
+              textDecoration: "none",
+              boxShadow: "0 4px 12px rgba(0,0,0,0.18)",
+            }}
+          >
+            <span>Open DemoMart POS</span>
+          </Link>
           <Link
             href="/store/payments?amount=850"
             style={{

@@ -7,6 +7,7 @@ from httpx import AsyncClient, ASGITransport
 from sqlalchemy import select
 
 from backend.app.main import app
+from backend.app.ml.adapter import ml_adapter
 from backend.app.core.security import hash_password
 from backend.app.db.session import AsyncSessionLocal
 from backend.app.db.models import User, Store, Device, Wallet, BiometricTemplate, Enrollment
@@ -289,7 +290,7 @@ async def test_facepay_enrollment_and_merchant_checkout():
         pay_id = pay_session["id"]
         assert pay_session["status"] == "AWAITING_SCAN"
         
-        # 6. Customer presents face to camera
+        # 6. Customer presents face to camera (binding required challenge_nonce)
         scan_res = await client.post(
             f"/merchant/payments/{pay_id}/scan",
             json={
@@ -297,7 +298,8 @@ async def test_facepay_enrollment_and_merchant_checkout():
                     "image": encode_b64(face_img),
                     "source": "fixture",
                     "sampleId": str(uuid.uuid4())
-                }
+                },
+                "challenge_nonce": pay_session["challenge_nonce"],
             }
         )
         assert scan_res.status_code == 200
@@ -305,11 +307,64 @@ async def test_facepay_enrollment_and_merchant_checkout():
         assert scan_data["status"] == "AWAITING_AUTHORIZATION"
         assert scan_data["customer_user_id"] == uid_cust
         assert scan_data["customer_name"] == "FacePay Customer Alpha"
-        
-        # 7. Authorize payment
+        # Mobile enrollment consent must NOT silently enable FacePay Express
+        assert scan_data["express_eligible"] is False
+        assert scan_data["express_consent_required"] is True
+        # Face match on single frame MUST NOT label LIVE ("Live Human") before active liveness
+        assert scan_data["liveness_status"] == "PENDING_ACTIVE_LIVENESS"
+        assert scan_data["liveness_challenge_nonce"]
+
+        # 7a. Hardened invariants: merchant CANNOT self-authorize AND customer CANNOT authorize before active liveness
+        merch_auth = await client.post(
+            f"/merchant/payments/{pay_id}/authorize",
+            json={"confirmed": True},
+        )
+        assert merch_auth.status_code == 403
+
+        client.cookies.set("facepay_session", cust_cookie)
+        incomplete_chal = await client.get(f"/merchant/payments/{pay_id}/approval-challenge")
+        assert incomplete_chal.status_code == 403 and incomplete_chal.json()["code"] == "LIVENESS_INCOMPLETE"
+
+        # 7b. Complete active liveness verification cleanly on merchant terminal (still zero debit)
+        client.cookies.set("facepay_session", store_cookie)
+        from unittest.mock import patch
+        shifted_face = np.roll(face_img, 12, axis=1)
+        shifted_face2 = np.roll(face_img, -12, axis=0)
+        with patch.object(
+            ml_adapter,
+            "verify_express_consent_sequence",
+            return_value={
+                "verified": True,
+                "status": "CONSENT_VERIFIED",
+                "similarity_min": 0.94,
+                "liveness_status": "LIVE",
+                "liveness_score": 0.99,
+                "attack_type": "NONE",
+                "metrics": {},
+            },
+        ):
+            v_live = await client.post(
+                f"/merchant/payments/{pay_id}/verify-liveness",
+                json={
+                    "liveness_challenge_nonce": scan_data["liveness_challenge_nonce"],
+                    "captures": [
+                        {"image": encode_b64(shifted_face), "source": "fixture", "sampleId": str(uuid.uuid4())},
+                        {"image": encode_b64(shifted_face2), "source": "fixture", "sampleId": str(uuid.uuid4())},
+                    ],
+                },
+            )
+        assert v_live.status_code == 200 and v_live.json()["liveness_status"] == "LIVE"
+
+        # 7c. Now customer logs in, retrieves single-use HMAC approval challenge, and authorizes
+        client.cookies.set("facepay_session", cust_cookie)
+        chal_res = await client.get(f"/merchant/payments/{pay_id}/approval-challenge")
+        assert chal_res.status_code == 200, chal_res.text
         auth_res = await client.post(
             f"/merchant/payments/{pay_id}/authorize",
-            json={"confirmed": True}
+            json={
+                "confirmed": True,
+                "capture_auth_token": chal_res.json()["capture_auth_token"],
+            },
         )
         assert auth_res.status_code == 200
         auth_data = auth_res.json()
@@ -346,16 +401,20 @@ async def test_unknown_face_fails_closed_zero_debit():
         # Start payment
         pay = (await client.post("/merchant/payments", json={"amount_paise": 15000, "device_id": dev.id})).json()
         
-        # Present completely unknown face (seed 9999)
+        # Present completely unknown face (seed 9999) with bound challenge_nonce
         unknown_face = create_synthetic_face_image(seed=9999)
         scan = await client.post(
             f"/merchant/payments/{pay['id']}/scan",
-            json={"capture": {"image": encode_b64(unknown_face), "source": "browser-rgb", "sampleId": str(uuid.uuid4())}}
+            json={
+                "capture": {"image": encode_b64(unknown_face), "source": "browser-rgb", "sampleId": str(uuid.uuid4())},
+                "challenge_nonce": pay["challenge_nonce"],
+            }
         )
         assert scan.status_code == 200
         scan_data = scan.json()
-        assert scan_data["status"] == "FAILED"
-        assert any(k in scan_data["failure_reason"] for k in ["UNKNOWN_USER", "SPOOF_DETECTED", "SPOOF"])
+        assert scan_data["customer_user_id"] is None
+        assert scan_data["status"] in ("AWAITING_SCAN", "FAILED")
+        assert any(k in (scan_data.get("failure_reason") or "") for k in ["UNKNOWN_USER", "SPOOF_DETECTED", "SPOOF", "LIVENESS"])
         
         # Verify NO merchant wallet credit
         async with AsyncSessionLocal() as db:

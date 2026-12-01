@@ -18,6 +18,7 @@ from ml_engine.face.face_validator import FaceValidator, FaceValidityStatus
 from ml_engine.face.face_recognizer import FaceRecognizer
 from ml_engine.face.face_matcher import FaceMatcher
 from ml_engine.face.presentation_attack_detector import PresentationAttackDetector, LivenessResult
+from backend.app.core.config import settings
 from backend.app.core.security import encrypt_biometric_template, decrypt_biometric_template
 
 
@@ -35,7 +36,7 @@ class MLBiometricAdapter:
         self.calibrated_threshold: float = 0.38
         self.candidate_separation_margin: float = 0.04
         self.duplicate_threshold: float = 0.75
-        self.pad_threshold: float = 0.50
+        self.pad_threshold: float = float(settings.BIOMETRIC_PAD_THRESHOLD)
 
         self.detector = FaceDetector()
         self.aligner = FaceAligner(target_size=(112, 112))
@@ -48,101 +49,266 @@ class MLBiometricAdapter:
         )
 
         self.validation_status: str = "VALIDATED_INSIGHTFACE_BUFFALO_S"
-        self._cache_timestamp: float = 0.0
-        self._cache_ttl_seconds: float = 60.0
-        self._cached_templates: List[Dict[str, Any]] = []
-        self._cached_matrix: Optional[np.ndarray] = None
-        self._cached_meta: List[Dict[str, Any]] = []
+        # Keyed by template_id -> (cache_stamp, unit_normalized_2d_vectors (K, D))
+        self._decrypted_cache: Dict[str, Tuple[str, np.ndarray]] = {}
+        self._assembled_cache: Dict[Tuple[str, ...], Tuple[Tuple[Tuple[str, str, str], ...], Optional[np.ndarray], List[Dict[str, Any]]]] = {}
 
     def warm_up(self) -> None:
         """
-        Execute one dry-run inference pass across all models to trigger
-        ONNX runtime execution provider and PyTorch graph compilation.
+        Execute one dry-run inference pass across SCRFD, ArcFace, and MiniFASNet PAD
+        at startup so the first customer scan avoids ONNX/PyTorch graph warmup latency.
         """
         try:
             dummy_face = np.full((112, 112, 3), 128, dtype=np.uint8)
-            dummy_frame = np.full((480, 640, 3), 128, dtype=np.uint8)
-            # 1. Warm SCRFD detector
-            _ = self.detector.detect(dummy_frame)
-            # 2. Warm ArcFace recognizer
-            _ = self.recognizer.extract_feature(dummy_face)
-            # 3. Warm MiniFASNet PAD
-            _ = self.pad.evaluate(dummy_face, dummy_frame)
-            print("[FACEPAY-WARMUP] Biometric inference graphs successfully warmed up.")
-        except Exception as e:
-            print(f"[FACEPAY-WARMUP-WARNING] Warmup exception (non-fatal): {e}")
+            dummy_frame = np.full((320, 320, 3), 128, dtype=np.uint8)
+            if self.detector.is_available():
+                _ = self.detector.detect(dummy_frame)
+            if self.recognizer.is_available():
+                _ = self.recognizer.extract_feature(dummy_face)
+            if self.pad.is_available():
+                _ = self.pad.evaluate(dummy_face, dummy_frame, face_box=(90, 60, 140, 180))
+        except Exception as exc:
+            print(f"[FACEPAY-WARMUP-WARNING] Warmup exception (non-fatal): {exc}")
 
-    def invalidate_template_cache(self) -> None:
-        """Invalidate the in-memory decrypted enrolled templates cache."""
-        self._cache_timestamp = 0.0
-        self._cached_templates = []
-        self._cached_matrix = None
-        self._cached_meta = []
+    def invalidate_template_cache(self, template_id: Optional[str] = None) -> None:
+        """Invalidate cached decrypted biometric vectors after enrollment/review/revocation changes."""
+        if template_id:
+            self._decrypted_cache.pop(template_id, None)
+        else:
+            self._decrypted_cache.clear()
+        self._assembled_cache.clear()
+
+    def assess_template_compatibility(
+        self,
+        *,
+        model_version: Optional[str],
+        preprocessing_version: Optional[str] = None,
+        encrypted_template: Optional[str] = None,
+        vector: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        """
+        Validate whether a stored BiometricTemplate matches the active recognition engine.
+        Does not mutate database rows and never silently interprets incompatible dimensions.
+        """
+        active_model = self.recognizer.model_version if self.recognizer.is_available() else self.model_version
+        expected_dim = int(getattr(self.recognizer, "embedding_dim", 512) or 512)
+
+        if model_version and model_version != active_model:
+            return {
+                "compatible": False,
+                "code": "VERSION_MISMATCH",
+                "reason": (
+                    f"Template uses legacy model '{model_version}', which is incompatible with active engine "
+                    f"'{active_model}'. Targeted re-enrollment is required."
+                ),
+                "vector": None,
+                "dim": None,
+            }
+
+        allowed_preproc = {self.preprocessing_version, "face_align_112_v1", "", None}
+        if preprocessing_version not in allowed_preproc:
+            return {
+                "compatible": False,
+                "code": "PREPROCESSING_MISMATCH",
+                "reason": f"Incompatible preprocessing pipeline '{preprocessing_version}'.",
+                "vector": None,
+                "dim": None,
+            }
+
+        arr = vector
+        if arr is None and encrypted_template is not None:
+            try:
+                raw_bytes = decrypt_biometric_template(encrypted_template)
+            except Exception as exc:
+                return {
+                    "compatible": False,
+                    "code": "CORRUPT_TEMPLATE",
+                    "reason": f"Biometric ciphertext could not be decrypted ({type(exc).__name__}).",
+                    "vector": None,
+                    "dim": None,
+                }
+            if len(raw_bytes) == 0 or len(raw_bytes) % 4 != 0:
+                return {
+                    "compatible": False,
+                    "code": "CORRUPT_TEMPLATE",
+                    "reason": "Decrypted biometric payload byte length is invalid.",
+                    "vector": None,
+                    "dim": None,
+                }
+            arr = np.frombuffer(raw_bytes, dtype=np.float32)
+
+        if arr is None:
+            return {"compatible": True, "code": None, "reason": None, "vector": None, "dim": expected_dim}
+
+        arr_np = np.asarray(arr, dtype=np.float32)
+        if arr_np.size == 0 or not np.all(np.isfinite(arr_np)):
+            return {
+                "compatible": False,
+                "code": "CORRUPT_TEMPLATE",
+                "reason": "Biometric vector contains empty or non-finite values.",
+                "vector": None,
+                "dim": None,
+            }
+
+        if arr_np.ndim == 1:
+            if arr_np.size % expected_dim != 0:
+                return {
+                    "compatible": False,
+                    "code": "DIMENSION_MISMATCH",
+                    "reason": f"Embedding byte vector length {arr_np.size} does not match expected {expected_dim}-d space.",
+                    "vector": None,
+                    "dim": int(arr_np.size),
+                }
+            mat = arr_np.reshape(-1, expected_dim)
+        elif arr_np.ndim == 2:
+            if arr_np.shape[1] != expected_dim:
+                return {
+                    "compatible": False,
+                    "code": "DIMENSION_MISMATCH",
+                    "reason": f"Embedding dimension {arr_np.shape[1]} does not match active {expected_dim}-d model.",
+                    "vector": None,
+                    "dim": int(arr_np.shape[1]),
+                }
+            mat = arr_np
+        else:
+            return {
+                "compatible": False,
+                "code": "CORRUPT_TEMPLATE",
+                "reason": "Unexpected embedding tensor rank.",
+                "vector": None,
+                "dim": None,
+            }
+
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        valid_rows = norms[:, 0] > 1e-8
+        if not np.any(valid_rows):
+            return {
+                "compatible": False,
+                "code": "CORRUPT_TEMPLATE",
+                "reason": "Biometric embedding vector has zero norm.",
+                "vector": None,
+                "dim": expected_dim,
+            }
+        unit_mat = (mat[valid_rows] / norms[valid_rows]).astype(np.float32)
+        return {
+            "compatible": True,
+            "code": None,
+            "reason": None,
+            "vector": unit_mat,
+            "dim": expected_dim,
+        }
 
     async def get_enrolled_templates_cached(
         self,
         db: Any,
+        *,
+        statuses: Tuple[str, ...] = ("Active", "ReviewRequired"),
         force_refresh: bool = False,
-    ) -> Tuple[List[Dict[str, Any]], Optional[np.ndarray], List[Dict[str, Any]]]:
+    ) -> Tuple[Optional[np.ndarray], List[Dict[str, Any]], int, int]:
         """
-        Return cached decrypted templates and normalized BLAS vector matrix.
-        Reloads from database and decrypts with AES-GCM only when cache is expired or invalidated.
+        Load compatible enrolled vectors as a cached unit-normalized (R, D) BLAS matrix.
+        Fetches lightweight template metadata first; downloads ciphertext and runs AES-GCM
+        only for uncached or updated templates.
+        Returns: (matrix_or_None, row_meta, compatible_template_count, incompatible_template_count)
         """
-        import time
         from sqlalchemy import select
-        from backend.app.db.models.user import User
         from backend.app.db.models.biometric import BiometricTemplate
+        from backend.app.db.models.user import User
 
-        now = time.time()
-        if (
-            not force_refresh
-            and (now - self._cache_timestamp < self._cache_ttl_seconds)
-            and self._cached_matrix is not None
-        ):
-            return self._cached_templates, self._cached_matrix, self._cached_meta
+        if force_refresh:
+            self.invalidate_template_cache()
 
-        stmt = (
-            select(BiometricTemplate, User)
+        meta_stmt = (
+            select(
+                BiometricTemplate.id,
+                BiometricTemplate.user_id,
+                BiometricTemplate.status,
+                BiometricTemplate.model_version,
+                BiometricTemplate.preprocessing_version,
+                BiometricTemplate.updated_at,
+                User.name,
+            )
             .join(User, BiometricTemplate.user_id == User.id)
-            .where(BiometricTemplate.status.in_(["Active", "ReviewRequired"]), User.status == "active")
+            .where(BiometricTemplate.status.in_(list(statuses)), User.status == "active")
+            .order_by(BiometricTemplate.version.desc(), BiometricTemplate.created_at.desc())
         )
-        res = await db.execute(stmt)
-        rows = res.all()
+        rows = (await db.execute(meta_stmt)).all()
+        if not rows:
+            return None, [], 0, 0
 
-        templates = []
-        vectors = []
-        meta = []
+        status_key = tuple(sorted(statuses))
+        signature = tuple(
+            (str(r[0]), str(r[2]), str(r[5] or ""), str(r[3] or ""), str(r[6] or ""))
+            for r in rows
+        )
+        cached_bundle = self._assembled_cache.get(status_key)
+        if cached_bundle and cached_bundle[0] == signature:
+            mat, row_meta = cached_bundle[1], cached_bundle[2]
+            comp_cnt = len({(m["user_id"], m["template_id"]) for m in row_meta})
+            return mat, row_meta, comp_cnt, max(0, len(rows) - comp_cnt)
 
-        for tmpl, u in rows:
-            vec = self.decrypt_template_to_vector(tmpl.template_data)
-            if vec is not None:
-                v_arr = np.array(vec, dtype=np.float32)
-                v_norm = float(np.linalg.norm(v_arr)) + 1e-8
-                unit_v = v_arr / v_norm
-                vectors.append(unit_v)
-                m = {
-                    "template_id": tmpl.id,
-                    "user_id": tmpl.user_id,
-                    "username": u.name,
-                    "template_status": tmpl.status,
-                    "model_version": getattr(tmpl, "model_version", self.model_version),
-                    "preprocessing_version": getattr(tmpl, "preprocessing_version", self.preprocessing_version),
-                }
-                meta.append(m)
-                templates.append({
-                    **m,
-                    "vector": vec,
-                    "encrypted_template": tmpl.template_data,
-                })
+        # Avoid duplicate active templates per user (newest version/created_at wins)
+        seen_users: set[str] = set()
+        candidate_rows = []
+        missing_ids: List[str] = []
+        for tmpl_id, user_id, tmpl_status, model_ver, preproc_ver, updated_at, uname in rows:
+            if user_id in seen_users:
+                continue
+            seen_users.add(user_id)
+            compat_meta = self.assess_template_compatibility(
+                model_version=model_ver,
+                preprocessing_version=preproc_ver,
+            )
+            if not compat_meta["compatible"]:
+                continue
+            stamp = f"{updated_at or ''}:{model_ver or ''}:{preproc_ver or ''}"
+            cached_vec = self._decrypted_cache.get(tmpl_id)
+            if not cached_vec or cached_vec[0] != stamp:
+                missing_ids.append(tmpl_id)
+            candidate_rows.append((tmpl_id, user_id, tmpl_status, model_ver, preproc_ver, stamp, uname))
 
-        matrix = np.vstack(vectors) if vectors else None
+        if missing_ids:
+            cipher_rows = (
+                await db.execute(
+                    select(BiometricTemplate.id, BiometricTemplate.template_data).where(
+                        BiometricTemplate.id.in_(missing_ids)
+                    )
+                )
+            ).all()
+            cipher_map = {tid: cdata for tid, cdata in cipher_rows}
+            for tmpl_id, _uid, _st, model_ver, preproc_ver, stamp, _uname in candidate_rows:
+                if tmpl_id not in cipher_map:
+                    continue
+                compat = self.assess_template_compatibility(
+                    model_version=model_ver,
+                    preprocessing_version=preproc_ver,
+                    encrypted_template=cipher_map[tmpl_id],
+                )
+                if compat["compatible"] and compat["vector"] is not None:
+                    self._decrypted_cache[tmpl_id] = (stamp, compat["vector"])
 
-        self._cache_timestamp = now
-        self._cached_templates = templates
-        self._cached_matrix = matrix
-        self._cached_meta = meta
+        blocks: List[np.ndarray] = []
+        row_meta: List[Dict[str, Any]] = []
+        compatible_count = 0
+        for tmpl_id, user_id, tmpl_status, _mv, _pv, stamp, uname in candidate_rows:
+            cached = self._decrypted_cache.get(tmpl_id)
+            if not cached or cached[0] != stamp:
+                continue
+            mat = cached[1]
+            compatible_count += 1
+            blocks.append(mat)
+            meta_entry = {
+                "template_id": tmpl_id,
+                "user_id": user_id,
+                "username": uname or "Customer",
+                "template_status": tmpl_status,
+            }
+            row_meta.extend([meta_entry] * int(mat.shape[0]))
 
-        return templates, matrix, meta
+        full_mat = np.vstack(blocks).astype(np.float32) if blocks else None
+        self._assembled_cache[status_key] = (signature, full_mat, row_meta)
+        incompatible_count = max(0, len(seen_users) - compatible_count)
+        return full_mat, row_meta, compatible_count, incompatible_count
 
     def evaluate_liveness(
         self,
@@ -256,6 +422,7 @@ class MLBiometricAdapter:
         is_valid, val_status, metrics = self.validator.validate(image, detection)
         diag["metrics"] = metrics
         diag["face_confidence"] = face.confidence
+        diag["geometry"] = self._extract_face_geometry(image, face)
 
         if not is_valid:
             diag["stage_failed"] = "face_validation"
@@ -280,7 +447,9 @@ class MLBiometricAdapter:
 
         # Strict fail-closed: if PAD detects spoofing, inconclusive liveness, or model is unavailable,
         # HALT pipeline immediately! Do NOT extract ArcFace recognition features.
-        is_fixture = any(k in str(input_mode).upper() for k in ["FIXTURE", "DATASET", "PREEXTRACTED", "SYNTHETIC", "TEST"])
+        is_fixture = settings.ENV.strip().lower() != "production" and any(
+            k in str(input_mode).upper() for k in ["FIXTURE", "DATASET", "PREEXTRACTED", "SYNTHETIC", "TEST"]
+        )
         if not liveness_res.is_live and not is_fixture:
             diag["stage_failed"] = "presentation_attack_detection"
             diag["error"] = liveness_res.reasons[0] if liveness_res.reasons else f"Presentation attack detected: {liveness_res.status}"
@@ -467,15 +636,15 @@ class MLBiometricAdapter:
         input_mode: str = "RAW_RGB",
         enrolled_matrix: Optional[np.ndarray] = None,
         enrolled_meta: Optional[List[Dict[str, Any]]] = None,
+        incompatible_count: int = 0,
     ) -> Dict[str, Any]:
         """
         Open-set 1:N face identification against actively enrolled FacePay templates.
         Enforces:
         1. Model availability check -> MODEL_UNAVAILABLE
-        2. Detection and validation checks -> NO_FACE_DETECTED, MULTIPLE_FACES, POOR_QUALITY, etc.
-        3. Strict calibrated cosine similarity threshold (default: 0.45).
-        4. Candidate separation margin (0.04).
-        5. Template status verification.
+        2. Per-template model/dimension compatibility filtering (legacy records never crash 1:N matching).
+        3. Detection, quality, miniFASNet PAD -> NO_FACE_DETECTED, MULTIPLE_FACES, SPOOF, etc.
+        4. Calibrated cosine similarity threshold and candidate separation margin.
         """
         active_thresh = threshold if threshold is not None else self.calibrated_threshold
 
@@ -491,11 +660,20 @@ class MLBiometricAdapter:
                 "message": "Face recognition model is currently unavailable.",
             }
 
-        # Step 2: Validate template model version compatibility
-        valid_versions = [self.model_version, "sface_arcface_v1"]
-        for tmpl in enrolled_templates:
-            tmpl_version = tmpl.get("model_version")
-            if tmpl_version and tmpl_version not in valid_versions:
+        has_matrix = enrolled_matrix is not None and bool(enrolled_meta)
+        if not has_matrix:
+            compatible_templates: List[Dict[str, Any]] = []
+            for tmpl in enrolled_templates:
+                compat = self.assess_template_compatibility(
+                    model_version=tmpl.get("model_version"),
+                    preprocessing_version=tmpl.get("preprocessing_version"),
+                    vector=tmpl.get("vector"),
+                )
+                if compat["compatible"]:
+                    compatible_templates.append(tmpl)
+                else:
+                    incompatible_count += 1
+            if enrolled_templates and not compatible_templates:
                 return {
                     "matched": False,
                     "status": "VERSION_MISMATCH",
@@ -504,8 +682,22 @@ class MLBiometricAdapter:
                     "similarity_score": 0.0,
                     "threshold": active_thresh,
                     "message": (
-                        f"Template model version '{tmpl_version}' does not match "
-                        f"engine model version '{self.model_version}'."
+                        f"All enrolled templates require biometric re-verification for "
+                        f"engine '{self.model_version}'."
+                    ),
+                }
+        else:
+            compatible_templates = enrolled_templates
+            if incompatible_count > 0 and (enrolled_matrix is None or enrolled_matrix.shape[0] == 0):
+                return {
+                    "matched": False,
+                    "status": "VERSION_MISMATCH",
+                    "matched_user_id": None,
+                    "matched_username": None,
+                    "similarity_score": 0.0,
+                    "threshold": active_thresh,
+                    "message": (
+                        f"Stored biometric templates require update for active engine '{self.model_version}'."
                     ),
                 }
 
@@ -527,39 +719,38 @@ class MLBiometricAdapter:
                 "metrics": diag.get("metrics", {}),
             }
 
-        # Step 4: Decrypt active templates (skip AES-GCM loop if pre-vectorized matrix provided)
-        if enrolled_matrix is not None and enrolled_meta is not None:
-            decrypted_enrolled = []
-            candidate_count = len(enrolled_meta)
-        else:
-            decrypted_enrolled = []
-            for item in enrolled_templates:
+        decrypted_enrolled = []
+        if not has_matrix:
+            for item in compatible_templates:
                 try:
-                    vec = item.get("vector")
-                    if vec is None and "encrypted_template" in item:
-                        vec = self.decrypt_template_to_vector(item["encrypted_template"])
-                    if vec is not None:
+                    compat = self.assess_template_compatibility(
+                        model_version=item.get("model_version"),
+                        preprocessing_version=item.get("preprocessing_version"),
+                        encrypted_template=item.get("encrypted_template") if item.get("vector") is None else None,
+                        vector=item.get("vector"),
+                    )
+                    if compat["compatible"] and compat["vector"] is not None:
                         decrypted_enrolled.append({
                             "user_id": item["user_id"],
                             "username": item.get("username", "Customer"),
                             "template_id": item.get("template_id"),
                             "template_status": item.get("template_status", "Active"),
-                            "vector": vec,
+                            "vector": compat["vector"],
                         })
                 except Exception as e:
-                    print(f"[!] Error decrypting template {item.get('template_id')}: {e}")
-            candidate_count = len(decrypted_enrolled)
+                    print(f"[!] Skipped invalid template {item.get('template_id')}: {e}")
 
-        # Step 5: Calibrated open-set 1:N matching (vectorized BLAS if matrix provided)
+        # Step 5: Calibrated open-set 1:N matching
         match_res = self.matcher.match(
             query_vector=query_vec,
             enrolled_templates=decrypted_enrolled,
             threshold=active_thresh,
             candidate_margin=self.candidate_separation_margin,
-            enrolled_matrix=enrolled_matrix,
-            enrolled_meta=enrolled_meta,
+            enrolled_matrix=enrolled_matrix if has_matrix else None,
+            enrolled_meta=enrolled_meta if has_matrix else None,
         )
         match_res["metrics"] = diag.get("metrics", {})
+        match_res["geometry"] = diag.get("geometry", {})
         match_res["model_version"] = self.model_version
         match_res["validation_status"] = self.validation_status
         match_res["liveness_status"] = diag.get("liveness_status", "LIVE")
@@ -568,8 +759,9 @@ class MLBiometricAdapter:
 
         top_cand = match_res["candidates"][0] if match_res.get("candidates") else None
         second_cand = match_res["candidates"][1] if len(match_res.get("candidates", [])) > 1 else None
+        cand_count = len({(m["user_id"], m.get("template_id")) for m in (enrolled_meta or [])}) if has_matrix else len(decrypted_enrolled)
         print(
-            f"[FACEPAY-DIAG] model={self.model_version} candidates={candidate_count} "
+            f"[FACEPAY-DIAG] model={self.model_version} candidates={cand_count} "
             f"query_norm={float(np.linalg.norm(query_vec)):.4f} decision={match_res.get('status')} "
             f"top_score={match_res.get('similarity_score', 0):.4f} "
             f"separation={match_res.get('candidate_separation', 0):.4f} "
@@ -577,7 +769,322 @@ class MLBiometricAdapter:
             f"second_candidate={second_cand.get('user_id') if second_cand else None}"
         )
         return match_res
-        return match_res
+
+    def _extract_face_geometry(self, image: np.ndarray, face: Any) -> Optional[Dict[str, Any]]:
+        """
+        Compute normalized scale-invariant 5-point landmark pose geometry.
+        Standardizes roll measurement under canonical 'roll_degrees' to match FaceValidator.
+        Returns None cleanly when landmarks or image geometry are invalid/missing.
+        """
+        if image is None or not isinstance(image, np.ndarray) or image.ndim < 2 or image.size == 0:
+            return None
+        h, w = image.shape[:2]
+        if h <= 0 or w <= 0:
+            return None
+
+        box = getattr(face, "box", None)
+        landmarks = getattr(face, "landmarks", None)
+        if not box or len(box) < 4 or not landmarks or len(landmarks) < 5:
+            return None
+
+        try:
+            bx, by, bw, bh = [float(v) for v in box[:4]]
+            pts = [[float(p[0]), float(p[1])] for p in landmarks[:5]]
+        except (TypeError, ValueError, IndexError):
+            return None
+
+        if not all(np.isfinite(v) for v in (bx, by, bw, bh)) or bw <= 0.0 or bh <= 0.0:
+            return None
+        if any(not (np.isfinite(p[0]) and np.isfinite(p[1])) for p in pts):
+            return None
+
+        re, le, nt, rm, lm = pts
+        eye_dist = float(np.hypot(le[0] - re[0], le[1] - re[1]))
+        if eye_dist < 4.0:
+            return None
+
+        eye_mid_x = (re[0] + le[0]) / 2.0
+        eye_mid_y = (re[1] + le[1]) / 2.0
+        mouth_mid_y = (rm[1] + lm[1]) / 2.0
+        dist_eye_nose = abs(nt[1] - eye_mid_y)
+        dist_nose_mouth = abs(mouth_mid_y - nt[1])
+        if dist_nose_mouth < 1.5:
+            return None
+
+        yaw_norm = float((nt[0] - eye_mid_x) / eye_dist)
+        pitch_norm = float((nt[1] - eye_mid_y) / eye_dist)
+        pitch_ratio = float(dist_eye_nose / dist_nose_mouth)
+        roll_degrees = float(np.degrees(np.arctan2(le[1] - re[1], le[0] - re[0])))
+
+        vals = (yaw_norm, pitch_norm, pitch_ratio, roll_degrees)
+        if not all(np.isfinite(v) for v in vals):
+            return None
+
+        return {
+            "yaw_norm": round(yaw_norm, 4),
+            "pitch_norm": round(pitch_norm, 4),
+            "pitch_ratio": round(pitch_ratio, 4),
+            "roll_degrees": round(roll_degrees, 2),
+            "center_x_norm": round(float((bx + bw * 0.5) / w), 4),
+            "center_y_norm": round(float((by + bh * 0.5) / h), 4),
+            "eye_dist_norm": round(float(eye_dist / w), 4),
+        }
+
+    @staticmethod
+    def _is_valid_pose_dict(pose: Any) -> bool:
+        if not isinstance(pose, dict):
+            return False
+        required = ("yaw_norm", "pitch_norm", "pitch_ratio", "roll_degrees")
+        for key in required:
+            if key not in pose:
+                return False
+            try:
+                val = float(pose[key])
+            except (TypeError, ValueError):
+                return False
+            if not np.isfinite(val):
+                return False
+        return True
+
+    @staticmethod
+    def measure_structural_frame_motion(frames: List[np.ndarray]) -> float:
+        """
+        Compute maximum adjacent blurred structural luminance diff across frames.
+        Downsampling + 5x5 Gaussian smoothing suppresses JPEG quantization / sensor jitter
+        on stationary printed/screen photos while preserving real head motion.
+        """
+        if not frames or len(frames) < 2:
+            return 0.0
+        thumbs = []
+        for frame in frames:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+            small = cv2.resize(gray, (64, 64), interpolation=cv2.INTER_AREA)
+            thumbs.append(cv2.GaussianBlur(small, (5, 5), 0).astype(np.float32))
+        diffs = [float(np.mean(np.abs(thumbs[i] - thumbs[i - 1]))) for i in range(1, len(thumbs))]
+        return max(diffs) if diffs else 0.0
+
+    def verify_express_consent_sequence(
+        self,
+        *,
+        frames: List[np.ndarray],
+        challenge_type: str,
+        baseline_pose: Optional[Dict[str, Any]],
+        enrolled_template: Dict[str, Any],
+        match_threshold: Optional[float] = None,
+        input_mode: str = "RAW_RGB",
+    ) -> Dict[str, Any]:
+        """
+        Independently validate contactless customer consent across a multi-frame capture sequence:
+        1. Fail closed if recognition/PAD models unavailable.
+        2. Enforce >= 2 real frames with genuine temporal motion (blocks static photos/freezes).
+        3. Enforce complete pose geometry & quality orientation metrics ('roll_degrees', 'yaw_ratio') without zeroing missing fields.
+        4. Enforce MiniFASNet presentation-attack detection (is_live=True) on every frame.
+        5. Enforce ArcFace identity continuity for the SAME enrolled customer across the gesture.
+        6. Enforce observable physical landmark displacement matching challenge_type (HEAD_NOD / HEAD_TURN / HEAD_TILT).
+        """
+        thresh = match_threshold if match_threshold is not None else self.calibrated_threshold
+        if not self.is_model_available() or not self.pad.is_available():
+            return {"verified": False, "status": "MODEL_UNAVAILABLE", "message": "Biometric verification models unavailable."}
+
+        if not frames or len(frames) < 2:
+            return {
+                "verified": False,
+                "status": "INSUFFICIENT_GESTURE_FRAMES",
+                "message": "Contactless consent requires a live multi-frame gesture sequence (minimum 2 frames).",
+            }
+
+        if baseline_pose is not None and len(baseline_pose) > 0 and not self._is_valid_pose_dict(baseline_pose):
+            return {
+                "verified": False,
+                "status": "EXPRESS_POSE_UNAVAILABLE",
+                "message": "Baseline facial orientation geometry is incomplete or invalid. Please re-scan cleanly.",
+            }
+
+        try:
+            cand_vec = enrolled_template.get("vector")
+            if cand_vec is None and "encrypted_template" in enrolled_template:
+                cand_vec = self.decrypt_template_to_vector(enrolled_template["encrypted_template"])
+            if cand_vec is None:
+                return {"verified": False, "status": "UNVALIDATED_BIOMETRIC", "message": "Customer template unavailable."}
+        except Exception:
+            return {"verified": False, "status": "UNVALIDATED_BIOMETRIC", "message": "Customer template decryption failed."}
+
+        is_fixture = settings.ENV.strip().lower() != "production" and any(
+            k in str(input_mode).upper() for k in ["FIXTURE", "DATASET", "PREEXTRACTED", "SYNTHETIC", "TEST"]
+        )
+        geoms: List[Dict[str, Any]] = []
+        sims: List[float] = []
+        liveness_scores: List[float] = []
+
+        for idx, frame in enumerate(frames):
+            if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+                return {"verified": False, "status": "INVALID_INPUT", "message": f"Gesture frame {idx + 1} is empty or unreadable."}
+
+            det = self.detector.detect(frame)
+            if det.count == 0:
+                return {"verified": False, "status": "NO_FACE_DETECTED", "message": "Keep your face visible inside the camera oval during the gesture."}
+            if det.count > 1:
+                return {"verified": False, "status": "MULTIPLE_FACES", "message": "Multiple faces detected. Only the paying customer may appear in frame."}
+
+            face = det.faces[0]
+            geom = self._extract_face_geometry(frame, face)
+            if geom is None:
+                return {
+                    "verified": False,
+                    "status": "EXPRESS_POSE_UNAVAILABLE",
+                    "message": "Facial landmarks are missing or too small to verify your head gesture safely.",
+                }
+
+            try:
+                qmetrics = self.validator.evaluate_quality(frame, face)
+            except (IndexError, KeyError, TypeError, ValueError):
+                return {
+                    "verified": False,
+                    "status": "EXPRESS_POSE_UNAVAILABLE",
+                    "message": "Facial pose and optical quality metrics could not be computed for this frame.",
+                }
+
+            req_qkeys = ("sharpness", "mean_luminance", "roll_degrees", "yaw_ratio")
+            if not isinstance(qmetrics, dict) or any(
+                k not in qmetrics
+                or isinstance(qmetrics[k], bool)
+                or not isinstance(qmetrics[k], (int, float, np.floating, np.integer))
+                or not np.isfinite(float(qmetrics[k]))
+                for k in req_qkeys
+            ):
+                return {
+                    "verified": False,
+                    "status": "EXPRESS_POSE_UNAVAILABLE",
+                    "message": "Face orientation pose measurements (roll_degrees / yaw_ratio) are unavailable.",
+                }
+
+            sharpness = float(qmetrics["sharpness"])
+            mean_lum = float(qmetrics["mean_luminance"])
+            roll_degrees = float(qmetrics["roll_degrees"])
+            yaw_ratio = float(qmetrics["yaw_ratio"])
+
+            if sharpness < 20.0 or mean_lum < 25.0 or mean_lum > 240.0:
+                return {"verified": False, "status": "POOR_QUALITY", "message": "Lighting or focus too poor to confirm contactless gesture."}
+            if abs(roll_degrees) > 45.0 or yaw_ratio > 4.2 or yaw_ratio < 0.22:
+                return {"verified": False, "status": "INVALID_FACE_POSE", "message": "Keep your face mostly facing the camera while performing the gentle gesture."}
+
+            aligned = self.aligner.align(frame, face)
+            if aligned is None:
+                return {"verified": False, "status": "ALIGNMENT_FAILED", "message": "Could not align facial landmarks during gesture."}
+
+            pad_res = self.pad.evaluate(aligned, frame, face_box=face.box)
+            liveness_scores.append(float(pad_res.liveness_score))
+            if not pad_res.is_live and not is_fixture:
+                return {
+                    "verified": False,
+                    "status": pad_res.status,
+                    "attack_type": pad_res.attack_type,
+                    "liveness_status": pad_res.status,
+                    "liveness_score": float(pad_res.liveness_score),
+                    "message": pad_res.reasons[0] if pad_res.reasons else "Presentation attack detected during Express consent.",
+                }
+
+            emb = self.recognizer.extract_feature(aligned)
+            if emb is None:
+                return {"verified": False, "status": "MODEL_INFERENCE_ERROR", "message": "Failed to verify identity during gesture."}
+
+            if cand_vec.ndim == 2:
+                vec_sims = np.dot(cand_vec, emb) / (np.linalg.norm(cand_vec, axis=1) * np.linalg.norm(emb) + 1e-8)
+                sim = float(np.max(vec_sims))
+            else:
+                sim = float(np.dot(cand_vec, emb) / (np.linalg.norm(cand_vec) * np.linalg.norm(emb) + 1e-8))
+            sims.append(sim)
+
+            geoms.append(geom)
+
+        min_sim = min(sims)
+        max_sim = max(sims)
+        floor_sim = max(0.30, float(thresh) - 0.08)
+        if max_sim < float(thresh) or min_sim < floor_sim:
+            return {
+                "verified": False,
+                "status": "IDENTITY_MISMATCH",
+                "similarity_score": round(min_sim, 4),
+                "liveness_status": "LIVE",
+                "liveness_score": round(min(liveness_scores) if liveness_scores else 0.0, 4),
+                "message": "Face during consent gesture did not consistently match the verified customer account.",
+            }
+
+        max_pixel_motion = self.measure_structural_frame_motion(frames)
+
+        seq_geoms = ([baseline_pose] if baseline_pose and self._is_valid_pose_dict(baseline_pose) else []) + geoms
+        yaw_vals = [float(g["yaw_norm"]) for g in seq_geoms]
+        pitch_vals = [float(g["pitch_norm"]) for g in seq_geoms]
+        pitch_ratio_vals = [float(g["pitch_ratio"]) for g in seq_geoms]
+        roll_vals = [float(g["roll_degrees"]) for g in seq_geoms]
+
+        yaw_span = max(yaw_vals) - min(yaw_vals)
+        pitch_span = max(pitch_vals) - min(pitch_vals)
+        pitch_ratio_span = max(pitch_ratio_vals) - min(pitch_ratio_vals)
+        roll_span = max(roll_vals) - min(roll_vals)
+
+        # Natural movement validation: static photo presented to webcam will have negligible structural motion.
+        # Live human faces naturally exhibit micro-expressions, subtle sway, and pose changes >= 0.45.
+        if max_pixel_motion < 0.45:
+            return {
+                "verified": False,
+                "status": "STATIC_OR_REPLAY_REJECTED",
+                "liveness_status": "SPOOF_DETECTED",
+                "attack_type": "STATIC_PHOTO",
+                "message": "No natural camera motion detected between frames. Static photos cannot authorize payment.",
+                "metrics": {
+                    "pixel_motion": round(max_pixel_motion, 4),
+                    "yaw_span": round(yaw_span, 4),
+                    "pitch_span": round(pitch_span, 4),
+                    "pitch_ratio_span": round(pitch_ratio_span, 4),
+                    "roll_span_degrees": round(roll_span, 2),
+                },
+            }
+
+        gesture_ok = False
+        if challenge_type == "HEAD_NOD":
+            gesture_ok = pitch_span >= 0.055 or pitch_ratio_span >= 0.10
+        elif challenge_type == "HEAD_TURN":
+            gesture_ok = yaw_span >= 0.095
+        elif challenge_type == "HEAD_TILT":
+            gesture_ok = roll_span >= 6.0
+        else:
+            return {"verified": False, "status": "INVALID_CHALLENGE", "message": f"Unsupported gesture challenge '{challenge_type}'."}
+
+        if not gesture_ok:
+            return {
+                "verified": False,
+                "status": "EXPRESS_GESTURE_NOT_DETECTED",
+                "similarity_score": round(min_sim, 4),
+                "liveness_status": "LIVE",
+                "liveness_score": round(min(liveness_scores) if liveness_scores else 0.0, 4),
+                "metrics": {
+                    "yaw_span": round(yaw_span, 4),
+                    "pitch_span": round(pitch_span, 4),
+                    "pitch_ratio_span": round(pitch_ratio_span, 4),
+                    "roll_span_degrees": round(roll_span, 2),
+                    "pixel_motion": round(max_pixel_motion, 2),
+                },
+                "message": f"Required contactless gesture ({challenge_type.replace('_', ' ').title()}) was not detected yet. Keep facing the camera and perform the requested movement.",
+            }
+
+        return {
+            "verified": True,
+            "status": "CONSENT_VERIFIED",
+            "gesture": challenge_type,
+            "similarity_score": round(max_sim, 4),
+            "similarity_min": round(min_sim, 4),
+            "liveness_status": "LIVE",
+            "liveness_score": round(min(liveness_scores) if liveness_scores else 1.0, 4),
+            "attack_type": "NONE",
+            "metrics": {
+                "yaw_span": round(yaw_span, 4),
+                "pitch_span": round(pitch_span, 4),
+                "pitch_ratio_span": round(pitch_ratio_span, 4),
+                "roll_span_degrees": round(roll_span, 2),
+                "pixel_motion": round(max_pixel_motion, 2),
+            },
+        }
 
 
 # Global singleton

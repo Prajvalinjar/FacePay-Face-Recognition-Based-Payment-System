@@ -13,6 +13,7 @@ import { SoundboxSettingsModal } from "@/components/soundbox/SoundboxSettingsMod
 import { Sidebar, SidebarBackdrop } from "./sidebar";
 import { AppHeader } from "./app-header";
 import { MainContent } from "./main-content";
+import { CustomerPendingApprovals } from "@/features/customer/customer-pending-approvals";
 
 export interface ShellProps {
   role: Role;
@@ -40,20 +41,21 @@ export function Shell({
 
   const isCustomer = role === "user" && Boolean(me) && !mock;
 
-  // Real-time queries for wallet & biometric status
+  // Real-time queries for wallet & biometric status (deduplicated via staleTime and SSE invalidation)
   const sidebarWallet = useQuery({
     queryKey: ["wallet", me?.id],
     queryFn: () => api.wallet(),
     enabled: isCustomer,
-    refetchInterval: 10000,
-    staleTime: 0,
+    refetchInterval: 15000,
+    refetchIntervalInBackground: false,
+    staleTime: 8000,
   });
 
   const sidebarBio = useQuery({
     queryKey: ["biometricStatus", me?.id],
     queryFn: () => api.biometricStatus(),
     enabled: isCustomer,
-    staleTime: 0,
+    staleTime: 8000,
   });
 
   // Handle escape key and body scroll lock for mobile drawer
@@ -132,6 +134,14 @@ export function Shell({
           } else if (evType === "CUSTOMER_RECOGNIZED") {
             if (role === "store") {
               handleCustomerRecognizedEvent(evData, me?.id);
+            }
+          } else if (evType === "PAYMENT_APPROVAL_REQUESTED") {
+            if (relevantCustomer) {
+              void cache.invalidateQueries({ queryKey: ["pendingApprovals"] });
+            }
+          } else if (evType === "BIOMETRIC_REVIEW_UPDATED") {
+            if (relevantCustomer) {
+              void cache.invalidateQueries({ queryKey: ["biometricStatus"] });
             }
           } else if (evType === "WALLET_UPDATED") {
             if (relevantCustomer) {
@@ -228,7 +238,10 @@ export function Shell({
         />
 
         {/* Main Section */}
-        <MainContent error={error}>{children}</MainContent>
+        <MainContent error={error}>
+          {isCustomer && <CustomerPendingApprovals me={me} />}
+          {children}
+        </MainContent>
 
         {/* Mobile Quick Navigation Bar (Customer Portal) */}
         {role === "user" && (

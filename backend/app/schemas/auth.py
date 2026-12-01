@@ -34,6 +34,8 @@ class PersonResponse(BaseModel):
     identity_verification_level: str = "seed_verified"
     privacy_notice_accepted: bool = True
     payment_eligible: bool = True
+    express_checkout_enabled: bool = True
+    express_max_amount_paise: int = 200000
     has_active_biometric: bool = False
     biometric_status: Optional[str] = None
     biometric_canonical_status: Optional[str] = "NOT_ENROLLED"
@@ -64,11 +66,14 @@ class SendVerificationRequest(BaseModel):
 
 
 class SendVerificationResponse(BaseModel):
-    sent: bool = True
+    sent: bool
     channel: Literal["email", "phone"]
     destination_masked: str
     expires_in_seconds: int = 600
     dev_otp_preview: Optional[str] = None
+    # Human-readable delivery failure message (populated when sent=False).
+    # Never contains the OTP value.
+    error_message: Optional[str] = None
 
 
 class VerifyContactRequest(BaseModel):

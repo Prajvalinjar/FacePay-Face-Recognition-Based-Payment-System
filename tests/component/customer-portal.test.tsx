@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { nav } from "@/components/layout/navigation";
 import { Shell } from "@/components/layout/shell";
+import { PaymentAudioProvider } from "@/context/payment-audio-context";
 import { CustomerOverview } from "@/features/customer/customer-overview";
 import { WalletFeature } from "@/features/wallet/wallet";
 import { BiometricIdFeature } from "@/features/customer/biometric-id";
@@ -22,7 +23,11 @@ function renderWithQuery(ui: React.ReactNode) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
-  return render(<QueryClientProvider client={client}>{ui}</QueryClientProvider>);
+  return render(
+    <QueryClientProvider client={client}>
+      <PaymentAudioProvider>{ui}</PaymentAudioProvider>
+    </QueryClientProvider>
+  );
 }
 
 afterEach(() => {
@@ -227,7 +232,7 @@ describe("Customer portal bugfixes & cleanup", () => {
     });
     expect(document.body.textContent).not.toContain("Verified Citizen");
     expect(document.body.textContent).toContain("NOT-ENROLLED");
-    expect(document.body.textContent).toContain("Not Eligible");
+    expect(document.body.textContent).toContain("Not Enrolled");
   });
 
   it("displays polished FacePay Checkout with UPI selected automatically, neutral UPI apps/ID/QR, collapsible Developer Test Scenarios, Success & Receipt (Tests 1-5)", async () => {

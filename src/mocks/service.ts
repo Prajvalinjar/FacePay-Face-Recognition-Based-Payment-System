@@ -618,6 +618,61 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
       },
     };
   }
+  if (route === "GET wallet/pending-approvals") {
+    guard(a, ["user"]);
+    return { data: [] };
+  }
+  if (route === "GET merchant/pos/catalog") {
+    guard(a, ["store", "admin"]);
+    return {
+      data: [
+        { sku: "DM-101", name: "Everyday Rice", subtitle: "5 kg bag", category: "Groceries", price_paise: 32000, symbol: "🌾" },
+        { sku: "DM-102", name: "Sunflower Oil", subtitle: "1 litre", category: "Groceries", price_paise: 15000, symbol: "🫗" },
+        { sku: "DM-103", name: "Tea Biscuits", subtitle: "Family pack", category: "Groceries", price_paise: 3000, symbol: "🍪" },
+      ],
+    };
+  }
+  if (route === "GET merchant/pos/invoices") {
+    guard(a, ["store", "admin"]);
+    return { data: [] };
+  }
+  if (route === "POST merchant/pos/invoices") {
+    guard(a, ["store", "admin"]);
+    const invId = "INV-" + crypto.randomUUID().slice(0, 8).toUpperCase();
+    const sessId = "PAY-" + crypto.randomUUID().slice(0, 8).toUpperCase();
+    return {
+      data: {
+        invoice: {
+          id: invId,
+          invoice_reference: "DM-MOCK-001",
+          store_id: "STR-101",
+          store_name: "Central Market",
+          device_id: "DEV-101",
+          merchant_user_id: a.id,
+          payment_session_id: sessId,
+          status: "CHECKOUT_ACTIVE",
+          currency: "INR",
+          subtotal_paise: 25000,
+          total_paise: 25000,
+          total_rupees: 250.0,
+          line_items: [],
+          created_at: stamp(),
+        },
+        payment_session: {
+          id: sessId,
+          store_id: "STR-101",
+          device_id: "DEV-101",
+          merchant_user_id: a.id,
+          amount_paise: 25000,
+          amount_rupees: 250.0,
+          status: "AWAITING_SCAN",
+          pos_invoice_id: invId,
+          expires_at: new Date(Date.now() + 120000).toISOString(),
+          created_at: stamp(),
+        },
+      },
+    };
+  }
   if (route === "POST merchant/payments") {
     guard(a, ["store", "admin"]);
     const v = z.object({ amount_paise: z.number().positive(), device_id: z.string() }).parse(body);
@@ -694,6 +749,7 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
       data: {
         id: sessId,
         store_id: "STR-101",
+        store_name: "DemoMart POS",
         device_id: "DEV-101",
         merchant_user_id: a.id,
         customer_user_id: member.id,
@@ -701,39 +757,110 @@ async function dispatch(s: State, call: Call): Promise<Reply> {
         amount_paise: 25000,
         amount_rupees: 250.0,
         status: "AWAITING_AUTHORIZATION",
+        express_eligible: true,
+        express_consent_required: false,
+        express_challenge_type: "HEAD_NOD",
+        express_challenge_prompt: "Nod your head gently down once to confirm this payment",
+        express_challenge_nonce: "MOCK-EXPRESS-" + crypto.randomUUID().slice(0, 12),
+        express_max_amount_paise: 200000,
         execution_mode: "mock_simulated",
         expires_at: new Date(Date.now() + 120000).toISOString(),
         created_at: stamp(),
       },
     };
   }
-  if (path.startsWith("merchant/payments/") && path.endsWith("/authorize")) {
-    guard(a, ["store", "admin", "user"]);
+  if (path.startsWith("merchant/payments/") && path.endsWith("/express-consent")) {
+    guard(a, ["store", "admin"]);
+    const sessId = path.split("/")[2];
+    const member = s.records.users.find((u) => u.status === "Active") || a;
+    return {
+      data: {
+        id: sessId,
+        store_id: "STR-101",
+        store_name: "DemoMart POS",
+        device_id: "DEV-101",
+        merchant_user_id: a.id,
+        customer_user_id: member.id,
+        customer_name: member.name,
+        amount_paise: 25000,
+        amount_rupees: 250.0,
+        status: "AWAITING_AUTHORIZATION",
+        express_eligible: true,
+        express_consent_required: false,
+        express_challenge_type: "HEAD_NOD",
+        express_challenge_prompt: "Nod your head gently down once to confirm this payment",
+        express_challenge_nonce: "MOCK-EXPRESS-" + crypto.randomUUID().slice(0, 12),
+        express_max_amount_paise: 200000,
+        expires_at: new Date(Date.now() + 120000).toISOString(),
+        created_at: stamp(),
+      },
+    };
+  }
+  if (path.startsWith("merchant/payments/") && (path.endsWith("/authorize") || path.endsWith("/express-authorize"))) {
+    if (path.endsWith("/authorize")) {
+      guard(a, ["user"]);
+    } else {
+      guard(a, ["store", "admin"]);
+    }
     const sessId = path.split("/")[2];
     const receiptNum = "RCP-" + new Date().toISOString().slice(0, 10).replace(/-/g, "") + "-001";
     const customerId =
-      ((body as Record<string, unknown> | undefined)?.customer_user_id as string) || "USR-01";
-    const member = s.records.users.find((u) => u.id === customerId);
+      ((body as Record<string, unknown> | undefined)?.customer_user_id as string) || a.id;
+    const member = s.records.users.find((u) => u.id === customerId) || a;
+    return {
+      data: {
+        id: sessId,
+        store_id: "STR-101",
+        device_id: "DEV-101",
+        merchant_user_id: "USR-02",
+        customer_user_id: member.id,
+        customer_name: member.name,
+        amount_paise: 25000,
+        amount_rupees: 250.0,
+        status: "SUCCEEDED",
+        updated_customer_balance_paise: 75000,
+        updated_customer_balance_rupees: 750.0,
+        updated_merchant_balance_paise: 25000,
+        updated_merchant_balance_rupees: 250.0,
+        receipt: {
+          id: "RCP-" + crypto.randomUUID().slice(0, 8).toUpperCase(),
+          receipt_number: receiptNum,
+          merchant_name: "Central Market",
+          customer_name: member.name,
+          amount_paise: 25000,
+          amount_rupees: 250.0,
+          timestamp: stamp(),
+        },
+        expires_at: new Date(Date.now() + 120000).toISOString(),
+        created_at: stamp(),
+      },
+    };
+  }
+  if (path === "biometrics/express-preferences" && call.method === "PATCH") {
+    guard(a, ["user"]);
+    const rec = (body as { enabled?: boolean; max_amount_paise?: number } | undefined) || {};
+    return {
+      data: {
+        express_checkout_enabled: Boolean(rec.enabled),
+        express_max_amount_paise: rec.max_amount_paise ?? 200000,
+        express_system_cap_paise: 200000,
+        message: Boolean(rec.enabled) ? "FacePay Express enabled." : "FacePay Express disabled.",
+      },
+    };
+  }
+  if (path.startsWith("merchant/payments/") && path.endsWith("/cancel")) {
+    guard(a, ["store", "admin"]);
+    const sessId = path.split("/")[2];
     return {
       data: {
         id: sessId,
         store_id: "STR-101",
         device_id: "DEV-101",
         merchant_user_id: a.id,
-        customer_user_id: member?.id || "USR-01",
-        customer_name: member?.name || "Enrolled Customer",
         amount_paise: 25000,
         amount_rupees: 250.0,
-        status: "SUCCEEDED",
-        receipt: {
-          id: "RCP-" + crypto.randomUUID().slice(0, 8).toUpperCase(),
-          receipt_number: receiptNum,
-          merchant_name: "Central Market",
-          customer_name: member?.name || "Enrolled Customer",
-          amount_paise: 25000,
-          amount_rupees: 250.0,
-          timestamp: stamp(),
-        },
+        status: "CANCELLED",
+        failure_reason: "Checkout session cancelled before authorization",
         expires_at: new Date(Date.now() + 120000).toISOString(),
         created_at: stamp(),
       },

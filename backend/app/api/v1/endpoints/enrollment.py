@@ -19,7 +19,7 @@ from backend.app.db.models.user import User
 from backend.app.db.models.biometric import (
     Enrollment, BiometricTemplate, BiometricSample, BiometricConsentRecord,
 )
-from backend.app.db.models.store import Device
+from backend.app.db.models.store import Device, Store
 from backend.app.db.models.audit import AuditLog
 from backend.app.schemas.biometric import (
     Job, EnrollmentStartRequest, EnrollmentCaptureRequest, ScannerItem, Capture
@@ -117,7 +117,16 @@ async def resolve_biometric_state(user: User, db: AsyncSession) -> Dict[str, Any
             lifecycle_state = "REVOKED"
         elif tmpl.status == "Active":
             ret_exp = _ensure_utc(tmpl.retention_expires_at)
-            if ret_exp and ret_exp < now:
+            compat = ml_adapter.assess_template_compatibility(
+                model_version=getattr(tmpl, "model_version", None),
+                preprocessing_version=getattr(tmpl, "preprocessing_version", None),
+                encrypted_template=tmpl.template_data if len(tmpl.template_data or "") >= 32 else None,
+            )
+            if not compat["compatible"]:
+                canonical = "RE_ENROLLMENT_REQUIRED"
+                raw_status = "ReEnrollmentRequired"
+                lifecycle_state = "REJECTED"
+            elif ret_exp and ret_exp < now:
                 canonical = "RE_ENROLLMENT_REQUIRED"
                 raw_status = "ReEnrollmentRequired"
                 lifecycle_state = "REJECTED"
@@ -172,8 +181,15 @@ async def list_scanners(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """List available scanners for capture stations."""
-    result = await db.execute(select(Device).where(Device.status == "Active"))
+    """List available active scanners scoped to the merchant's owned active stores when role='store'."""
+    stmt = (
+        select(Device)
+        .join(Store, Device.store_id == Store.id)
+        .where(Device.status == "Active", Store.status == "Active")
+    )
+    if current_user.role == "store":
+        stmt = stmt.where(Store.owner_id == current_user.id)
+    result = await db.execute(stmt)
     devices = result.scalars().all()
 
     seen_ids = set()
@@ -556,16 +572,22 @@ async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: A
 
     rep_matrix, consistent_count = ml_adapter.select_representative_embeddings(frames)
 
-    # Cross-account duplicate check (isolated per-user; decrypts each stored template at most once)
+    # Cross-account duplicate check (skips incompatible/corrupted legacy records cleanly)
     other_tmpls_res = await db.execute(
         select(BiometricTemplate)
         .where(
             BiometricTemplate.status.in_(["Active", "ReviewRequired"]),
-            BiometricTemplate.user_id != current_user.id
+            BiometricTemplate.user_id != current_user.id,
         )
     )
     other_templates = [
-        {"user_id": t.user_id, "template_id": t.id, "encrypted_template": t.template_data}
+        {
+            "user_id": t.user_id,
+            "template_id": t.id,
+            "encrypted_template": t.template_data,
+            "model_version": t.model_version,
+            "preprocessing_version": t.preprocessing_version,
+        }
         for t in other_tmpls_res.scalars().all()
     ]
 
@@ -578,15 +600,16 @@ async def _finalize_enrollment(enrollment: Enrollment, current_user: User, db: A
         cand_primary = rep_matrix[0] if rep_matrix.ndim == 2 else rep_matrix
         cand_norm = float(np.linalg.norm(cand_primary)) + 1e-8
         for item in other_templates:
-            try:
-                cand_vec = ml_adapter.decrypt_template_to_vector(item["encrypted_template"])
-            except Exception:
+            compat = ml_adapter.assess_template_compatibility(
+                model_version=item.get("model_version"),
+                preprocessing_version=item.get("preprocessing_version"),
+                encrypted_template=item["encrypted_template"],
+            )
+            if not compat["compatible"] or compat["vector"] is None:
                 continue
-            if cand_vec.ndim == 2:
-                sims = np.dot(cand_vec, cand_primary) / (np.linalg.norm(cand_vec, axis=1) * cand_norm + 1e-8)
-                sim = float(np.max(sims))
-            else:
-                sim = float(np.dot(cand_primary, cand_vec) / (cand_norm * float(np.linalg.norm(cand_vec)) + 1e-8))
+            cand_vec = compat["vector"]
+            sims = np.dot(cand_vec, cand_primary) / (np.linalg.norm(cand_vec, axis=1) * cand_norm + 1e-8)
+            sim = float(np.max(sims))
             if best_dup is None or sim > best_dup["similarity"]:
                 best_dup = {
                     "matched_user_id": item["user_id"],
@@ -1118,12 +1141,127 @@ async def get_my_biometric_status(
         "retention_expires_at": tmpl.retention_expires_at.isoformat() if (tmpl and tmpl.retention_expires_at) else None,
         "created_at": tmpl.created_at.isoformat() if tmpl else None,
         "payment_eligible": bool(current_user.payment_eligible) and state["canonical_status"] == "ACTIVE",
+        "express_checkout_enabled": bool(getattr(current_user, "express_checkout_enabled", False)) and settings.is_express_checkout_enabled(),
+        "express_max_amount_paise": min(
+            settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE,
+            int(getattr(current_user, "express_max_amount_paise", settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE) or settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE),
+        ),
+        "express_system_enabled": settings.is_express_checkout_enabled(),
+        "express_system_cap_paise": settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE,
         "identity_verified": bool(current_user.identity_verified),
         "identity_verification_level": current_user.identity_verification_level,
         "email_verified": bool(current_user.email_verified),
         "phone_verified": bool(current_user.phone_verified),
         "privacy_notice_accepted": bool(current_user.privacy_notice_accepted_at or current_user.identity_verification_level == "seed_verified"),
         "privacy_notice_version": current_user.privacy_notice_version,
+    }
+
+
+class ExpressPreferencesRequest(BaseModel):
+    enabled: bool
+    max_amount_paise: Optional[int] = None
+
+
+@router.patch("/biometrics/express-preferences")
+async def update_express_preferences(
+    req: ExpressPreferencesRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Allow an authenticated customer with an active eligible face identity to explicitly
+    opt into (or out of) FacePay Express mobile-free contactless checkout up to the capped limit.
+    """
+    if current_user.role != "user":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "CUSTOMER_ONLY", "message": "Only customer accounts can opt into FacePay Express."},
+        )
+
+    if req.enabled:
+        if not settings.is_express_checkout_enabled():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "EXPRESS_DISABLED",
+                    "message": "FacePay Express is restricted to demo/simulated wallet environments and is disabled here.",
+                },
+            )
+        state = await resolve_biometric_state(current_user, db)
+        if current_user.status != "active" or not bool(current_user.payment_eligible) or state["canonical_status"] != "ACTIVE":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "BIOMETRIC_PAYMENT_NOT_ELIGIBLE",
+                    "message": "FacePay Express requires an active verified face enrollment and payment-eligible account.",
+                },
+            )
+
+    cap = settings.FACEPAY_EXPRESS_MAX_AMOUNT_PAISE
+    next_limit = int(req.max_amount_paise if req.max_amount_paise is not None else (getattr(current_user, "express_max_amount_paise", cap) or cap))
+    if next_limit < 100 or next_limit > cap:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "EXPRESS_LIMIT_INVALID",
+                "message": f"Express transaction cap must be between ₹1.00 and ₹{cap / 100.0:.2f}.",
+            },
+        )
+
+    now = datetime.now(timezone.utc)
+    client_ip = request.client.host if request.client else "unknown"
+    ip_hash = hashlib.sha256(f"{settings.SECRET_KEY}:{client_ip}".encode("utf-8")).hexdigest()
+    ua = (request.headers.get("user-agent") or "")[:255]
+
+    current_user.express_checkout_enabled = bool(req.enabled)
+    current_user.express_max_amount_paise = next_limit
+    if req.enabled:
+        db.add(
+            BiometricConsentRecord(
+                user_id=current_user.id,
+                consent_given=True,
+                consent_version="facepay_express_v1.0",
+                privacy_notice_version=current_user.privacy_notice_version or "facepay_privacy_v1.0",
+                purpose="facepay_express_opt_in",
+                client_channel="user_preferences",
+                ip_hash=ip_hash,
+                user_agent=ua,
+                accepted_at=now,
+            )
+        )
+    else:
+        await db.execute(
+            update(BiometricConsentRecord)
+            .where(
+                BiometricConsentRecord.user_id == current_user.id,
+                BiometricConsentRecord.purpose.in_(("pos_kiosk_express_consent", "facepay_express_opt_in")),
+                BiometricConsentRecord.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
+    db.add(
+        AuditLog(
+            actor_id=current_user.id,
+            action="user.express_preference_updated",
+            resource_type="user",
+            resource_id=current_user.id,
+            details={
+                "express_checkout_enabled": current_user.express_checkout_enabled,
+                "express_max_amount_paise": current_user.express_max_amount_paise,
+            },
+        )
+    )
+    await db.commit()
+    return {
+        "express_checkout_enabled": current_user.express_checkout_enabled and settings.is_express_checkout_enabled(),
+        "express_max_amount_paise": current_user.express_max_amount_paise,
+        "express_system_cap_paise": cap,
+        "message": (
+            f"FacePay Express enabled up to ₹{next_limit / 100.0:.2f} (gesture confirmation required on terminal)."
+            if current_user.express_checkout_enabled
+            else "FacePay Express disabled. Mobile approval will be required for retail checkouts."
+        ),
     }
 
 
@@ -1142,6 +1280,7 @@ async def delete_my_biometric_data(
         .values(revoked_at=now)
     )
     current_user.payment_eligible = False
+    current_user.express_checkout_enabled = False
 
     db.add(AuditLog(
         actor_id=current_user.id,

@@ -43,7 +43,14 @@ export function OnboardingGate({
   const sendOtp = useMutation({
     mutationFn: () => api.sendVerification(channel),
     onSuccess: (res) => {
-      setOtpSentInfo({ destination: res.destination_masked, preview: res.dev_otp_preview });
+      if (res.sent) {
+        setOtpSentInfo({ destination: res.destination_masked, preview: res.dev_otp_preview });
+      } else {
+        // Delivery failed — backend returned sent=false with an error_message.
+        // Preserve any previously sent code info so the user can still enter an
+        // existing valid code, while surfacing the delivery error banner.
+        setOtpSentInfo((prev) => prev ?? null);
+      }
     },
   });
 
@@ -158,12 +165,38 @@ export function OnboardingGate({
               }}
             >
               <option value="email">Email ({person.email})</option>
-              {person.phone && <option value="phone">Phone SMS ({person.phone})</option>}
+              {person.phone && (
+                <option value="phone" disabled>
+                  Phone SMS ({person.phone}) — unavailable
+                </option>
+              )}
             </select>
+            {channel === "phone" && (
+              <span style={{ fontSize: "0.78rem", color: "#b45309", marginTop: "0.3rem", display: "block" }}>
+                SMS delivery is not yet available. Please use the Email channel.
+              </span>
+            )}
           </label>
 
+          {/* Delivery failure banner (sent=false from backend) */}
+          {sendOtp.data && !sendOtp.data.sent && (
+            <div
+              style={{
+                padding: "0.75rem 1rem",
+                borderRadius: "0.5rem",
+                background: "#fef2f2",
+                border: "1px solid #fca5a5",
+                color: "#b91c1c",
+                fontSize: "0.84rem",
+              }}
+            >
+              <strong>Could not send verification code.</strong>{" "}
+              {sendOtp.data.error_message || "Email delivery failed. Please try again."}
+            </div>
+          )}
+
           {!otpSentInfo ? (
-            <Button onClick={() => sendOtp.mutate()} disabled={sendOtp.isPending}>
+            <Button onClick={() => sendOtp.mutate()} disabled={sendOtp.isPending || channel === "phone"}>
               <Smartphone size={16} />
               {sendOtp.isPending ? "Sending code…" : "Send 6-digit verification code"}
             </Button>

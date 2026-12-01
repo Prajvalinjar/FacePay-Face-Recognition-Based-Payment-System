@@ -76,8 +76,8 @@ async def bootstrap_initial_admin_if_configured(db: Optional[AsyncSession] = Non
             return {"status": "skipped", "reason": "email_already_exists"}
 
         uid = str(uuid.uuid4())
-        session.add(
-            User(
+        try:
+            user = User(
                 id=uid,
                 name=name,
                 email=email,
@@ -92,17 +92,27 @@ async def bootstrap_initial_admin_if_configured(db: Optional[AsyncSession] = Non
                 identity_verification_level="operator_bootstrapped",
                 payment_eligible=False,
             )
-        )
-        session.add(
-            AuditLog(
-                actor_id=uid,
-                action="admin.bootstrap_created",
-                resource_type="user",
-                resource_id=uid,
-                details={"role": "admin", "source": "operator_env_bootstrap"},
+            session.add(user)
+            # Flush the User INSERT first so the FK on audit_logs.actor_id is
+            # satisfied when the AuditLog row is emitted — both rows remain
+            # inside the same open transaction and are committed atomically.
+            await session.flush()
+
+            session.add(
+                AuditLog(
+                    actor_id=uid,
+                    action="admin.bootstrap_created",
+                    resource_type="user",
+                    resource_id=uid,
+                    details={"role": "admin", "source": "operator_env_bootstrap"},
+                )
             )
-        )
-        await session.commit()
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            logger.exception("Admin bootstrap failed; transaction rolled back cleanly.")
+            raise
+
         logger.info("Admin bootstrap completed for initial operator account user_id=%s. Remove FACEPAY_BOOTSTRAP_ADMIN_* env vars now.", uid)
         return {"status": "created", "user_id": uid}
 

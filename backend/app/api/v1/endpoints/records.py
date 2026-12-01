@@ -156,6 +156,9 @@ async def get_records(
 
     elif resource == "devices":
         stmt = select(Device)
+        if current_user.role == "store":
+            owned_stores = select(Store.id).where(Store.owner_id == current_user.id)
+            stmt = stmt.where(Device.store_id.in_(owned_stores))
         if query_str:
             stmt = stmt.where(Device.name.ilike(f"%{query_str}%"))
         if status_val:

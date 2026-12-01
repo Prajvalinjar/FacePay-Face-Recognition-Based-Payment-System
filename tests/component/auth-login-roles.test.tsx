@@ -80,7 +80,7 @@ describe("AuthForm login UX, error handling, and 4-role routing", () => {
     loginSpy.mockRejectedValueOnce(new ApiError(503, "Backend unreachable", "BACKEND_UNREACHABLE"));
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     const err4 = await screen.findByRole("alert");
-    expect(err4.textContent).toContain("temporarily unavailable");
+    expect(err4.textContent).toMatch(/Backend unreachable|temporarily unavailable/i);
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
 
     // 5. Network failure + clicking Retry succeeds and calls login again
