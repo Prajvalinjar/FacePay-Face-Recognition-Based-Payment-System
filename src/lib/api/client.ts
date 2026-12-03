@@ -246,6 +246,10 @@ export const api = {
       "POST",
       {},
     ),
+  merchantDevices: () =>
+    request<import("@/types").MerchantDevicesPayload>("merchant/devices"),
+  registerMerchantDevice: (body: { name: string; store_id?: string; device_type?: string }) =>
+    request<import("@/types").MerchantDevice>("merchant/devices", "POST", body),
   createPayment: (amount_paise: number, device_id: string) =>
     request<import("@/types").PaymentSession>("merchant/payments", "POST", {
       amount_paise,
@@ -294,8 +298,14 @@ export const api = {
     request<import("@/types").RegistrationAppointment[]>("agent/assignments"),
   updateAssignment: (id: string, body: { status: string; notes?: string }) =>
     request<import("@/types").RegistrationAppointment>(`agent/assignments/${encodeURIComponent(id)}`, "PATCH", body),
-  adminOverview: () =>
-    request<import("@/types").AdminOverview>("admin/overview"),
+  adminOverview: (date?: string) =>
+    request<import("@/types").AdminOverview>(
+      date ? `admin/overview?date=${encodeURIComponent(date)}` : "admin/overview",
+    ),
+  adminBiometricDiagnostics: () =>
+    request<import("@/types").AdminBiometricDiagnostics>("admin/biometrics/diagnostics"),
+  adminSystemInfo: () =>
+    request<import("@/types").AdminSystemInfo>("admin/system-info"),
   adminTransactions: () =>
     request<import("@/types").MerchantTransactionRecord[]>("admin/transactions"),
   sendVerification: (channel: "email" | "phone") =>

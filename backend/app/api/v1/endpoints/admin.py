@@ -1,11 +1,12 @@
 import uuid
-from typing import List, Optional
-from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone, timedelta, date as date_cls
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_, and_
+from sqlalchemy import select, func, or_, and_, text
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from backend.app.core.config import settings
 from backend.app.db.session import get_db
 from backend.app.core.deps import get_current_user, require_role
 from backend.app.core.events import event_bus
@@ -17,128 +18,389 @@ from backend.app.db.models.identification import IdentificationLog
 from backend.app.db.models.audit import AuditLog, PaymentAuditLog
 from backend.app.db.models.biometric import BiometricTemplate, Enrollment
 from backend.app.db.models.notification import Notification
+from backend.app.ml.adapter import ml_adapter
 
 router = APIRouter(prefix="/admin", tags=["Super Admin Command Center"])
 
-class MetroCluster(BaseModel):
-    city: str
-    nodes: int
-    volume: str
-    sync_pct: float
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
 
 class HourlyPoint(BaseModel):
     hour: str
     amount_rupees: float
+    transaction_count: int = 0
+
+
+class SystemHealthSummary(BaseModel):
+    api_status: str
+    database_status: str
+    scrfd_available: bool
+    arcface_available: bool
+    minifasnet_v2_available: bool
+    minifasnet_v1se_available: bool
+    pad_ensemble_ready: bool
+    pending_biometric_reviews: int
+    pending_store_approvals: int
+    checked_at: str
+    environment: str
+
+
+class RecentActivityItem(BaseModel):
+    id: str
+    category: str
+    title: str
+    detail: str
+    status: str
+    timestamp: str
+
 
 class AdminOverviewResponse(BaseModel):
     total_registered_users: int
+    active_users: int
+    pending_users: int
     active_merchants: int
+    active_merchant_names: List[str] = Field(default_factory=list)
+    pending_store_approvals: int
     transactions_today: int
+    transactions_cleared: int
+    transactions_volume_paise: int
     transactions_volume_rupees: float
-    biometric_match_rate_pct: float
+    total_settled_volume_rupees: float
+    biometric_match_rate_pct: Optional[float] = None
+    total_identification_attempts: int
+    matched_identifications: int
     active_pos_devices: int
+    online_pos_devices: int
+    selected_date: str
+    peak_hour_label: Optional[str] = None
+    has_hourly_transactions: bool = False
     hourly_volume: List[HourlyPoint]
-    geographic_density: List[MetroCluster]
+    system_health: SystemHealthSummary
+    recent_activity: List[RecentActivityItem]
+
 
 class AdminTransactionItem(BaseModel):
     id: str
+    session_id: Optional[str] = None
     transaction_type: str
     order_id: Optional[str] = None
     customer_name: Optional[str] = None
+    customer_email: Optional[str] = None
     merchant_name: Optional[str] = None
+    store_name: Optional[str] = None
+    device_id: Optional[str] = None
     amount_paise: int
     amount_rupees: float
     status: str
     receipt_number: Optional[str] = None
     created_at: str
 
+
+def _parse_ist_day(raw_date: Optional[str]) -> tuple[date_cls, datetime, datetime, bool]:
+    now_ist = datetime.now(IST_TZ)
+    today_ist = now_ist.date()
+    target_date = today_ist
+    if raw_date:
+        try:
+            target_date = datetime.strptime(raw_date.strip(), "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "INVALID_DATE", "message": "Date must use YYYY-MM-DD format."},
+            )
+    start_ist = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=IST_TZ)
+    end_ist = start_ist + timedelta(days=1)
+    return target_date, start_ist.astimezone(timezone.utc), end_ist.astimezone(timezone.utc), target_date == today_ist
+
+
 @router.get("/overview", response_model=AdminOverviewResponse)
 async def get_admin_overview(
+    date: Optional[str] = Query(default=None, description="Selected IST date (YYYY-MM-DD)"),
     current_user: User = Depends(require_role(["admin"])),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
-    """Platform Governance & Telemetry metrics for Super Admin HQ."""
-    # 1. Total Registered Users
-    u_count = await db.execute(select(func.count(User.id)).where(User.status == "active"))
-    total_users = u_count.scalar_one() or 118
+    """Real database-backed Platform Governance & Telemetry metrics for Super Admin HQ."""
+    now_utc = datetime.now(timezone.utc)
+    now_ist = now_utc.astimezone(IST_TZ)
+    target_date, start_utc, end_utc, is_today = _parse_ist_day(date)
 
-    # 2. Active Merchants
-    s_count = await db.execute(select(func.count(Store.id)).where(Store.status == "Active"))
-    active_merchants = s_count.scalar_one() or 10
+    # 1. Registered non-system user counts
+    user_status_rows = (
+        await db.execute(
+            select(User.status, func.count(User.id))
+            .where(User.role != "system")
+            .group_by(User.status)
+        )
+    ).all()
+    user_by_status = {str(st): int(cnt) for st, cnt in user_status_rows}
+    total_users = sum(user_by_status.values())
+    active_users = user_by_status.get("active", 0)
+    pending_users = user_by_status.get("pending", 0)
 
-    # 3. Transactions Today & Volume
-    now = datetime.now(timezone.utc)
-    start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    
-    t_count = await db.execute(
-        select(func.count(PaymentSession.id)).where(PaymentSession.created_at >= start_of_day)
+    pending_stores_cnt = int(
+        (
+            await db.execute(
+                select(func.count(User.id)).where(User.role == "store", User.status == "pending")
+            )
+        ).scalar_one()
     )
-    todays_txns = t_count.scalar_one()
-    # Baseline for display if fresh demo
-    display_txns = max(todays_txns, 24)
 
-    vol_res = await db.execute(
-        select(func.coalesce(func.sum(PaymentSession.amount_paise), 0))
-        .where(PaymentSession.status == "SUCCEEDED")
+    # 2. Active Merchants & names
+    active_store_rows = (
+        await db.execute(
+            select(Store.name)
+            .where(Store.status == "Active")
+            .order_by(Store.created_at.asc())
+        )
+    ).scalars().all()
+    active_merchants = len(active_store_rows)
+    active_merchant_names = [str(name) for name in active_store_rows[:5]]
+
+    # 3. Demo Transactions on selected IST date + all-time cleared demo volume
+    day_sessions = (
+        await db.execute(
+            select(PaymentSession.status, PaymentSession.amount_paise, PaymentSession.created_at)
+            .where(PaymentSession.created_at >= start_utc, PaymentSession.created_at < end_utc)
+        )
+    ).all()
+    transactions_today = len(day_sessions)
+    cleared_day = [row for row in day_sessions if row[0] == "SUCCEEDED"]
+    transactions_cleared = len(cleared_day)
+    day_volume_paise = sum(int(row[1] or 0) for row in cleared_day)
+
+    total_settled_paise = int(
+        (
+            await db.execute(
+                select(func.coalesce(func.sum(PaymentSession.amount_paise), 0)).where(
+                    PaymentSession.status == "SUCCEEDED"
+                )
+            )
+        ).scalar_one()
     )
-    total_paise = vol_res.scalar_one() or 93822000
-    display_vol_rupees = max(total_paise / 100.0, 938220.0)
 
-    # 4. Biometric Match Rate
-    ident_total = await db.execute(select(func.count(IdentificationLog.id)))
-    total_idents = ident_total.scalar_one()
-    ident_matched = await db.execute(
-        select(func.count(IdentificationLog.id)).where(IdentificationLog.status == "Matched")
+    # Group settled transactions by IST hour (never invent future hours or fake data)
+    hourly_totals_paise: Dict[int, int] = {}
+    hourly_counts: Dict[int, int] = {}
+    for _, amt_paise, created_at in cleared_day:
+        if created_at is None:
+            continue
+        dt_utc = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
+        hr = dt_utc.astimezone(IST_TZ).hour
+        hourly_totals_paise[hr] = hourly_totals_paise.get(hr, 0) + int(amt_paise or 0)
+        hourly_counts[hr] = hourly_counts.get(hr, 0) + 1
+
+    has_hourly = len(hourly_counts) > 0
+    hourly_volume: List[HourlyPoint] = []
+    peak_hour_label: Optional[str] = None
+    if has_hourly:
+        max_hr = now_ist.hour if is_today else 23
+        max_hr = max(max_hr, max(hourly_totals_paise.keys()))
+        for hr in range(0, max_hr + 1):
+            hourly_volume.append(
+                HourlyPoint(
+                    hour=f"{hr:02d}:00",
+                    amount_rupees=round(hourly_totals_paise.get(hr, 0) / 100.0, 2),
+                    transaction_count=hourly_counts.get(hr, 0),
+                )
+            )
+        best_hr = max(hourly_totals_paise.items(), key=lambda item: (item[1], hourly_counts.get(item[0], 0)))[0]
+        peak_hour_label = f"Peak: {best_hr:02d}:00–{(best_hr + 1) % 24:02d}:00 IST"
+
+    # 4. Biometric Match Rate (real denominator; None when zero attempts)
+    ident_rows = (
+        await db.execute(
+            select(IdentificationLog.status, func.count(IdentificationLog.id)).group_by(IdentificationLog.status)
+        )
+    ).all()
+    ident_counts = {str(st): int(cnt) for st, cnt in ident_rows}
+    total_idents = sum(ident_counts.values())
+    matched_idents = ident_counts.get("Matched", 0)
+    match_rate: Optional[float] = round((matched_idents / total_idents) * 100.0, 1) if total_idents > 0 else None
+
+    # 5. Active & Ready POS Devices
+    dev_rows = (
+        await db.execute(select(Device.status, Device.ready))
+    ).all()
+    active_devices = sum(1 for st, _ in dev_rows if st == "Active")
+    online_devices = sum(1 for st, ready in dev_rows if st == "Active" and bool(ready))
+
+    # 6. Pending biometric reviews + live system health
+    pending_bio_reviews = int(
+        (
+            await db.execute(
+                select(func.count(BiometricTemplate.id))
+                .join(User, BiometricTemplate.user_id == User.id)
+                .where(
+                    or_(
+                        BiometricTemplate.status == "ReviewRequired",
+                        and_(BiometricTemplate.status == "Active", User.payment_eligible.is_(False)),
+                    )
+                )
+            )
+        ).scalar_one()
     )
-    matched_idents = ident_matched.scalar_one()
-    match_rate = (matched_idents / total_idents * 100.0) if total_idents > 0 else 93.0
 
-    # 5. Active POS Devices
-    dev_count = await db.execute(select(func.count(Device.id)).where(Device.status == "Active"))
-    active_devices = dev_count.scalar_one() or 30
+    db_connected = False
+    try:
+        await db.execute(text("SELECT 1"))
+        db_connected = True
+    except Exception:
+        db_connected = False
 
-    # Hourly distribution
-    hourly_volume = [
-        HourlyPoint(hour="08:00", amount_rupees=20000.0),
-        HourlyPoint(hour="10:00", amount_rupees=110000.0),
-        HourlyPoint(hour="12:00", amount_rupees=340000.0),
-        HourlyPoint(hour="14:00", amount_rupees=280000.0),
-        HourlyPoint(hour="16:00", amount_rupees=420000.0),
-        HourlyPoint(hour="18:00", amount_rupees=680000.0),
-        HourlyPoint(hour="20:00", amount_rupees=510000.0),
-    ]
+    scrfd_ok = ml_adapter.detector.is_available()
+    arcface_ok = ml_adapter.recognizer.is_available()
+    pad_v2_ok = ml_adapter.pad.model_v2 is not None
+    pad_v1se_ok = ml_adapter.pad.model_v1se is not None
+    pad_ok = ml_adapter.pad.is_available()
 
-    geographic_density = [
-        MetroCluster(city="Bengaluru", nodes=184, volume="₹94L", sync_pct=99.1),
-        MetroCluster(city="Mumbai", nodes=82, volume="₹48L", sync_pct=99.1),
-        MetroCluster(city="Delhi NCR", nodes=54, volume="₹32L", sync_pct=99.1),
-        MetroCluster(city="Hyderabad", nodes=22, volume="₹10L", sync_pct=99.0),
-    ]
+    system_health = SystemHealthSummary(
+        api_status="Healthy",
+        database_status="Connected" if db_connected else "Unavailable",
+        scrfd_available=scrfd_ok,
+        arcface_available=arcface_ok,
+        minifasnet_v2_available=pad_v2_ok,
+        minifasnet_v1se_available=pad_v1se_ok,
+        pad_ensemble_ready=pad_ok,
+        pending_biometric_reviews=pending_bio_reviews,
+        pending_store_approvals=pending_stores_cnt,
+        checked_at=now_utc.isoformat(),
+        environment=settings.ENV,
+    )
+
+    # 7. Compact Recent Activity Feed from real payment, identification, and audit logs
+    activity_pool: List[tuple[datetime, RecentActivityItem]] = []
+
+    recent_payments = (
+        await db.execute(
+            select(PaymentSession, Store.name)
+            .outerjoin(Store, PaymentSession.store_id == Store.id)
+            .order_by(PaymentSession.created_at.desc())
+            .limit(4)
+        )
+    ).all()
+    for pay, sname in recent_payments:
+        dt = pay.created_at if pay.created_at.tzinfo else pay.created_at.replace(tzinfo=timezone.utc)
+        activity_pool.append(
+            (
+                dt,
+                RecentActivityItem(
+                    id=f"pay-{pay.id}",
+                    category="payment",
+                    title=f"Demo Payment {pay.status}",
+                    detail=f"₹{pay.amount_paise / 100.0:,.2f} at {sname or pay.store_id}",
+                    status=pay.status,
+                    timestamp=dt.isoformat(),
+                ),
+            )
+        )
+
+    recent_idents = (
+        await db.execute(
+            select(IdentificationLog).order_by(IdentificationLog.created_at.desc()).limit(4)
+        )
+    ).scalars().all()
+    for ident in recent_idents:
+        dt = ident.created_at if ident.created_at.tzinfo else ident.created_at.replace(tzinfo=timezone.utc)
+        activity_pool.append(
+            (
+                dt,
+                RecentActivityItem(
+                    id=f"id-{ident.id}",
+                    category="recognition",
+                    title=f"Biometric Scan {ident.status}",
+                    detail=f"Terminal {ident.device_id} · score {round(float(ident.match_score or 0.0), 3)}",
+                    status=ident.status,
+                    timestamp=dt.isoformat(),
+                ),
+            )
+        )
+
+    recent_audits = (
+        await db.execute(
+            select(AuditLog)
+            .where(
+                AuditLog.action.in_(
+                    [
+                        "user.self_registered",
+                        "admin.store_approved",
+                        "admin.store_rejected",
+                        "biometric.review_approved",
+                        "biometric.review_rejected",
+                        "biometric.reenrollment_requested",
+                    ]
+                )
+            )
+            .order_by(AuditLog.created_at.desc())
+            .limit(4)
+        )
+    ).scalars().all()
+    for aud in recent_audits:
+        dt = aud.created_at if aud.created_at.tzinfo else aud.created_at.replace(tzinfo=timezone.utc)
+        details = aud.details if isinstance(aud.details, dict) else {}
+        label = aud.action.replace(".", " · ").replace("_", " ").title()
+        detail_msg = (
+            details.get("store_user_name")
+            or details.get("reason")
+            or (f"Role: {details['role']}" if details.get("role") else None)
+            or aud.resource_type
+        )
+        activity_pool.append(
+            (
+                dt,
+                RecentActivityItem(
+                    id=f"aud-{aud.id}",
+                    category="governance",
+                    title=label,
+                    detail=str(detail_msg),
+                    status="Recorded",
+                    timestamp=dt.isoformat(),
+                ),
+            )
+        )
+
+    activity_pool.sort(key=lambda pair: pair[0], reverse=True)
+    recent_activity = [item for _, item in activity_pool[:8]]
 
     return AdminOverviewResponse(
         total_registered_users=total_users,
+        active_users=active_users,
+        pending_users=pending_users,
         active_merchants=active_merchants,
-        transactions_today=display_txns,
-        transactions_volume_rupees=display_vol_rupees,
-        biometric_match_rate_pct=round(match_rate, 1),
+        active_merchant_names=active_merchant_names,
+        pending_store_approvals=pending_stores_cnt,
+        transactions_today=transactions_today,
+        transactions_cleared=transactions_cleared,
+        transactions_volume_paise=day_volume_paise,
+        transactions_volume_rupees=round(day_volume_paise / 100.0, 2),
+        total_settled_volume_rupees=round(total_settled_paise / 100.0, 2),
+        biometric_match_rate_pct=match_rate,
+        total_identification_attempts=total_idents,
+        matched_identifications=matched_idents,
         active_pos_devices=active_devices,
+        online_pos_devices=online_devices,
+        selected_date=target_date.isoformat(),
+        peak_hour_label=peak_hour_label,
+        has_hourly_transactions=has_hourly,
         hourly_volume=hourly_volume,
-        geographic_density=geographic_density
+        system_health=system_health,
+        recent_activity=recent_activity,
     )
+
 
 @router.get("/transactions", response_model=List[AdminTransactionItem])
 async def list_admin_transactions(
+    limit: int = Query(default=50, ge=1, le=200),
     current_user: User = Depends(require_role(["admin"])),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
 ):
-    """System-wide transaction monitor for all cleared and pending payments."""
+    """System-wide transaction monitor for all cleared and pending demo payments."""
     stmt = (
         select(PaymentSession, Receipt, Store, User)
         .outerjoin(Receipt, PaymentSession.receipt_id == Receipt.id)
         .outerjoin(Store, PaymentSession.store_id == Store.id)
         .outerjoin(User, PaymentSession.customer_user_id == User.id)
         .order_by(PaymentSession.created_at.desc())
-        .limit(50)
+        .limit(limit)
     )
     res = await db.execute(stmt)
     rows = res.all()
@@ -146,21 +408,27 @@ async def list_admin_transactions(
     txns = []
     for payment, receipt, store, customer in rows:
         receipt_num = receipt.receipt_number if receipt else None
-        store_name = store.name if store else "Retail Store"
-        cust_name = customer.name if customer else (payment.customer_user_id or "Anonymous User")
+        store_name = store.name if store else payment.store_id
+        cust_name = customer.name if customer else payment.customer_user_id
+        cust_email = customer.email if customer else None
+        dt = payment.created_at if payment.created_at.tzinfo else payment.created_at.replace(tzinfo=timezone.utc)
 
         txns.append(
             AdminTransactionItem(
                 id=payment.id,
+                session_id=payment.id,
                 transaction_type="biometric_payment",
                 order_id=f"ORD-{payment.id[-6:]}",
                 customer_name=cust_name,
+                customer_email=cust_email,
                 merchant_name=store_name,
+                store_name=store_name,
+                device_id=payment.device_id,
                 amount_paise=payment.amount_paise,
                 amount_rupees=payment.amount_paise / 100.0,
                 status=payment.status,
                 receipt_number=receipt_num,
-                created_at=payment.created_at.isoformat()
+                created_at=dt.isoformat(),
             )
         )
     return txns
@@ -746,4 +1014,294 @@ async def reject_pending_store(
         reason=clean_reason,
         audit_log_id=audit_id,
         message=f"Store '{target.name}' registration rejected.",
+    )
+
+
+class EngineComponentStatus(BaseModel):
+    key: str
+    name: str
+    stage: str
+    checkpoint: str
+    available: bool
+    protection: str
+    detail: str
+
+
+class BiometricDiagnosticsResponse(BaseModel):
+    engine_status: List[EngineComponentStatus]
+    pad_ensemble_ready: bool
+    recognition_diagnostics: Dict[str, Any]
+    model_info: Dict[str, Any]
+    enrollment_status_counts: Dict[str, int]
+    pending_reviews_count: int
+    recent_outcomes: List[Dict[str, Any]]
+    recent_security_events: List[Dict[str, Any]]
+    checked_at: str
+
+
+@router.get("/biometrics/diagnostics", response_model=BiometricDiagnosticsResponse)
+async def get_biometric_diagnostics(
+    current_user: User = Depends(require_role(["admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Technical biometric system monitoring & audit summary for Super Admin HQ.
+    Never exposes raw facial embeddings or template ciphertexts.
+    """
+    now = datetime.now(timezone.utc)
+    scrfd_ok = ml_adapter.detector.is_available()
+    arcface_ok = ml_adapter.recognizer.is_available()
+    pad_v2_ok = ml_adapter.pad.model_v2 is not None
+    pad_v1se_ok = ml_adapter.pad.model_v1se is not None
+    pad_ok = ml_adapter.pad.is_available()
+    emb_dim = int(getattr(ml_adapter.recognizer, "embedding_dim", 512) or 512)
+
+    engine_status = [
+        EngineComponentStatus(
+            key="scrfd",
+            name="SCRFD Face Detector",
+            stage="Detection",
+            checkpoint="det_500m.onnx",
+            available=scrfd_ok,
+            protection="Single-Face & 5-Point Alignment Gate",
+            detail="InsightFace buffalo_s 640x640 single-stage detector",
+        ),
+        EngineComponentStatus(
+            key="arcface",
+            name="MobileFaceNet ArcFace",
+            stage="Recognition",
+            checkpoint="w600k_mbf.onnx",
+            available=arcface_ok,
+            protection="AES-256-GCM Encrypted Templates",
+            detail=f"{emb_dim}-d L2-normalized embedding extractor",
+        ),
+        EngineComponentStatus(
+            key="minifasnet_v2",
+            name="MiniFASNet V2 (2.7x)",
+            stage="Anti-Spoofing",
+            checkpoint="2.7_80x80_MiniFASNetV2.pth",
+            available=pad_v2_ok,
+            protection="Fail-Closed PAD Gate",
+            detail="Silent-Face optical texture spoof classifier (scale 2.7x)",
+        ),
+        EngineComponentStatus(
+            key="minifasnet_v1se",
+            name="MiniFASNet V1SE (4.0x)",
+            stage="Anti-Spoofing",
+            checkpoint="4_0_0_80x80_MiniFASNetV1SE.pth",
+            available=pad_v1se_ok,
+            protection="Fail-Closed PAD Gate",
+            detail="Silent-Face wide-context spoof classifier (scale 4.0x)",
+        ),
+    ]
+
+    # IdentificationLog status breakdown
+    ident_rows = (
+        await db.execute(
+            select(IdentificationLog.status, func.count(IdentificationLog.id)).group_by(IdentificationLog.status)
+        )
+    ).all()
+    ident_by_status = {str(st): int(cnt) for st, cnt in ident_rows}
+    total_attempts = sum(ident_by_status.values())
+    matched_count = ident_by_status.get("Matched", 0)
+    unknown_count = ident_by_status.get("Unknown", 0)
+    rejected_count = ident_by_status.get("Rejected", 0)
+
+    # Recorded spoof / liveness & quality / model failure reasons across payment sessions & audit logs
+    spoof_sessions = int(
+        (
+            await db.execute(
+                select(func.count(PaymentSession.id)).where(
+                    or_(
+                        PaymentSession.liveness_status.in_(["SPOOF", "SPOOF_DETECTED"]),
+                        PaymentSession.failure_reason.ilike("%SPOOF%"),
+                        PaymentSession.failure_reason.ilike("%LIVENESS%"),
+                    )
+                )
+            )
+        ).scalar_one()
+    )
+    quality_sessions = int(
+        (
+            await db.execute(
+                select(func.count(PaymentSession.id)).where(
+                    or_(
+                        PaymentSession.failure_reason.ilike("%QUALITY%"),
+                        PaymentSession.failure_reason.ilike("%NO_FACE%"),
+                        PaymentSession.failure_reason.ilike("%MULTIPLE_FACES%"),
+                    )
+                )
+            )
+        ).scalar_one()
+    )
+    model_failures = int(
+        (
+            await db.execute(
+                select(func.count(PaymentSession.id)).where(
+                    PaymentSession.failure_reason.ilike("%MODEL_UNAVAILABLE%")
+                )
+            )
+        ).scalar_one()
+    )
+
+    match_rate_pct = round((matched_count / total_attempts) * 100.0, 1) if total_attempts > 0 else None
+
+    # Enrollment template status breakdown
+    tmpl_rows = (
+        await db.execute(
+            select(BiometricTemplate.status, func.count(BiometricTemplate.id)).group_by(BiometricTemplate.status)
+        )
+    ).all()
+    enrollment_status_counts = {str(st): int(cnt) for st, cnt in tmpl_rows}
+
+    pending_reviews_count = int(
+        (
+            await db.execute(
+                select(func.count(BiometricTemplate.id))
+                .join(User, BiometricTemplate.user_id == User.id)
+                .where(
+                    or_(
+                        BiometricTemplate.status == "ReviewRequired",
+                        and_(BiometricTemplate.status == "Active", User.payment_eligible.is_(False)),
+                    )
+                )
+            )
+        ).scalar_one()
+    )
+
+    recent_ident_rows = (
+        await db.execute(
+            select(IdentificationLog).order_by(IdentificationLog.created_at.desc()).limit(10)
+        )
+    ).scalars().all()
+    recent_outcomes = [
+        {
+            "id": row.id,
+            "status": row.status,
+            "match_score": round(float(row.match_score or 0.0), 4),
+            "store_id": row.store_id,
+            "device_id": row.device_id,
+            "created_at": _iso_utc(row.created_at),
+        }
+        for row in recent_ident_rows
+    ]
+
+    sec_audits = (
+        await db.execute(
+            select(AuditLog)
+            .where(
+                or_(
+                    AuditLog.action.ilike("biometric.%"),
+                    AuditLog.action.ilike("admin.store_%"),
+                    AuditLog.action == "auth.login_failed",
+                )
+            )
+            .order_by(AuditLog.created_at.desc())
+            .limit(8)
+        )
+    ).scalars().all()
+    recent_security_events = [
+        {
+            "id": a.id,
+            "action": a.action,
+            "resource_type": a.resource_type,
+            "created_at": _iso_utc(a.created_at),
+            "summary": (
+                (a.details or {}).get("reason")
+                or (a.details or {}).get("canonical_status")
+                or (a.details or {}).get("resulting_status")
+                or (a.details or {}).get("new_status")
+                or "Recorded"
+            ),
+        }
+        for a in sec_audits
+    ]
+
+    return BiometricDiagnosticsResponse(
+        engine_status=engine_status,
+        pad_ensemble_ready=pad_ok,
+        recognition_diagnostics={
+            "total_attempts": total_attempts,
+            "matched": matched_count,
+            "unknown_user": unknown_count,
+            "rejected": rejected_count,
+            "liveness_rejections": spoof_sessions,
+            "quality_rejections": quality_sessions,
+            "model_failures": model_failures,
+            "match_rate_pct": match_rate_pct,
+        },
+        model_info={
+            "model_version": settings.BIOMETRIC_MODEL_VERSION,
+            "preprocessing_version": settings.BIOMETRIC_PREPROCESSING_VERSION,
+            "embedding_dim": emb_dim,
+            "similarity_threshold": settings.BIOMETRIC_MATCH_THRESHOLD,
+            "candidate_separation_margin": settings.BIOMETRIC_CANDIDATE_MARGIN,
+            "duplicate_threshold": settings.BIOMETRIC_DUPLICATE_THRESHOLD,
+            "pad_threshold": settings.BIOMETRIC_PAD_THRESHOLD,
+            "thresholds_editable": False,
+        },
+        enrollment_status_counts=enrollment_status_counts,
+        pending_reviews_count=pending_reviews_count,
+        recent_outcomes=recent_outcomes,
+        recent_security_events=recent_security_events,
+        checked_at=_iso_utc(now),
+    )
+
+
+class AdminSystemInfoResponse(BaseModel):
+    environment: str
+    backend_version: str
+    api_status: str
+    database_status: str
+    payment_mode: str
+    demo_mode: bool
+    real_money_payments_enabled: bool
+    automatic_wallet_settlement_enabled: bool
+    biometric_recognition_ready: bool
+    cookie_secure: bool
+    session_max_age_seconds: int
+    admin_account: Dict[str, Any]
+    checked_at: str
+
+
+@router.get("/system-info", response_model=AdminSystemInfoResponse)
+async def get_admin_system_info(
+    current_user: User = Depends(require_role(["admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """Read-only safe operational configuration & session summary for System Settings."""
+    now = datetime.now(timezone.utc)
+    db_ok = False
+    try:
+        await db.execute(text("SELECT 1"))
+        db_ok = True
+    except Exception:
+        db_ok = False
+
+    bio_ready = (
+        ml_adapter.detector.is_available()
+        and ml_adapter.recognizer.is_available()
+        and ml_adapter.pad.is_available()
+    )
+
+    return AdminSystemInfoResponse(
+        environment=settings.ENV,
+        backend_version=settings.VERSION,
+        api_status="Healthy",
+        database_status="Connected" if db_ok else "Unavailable",
+        payment_mode=settings.PAYMENT_MODE,
+        demo_mode=settings.FACEPAY_DEMO_MODE,
+        real_money_payments_enabled=settings.REAL_MONEY_PAYMENTS_ENABLED,
+        automatic_wallet_settlement_enabled=settings.AUTOMATIC_WALLET_SETTLEMENT_ENABLED,
+        biometric_recognition_ready=bio_ready,
+        cookie_secure=settings.COOKIE_SECURE,
+        session_max_age_seconds=settings.SESSION_MAX_AGE_SECONDS,
+        admin_account={
+            "id": current_user.id,
+            "name": current_user.name,
+            "email": current_user.email,
+            "role": current_user.role,
+            "status": current_user.status,
+        },
+        checked_at=_iso_utc(now),
     )

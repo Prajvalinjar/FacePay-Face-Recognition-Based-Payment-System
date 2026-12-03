@@ -246,6 +246,40 @@ export function parseResponse(path: string, method: string, data: unknown) {
     path.startsWith("wallet/cashfree/orders/")
   )
     schema = z.union([z.record(z.string(), z.any()), z.array(z.any())]);
+  else if (path === "merchant/devices")
+    schema =
+      method === "POST"
+        ? z.object({
+            id: z.string(),
+            store_id: z.string(),
+            store_name: z.string(),
+            name: z.string(),
+            device_type: z.string(),
+            status: z.string(),
+            ready: z.boolean(),
+            message: z.string(),
+          })
+        : z.object({
+            stores: z.array(
+              z.object({
+                id: z.string(),
+                name: z.string(),
+                status: z.string(),
+              }),
+            ),
+            devices: z.array(
+              z.object({
+                id: z.string(),
+                store_id: z.string(),
+                store_name: z.string(),
+                name: z.string(),
+                device_type: z.string(),
+                status: z.string(),
+                ready: z.boolean(),
+                message: z.string(),
+              }),
+            ),
+          });
   else if (path.startsWith("merchant/payments")) schema = paymentSessionSchema;
   else if (path === "merchant/transactions") schema = z.array(z.any());
   else if (path === "merchant/analytics" || path === "merchant/refunds") schema = z.record(z.string(), z.any());
@@ -254,6 +288,8 @@ export function parseResponse(path: string, method: string, data: unknown) {
   else if (path === "agent/overview") schema = z.record(z.string(), z.any());
   else if (path.startsWith("agent/assignments")) schema = z.union([z.array(z.any()), z.record(z.string(), z.any())]);
   else if (path === "admin/overview") schema = z.record(z.string(), z.any());
+  else if (path === "admin/biometrics/diagnostics" || path === "admin/system-info")
+    schema = z.record(z.string(), z.any());
   else if (path === "admin/transactions" || path === "admin/security-events" || path === "admin/reviews") schema = z.array(z.any());
   else if (path === "admin/stores/pending") schema = z.array(pendingStoreSchema);
   else if (/^admin\/stores\/[a-zA-Z0-9_-]+\/(approve|reject)$/.test(path)) schema = storeDecisionSchema;
