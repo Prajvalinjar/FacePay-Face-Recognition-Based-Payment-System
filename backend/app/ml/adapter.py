@@ -16,7 +16,7 @@ from ml_engine.face.face_detector import FaceDetector, DetectedFace, FaceDetecti
 from ml_engine.face.face_aligner import FaceAligner
 from ml_engine.face.face_validator import FaceValidator, FaceValidityStatus
 from ml_engine.face.face_recognizer import FaceRecognizer
-from ml_engine.face.face_matcher import FaceMatcher
+from ml_engine.face.face_matcher import FaceMatcher, build_vectorized_face_index
 from ml_engine.face.presentation_attack_detector import PresentationAttackDetector, LivenessResult
 from backend.app.core.security import encrypt_biometric_template, decrypt_biometric_template
 
@@ -110,16 +110,9 @@ class MLBiometricAdapter:
         rows = res.all()
 
         templates = []
-        vectors = []
-        meta = []
-
         for tmpl, u in rows:
             vec = self.decrypt_template_to_vector(tmpl.template_data)
             if vec is not None:
-                v_arr = np.array(vec, dtype=np.float32)
-                v_norm = float(np.linalg.norm(v_arr)) + 1e-8
-                unit_v = v_arr / v_norm
-                vectors.append(unit_v)
                 m = {
                     "template_id": tmpl.id,
                     "user_id": tmpl.user_id,
@@ -128,14 +121,13 @@ class MLBiometricAdapter:
                     "model_version": getattr(tmpl, "model_version", self.model_version),
                     "preprocessing_version": getattr(tmpl, "preprocessing_version", self.preprocessing_version),
                 }
-                meta.append(m)
                 templates.append({
                     **m,
                     "vector": vec,
                     "encrypted_template": tmpl.template_data,
                 })
 
-        matrix = np.vstack(vectors) if vectors else None
+        matrix, meta = build_vectorized_face_index(templates)
 
         self._cache_timestamp = now
         self._cached_templates = templates
@@ -528,27 +520,26 @@ class MLBiometricAdapter:
             }
 
         # Step 4: Decrypt active templates (skip AES-GCM loop if pre-vectorized matrix provided)
-        if enrolled_matrix is not None and enrolled_meta is not None:
-            decrypted_enrolled = []
-            candidate_count = len(enrolled_meta)
-        else:
-            decrypted_enrolled = []
-            for item in enrolled_templates:
-                try:
-                    vec = item.get("vector")
-                    if vec is None and "encrypted_template" in item:
-                        vec = self.decrypt_template_to_vector(item["encrypted_template"])
-                    if vec is not None:
-                        decrypted_enrolled.append({
-                            "user_id": item["user_id"],
-                            "username": item.get("username", "Customer"),
-                            "template_id": item.get("template_id"),
-                            "template_status": item.get("template_status", "Active"),
-                            "vector": vec,
-                        })
-                except Exception as e:
-                    print(f"[!] Error decrypting template {item.get('template_id')}: {e}")
-            candidate_count = len(decrypted_enrolled)
+        # Keep usable per-template vectors even when a cached matrix exists.
+        # If vector metadata is misaligned, FaceMatcher needs these references
+        # for its safe fallback (without decrypting already-cached templates).
+        decrypted_enrolled = []
+        for item in enrolled_templates:
+            try:
+                vec = item.get("vector")
+                if vec is None and "encrypted_template" in item:
+                    vec = self.decrypt_template_to_vector(item["encrypted_template"])
+                if vec is not None:
+                    decrypted_enrolled.append({
+                        "user_id": item["user_id"],
+                        "username": item.get("username", "Customer"),
+                        "template_id": item.get("template_id"),
+                        "template_status": item.get("template_status", "Active"),
+                        "vector": vec,
+                    })
+            except Exception as e:
+                print(f"[!] Error decrypting template {item.get('template_id')}: {e}")
+        candidate_count = len(decrypted_enrolled)
 
         # Step 5: Calibrated open-set 1:N matching (vectorized BLAS if matrix provided)
         match_res = self.matcher.match(
