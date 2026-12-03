@@ -77,7 +77,18 @@ class FaceMatcher:
         candidates = []
 
         # Vectorized BLAS matrix-vector product path
-        if enrolled_matrix is not None and enrolled_meta is not None and len(enrolled_meta) > 0:
+        # A template can hold multiple embeddings, so stacking them can produce
+        # more matrix rows than metadata records. Never index mismatched metadata:
+        # use the per-template matcher below instead, preserving each identity.
+        matrix_aligned = (
+            enrolled_matrix is not None
+            and enrolled_meta is not None
+            and enrolled_matrix.ndim == 2
+            and enrolled_matrix.shape[0] == len(enrolled_meta)
+            and enrolled_matrix.shape[0] > 0
+            and enrolled_matrix.shape[1] == q_unit.shape[0]
+        )
+        if matrix_aligned:
             sims = np.dot(enrolled_matrix, q_unit)
             for idx, sim in enumerate(sims):
                 meta = enrolled_meta[idx]
@@ -94,18 +105,35 @@ class FaceMatcher:
                 if ref is None:
                     continue
 
-                ref_arr = np.array(ref, dtype=np.float32)
+                ref_arr = np.asarray(ref, dtype=np.float32)
+                # Malformed, non-finite, or differently-sized legacy embeddings
+                # cannot be compared to this query. Skip rather than crash or
+                # accidentally match an incompatible biometric template.
+                if (
+                    ref_arr.ndim not in (1, 2)
+                    or ref_arr.size == 0
+                    or ref_arr.shape[-1] != q_unit.shape[0]
+                    or not np.all(np.isfinite(ref_arr))
+                ):
+                    continue
                 if ref_arr.ndim == 2:
                     # Multi-embedding reference set (centroid + medoids)
                     # Compute cosine similarity with each representative embedding
-                    norms = np.linalg.norm(ref_arr, axis=1, keepdims=True) + 1e-8
-                    unit_refs = ref_arr / norms
+                    norms = np.linalg.norm(ref_arr, axis=1, keepdims=True)
+                    valid_rows = norms[:, 0] > 1e-8
+                    if not np.any(valid_rows):
+                        continue
+                    unit_refs = ref_arr[valid_rows] / norms[valid_rows]
                     sims = np.dot(unit_refs, q_unit)
                     sim = float(np.max(sims))
                 else:
-                    ref_norm = float(np.linalg.norm(ref_arr)) + 1e-8
+                    ref_norm = float(np.linalg.norm(ref_arr))
+                    if ref_norm <= 1e-8:
+                        continue
                     unit_ref = ref_arr / ref_norm
                     sim = float(np.dot(unit_ref, q_unit))
+                if not np.isfinite(sim):
+                    continue
 
                 candidates.append({
                     "user_id": cand["user_id"],
