@@ -334,4 +334,18 @@ export const api = {
       decision,
       notes,
     }),
+  pendingStores: () =>
+    request<import("@/types").PendingStoreRegistration[]>("admin/stores/pending"),
+  approveStore: (userId: string) =>
+    request<import("@/types").StoreApprovalDecisionResult>(
+      `admin/stores/${encodeURIComponent(userId)}/approve`,
+      "POST",
+      {},
+    ),
+  rejectStore: (userId: string, reason: string) =>
+    request<import("@/types").StoreApprovalDecisionResult>(
+      `admin/stores/${encodeURIComponent(userId)}/reject`,
+      "POST",
+      { reason },
+    ),
 };

@@ -27,6 +27,7 @@ import {
 } from "@/components/ui/common";
 import { Field } from "@/components/ui/field";
 import { Button } from "@/components/ui/button";
+import { PendingStoreApprovals } from "@/features/admin/pending-store-approvals";
 import type { Role, Resource, Item } from "@/types";
 const singular: Record<Resource, string> = {
   users: "user",
@@ -97,6 +98,7 @@ export function Directory({
           </Button>
         )}
       </PageTitle>
+      {role === "admin" && resource === "stores" && <PendingStoreApprovals />}
       <section className="card directory">
         <div className="filterbar">
           <label className="search">

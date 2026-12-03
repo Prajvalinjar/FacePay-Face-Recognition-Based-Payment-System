@@ -520,3 +520,31 @@ export interface AdminReviewDecisionResult {
   payment_eligible?: boolean;
   message?: string;
 }
+
+export interface PendingStoreRegistration {
+  user_id: string;
+  name: string;
+  email: string;
+  phone?: string;
+  workspace?: string | null;
+  status: string;
+  registered_at: string;
+  store_id?: string | null;
+  store_name?: string | null;
+  store_status?: string | null;
+}
+
+export interface StoreApprovalDecisionResult {
+  user_id: string;
+  name: string;
+  email: string;
+  status: string;
+  decision: "approve" | "reject" | string;
+  store_id?: string | null;
+  store_name?: string | null;
+  store_status?: string | null;
+  device_id?: string | null;
+  reason?: string | null;
+  audit_log_id: string;
+  message: string;
+}

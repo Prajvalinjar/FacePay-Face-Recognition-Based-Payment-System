@@ -1,9 +1,10 @@
+import uuid
 from typing import List, Optional
 from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, and_
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from backend.app.db.session import get_db
 from backend.app.core.deps import get_current_user, require_role
@@ -382,3 +383,367 @@ async def decide_biometric_review(
         "review_reason": tmpl.review_reason,
         "payment_eligible": bool(user.payment_eligible) if user else False,
     }
+
+
+def _iso_utc(dt: Optional[datetime]) -> str:
+    if dt is None:
+        return datetime.now(timezone.utc).isoformat()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+class PendingStoreItem(BaseModel):
+    user_id: str
+    name: str
+    email: str
+    phone: str = ""
+    workspace: Optional[str] = None
+    status: str
+    registered_at: str
+    store_id: Optional[str] = None
+    store_name: Optional[str] = None
+    store_status: Optional[str] = None
+
+
+class StoreRejectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(..., min_length=3, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_non_empty_reason(cls, v: str) -> str:
+        cleaned = (v or "").strip()
+        if len(cleaned) < 3:
+            raise ValueError("Please provide a meaningful rejection reason (at least 3 characters).")
+        return cleaned
+
+
+class StoreDecisionResponse(BaseModel):
+    user_id: str
+    name: str
+    email: str
+    status: str
+    decision: str
+    store_id: Optional[str] = None
+    store_name: Optional[str] = None
+    store_status: Optional[str] = None
+    device_id: Optional[str] = None
+    reason: Optional[str] = None
+    audit_log_id: str
+    message: str
+
+
+def _apply_for_update_if_postgres(stmt, db: AsyncSession):
+    bind = getattr(db, "bind", None)
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+    if dialect_name == "postgresql":
+        return stmt.with_for_update()
+    return stmt
+
+
+async def _load_store_user_for_decision(user_id: str, db: AsyncSession) -> User:
+    stmt = _apply_for_update_if_postgres(
+        select(User).where(User.id == user_id),
+        db,
+    )
+    user = (await db.execute(stmt)).scalar_one_or_none()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "STORE_USER_NOT_FOUND", "message": "Store account not found."},
+        )
+    if user.role != "store":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "NOT_A_STORE_ACCOUNT",
+                "message": "Only store accounts can be approved or rejected via this endpoint.",
+            },
+        )
+    if user.status != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "STORE_ALREADY_DECIDED",
+                "message": f"Store account is already '{user.status}' and is not pending approval.",
+            },
+        )
+    return user
+
+
+@router.get("/stores/pending", response_model=List[PendingStoreItem])
+async def list_pending_stores(
+    current_user: User = Depends(require_role(["admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    List pending store registrations awaiting administrator review.
+    Returns only non-sensitive account & linked store metadata.
+    """
+    store_users = (
+        await db.execute(
+            select(User)
+            .where(User.role == "store", User.status == "pending")
+            .order_by(User.created_at.desc())
+        )
+    ).scalars().all()
+
+    if not store_users:
+        return []
+
+    owner_ids = [u.id for u in store_users]
+    linked_stores = (
+        await db.execute(
+            select(Store)
+            .where(Store.owner_id.in_(owner_ids))
+            .order_by(Store.created_at.asc())
+        )
+    ).scalars().all()
+    store_by_owner: dict[str, Store] = {}
+    for st in linked_stores:
+        if st.owner_id not in store_by_owner:
+            store_by_owner[st.owner_id] = st
+
+    items: List[PendingStoreItem] = []
+    for u in store_users:
+        st = store_by_owner.get(u.id)
+        items.append(
+            PendingStoreItem(
+                user_id=u.id,
+                name=u.name,
+                email=u.email,
+                phone=u.phone or "",
+                workspace=u.workspace,
+                status=u.status,
+                registered_at=_iso_utc(u.created_at),
+                store_id=st.id if st else None,
+                store_name=st.name if st else None,
+                store_status=st.status if st else None,
+            )
+        )
+    return items
+
+
+@router.post("/stores/{user_id}/approve", response_model=StoreDecisionResponse)
+async def approve_pending_store(
+    user_id: str,
+    current_user: User = Depends(require_role(["admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Approve a pending store registration:
+    - Updates store user status from 'pending' -> 'active'
+    - Activates an existing linked Store or provisions one + default terminal safely
+    - Writes an atomic AuditLog + Notification
+    """
+    target = await _load_store_user_for_decision(user_id, db)
+    now = datetime.now(timezone.utc)
+
+    from sqlalchemy import update
+    res = await db.execute(
+        update(User)
+        .where(User.id == target.id, User.role == "store", User.status == "pending")
+        .values(status="active", updated_at=now)
+    )
+    if getattr(res, "rowcount", 0) != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "STORE_ALREADY_DECIDED",
+                "message": "Store registration was already processed by another request.",
+            },
+        )
+    target.status = "active"
+    target.updated_at = now
+
+    existing_stores = (
+        await db.execute(
+            _apply_for_update_if_postgres(
+                select(Store).where(Store.owner_id == target.id).order_by(Store.created_at.asc()),
+                db,
+            )
+        )
+    ).scalars().all()
+
+    provisioned_store_created = False
+    if existing_stores:
+        store = existing_stores[0]
+        if store.status != "Active":
+            store.status = "Active"
+            store.updated_at = now
+    else:
+        provisioned_store_created = True
+        store = Store(
+            id=f"STR-{uuid.uuid4().hex[:8].upper()}",
+            name=target.name,
+            owner_id=target.id,
+            address="Registered Merchant Storefront",
+            status="Active",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(store)
+        await db.flush()
+
+    existing_device = (
+        await db.execute(
+            select(Device).where(Device.store_id == store.id).order_by(Device.created_at.asc()).limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing_device is None:
+        device = Device(
+            id=f"DEV-{uuid.uuid4().hex[:8].upper()}",
+            store_id=store.id,
+            name=f"{store.name} Terminal #01",
+            device_type="browser-rgb",
+            hardware_id="",
+            status="Active",
+            ready=True,
+            message="Device online and ready",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(device)
+    else:
+        device = existing_device
+        if device.status != "Active":
+            device.status = "Active"
+            device.ready = True
+            device.updated_at = now
+
+    audit_id = str(uuid.uuid4())
+    db.add(
+        AuditLog(
+            id=audit_id,
+            actor_id=current_user.id,
+            action="admin.store_approved",
+            resource_type="user",
+            resource_id=target.id,
+            details={
+                "store_user_id": target.id,
+                "store_user_email": target.email,
+                "store_user_name": target.name,
+                "previous_status": "pending",
+                "new_status": "active",
+                "store_id": store.id,
+                "store_name": store.name,
+                "store_created": provisioned_store_created,
+                "device_id": device.id,
+            },
+        )
+    )
+    db.add(
+        Notification(
+            user_id=target.id,
+            title="Store Registration Approved",
+            message=f"Your merchant account for {store.name} has been approved by an administrator. You can now sign in.",
+            type="system",
+        )
+    )
+    await db.commit()
+
+    return StoreDecisionResponse(
+        user_id=target.id,
+        name=target.name,
+        email=target.email,
+        status=target.status,
+        decision="approve",
+        store_id=store.id,
+        store_name=store.name,
+        store_status=store.status,
+        device_id=device.id,
+        audit_log_id=audit_id,
+        message=f"Store '{target.name}' approved and activated.",
+    )
+
+
+@router.post("/stores/{user_id}/reject", response_model=StoreDecisionResponse)
+async def reject_pending_store(
+    user_id: str,
+    req: StoreRejectRequest,
+    current_user: User = Depends(require_role(["admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Reject a pending store registration without deleting the account or historical data:
+    - Validates mandatory rejection reason
+    - Updates store user status from 'pending' -> 'rejected'
+    - Marks any linked Store as 'Suspended'
+    - Writes an atomic AuditLog + Notification
+    """
+    target = await _load_store_user_for_decision(user_id, db)
+    now = datetime.now(timezone.utc)
+    clean_reason = req.reason
+
+    from sqlalchemy import update
+    res = await db.execute(
+        update(User)
+        .where(User.id == target.id, User.role == "store", User.status == "pending")
+        .values(status="rejected", updated_at=now)
+    )
+    if getattr(res, "rowcount", 0) != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "STORE_ALREADY_DECIDED",
+                "message": "Store registration was already processed by another request.",
+            },
+        )
+    target.status = "rejected"
+    target.updated_at = now
+
+    linked_stores = (
+        await db.execute(select(Store).where(Store.owner_id == target.id).order_by(Store.created_at.asc()))
+    ).scalars().all()
+    primary_store = linked_stores[0] if linked_stores else None
+    for st in linked_stores:
+        if st.status != "Suspended":
+            st.status = "Suspended"
+            st.updated_at = now
+
+    audit_id = str(uuid.uuid4())
+    db.add(
+        AuditLog(
+            id=audit_id,
+            actor_id=current_user.id,
+            action="admin.store_rejected",
+            resource_type="user",
+            resource_id=target.id,
+            details={
+                "store_user_id": target.id,
+                "store_user_email": target.email,
+                "store_user_name": target.name,
+                "previous_status": "pending",
+                "new_status": "rejected",
+                "reason": clean_reason,
+                "store_id": primary_store.id if primary_store else None,
+            },
+        )
+    )
+    db.add(
+        Notification(
+            user_id=target.id,
+            title="Store Registration Rejected",
+            message=f"Your merchant registration was not approved: {clean_reason}",
+            type="security",
+        )
+    )
+    await db.commit()
+
+    return StoreDecisionResponse(
+        user_id=target.id,
+        name=target.name,
+        email=target.email,
+        status=target.status,
+        decision="reject",
+        store_id=primary_store.id if primary_store else None,
+        store_name=primary_store.name if primary_store else None,
+        store_status=primary_store.status if primary_store else None,
+        reason=clean_reason,
+        audit_log_id=audit_id,
+        message=f"Store '{target.name}' registration rejected.",
+    )
