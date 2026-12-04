@@ -89,11 +89,11 @@ export function SidebarContextCard({
               ONLINE
             </span>
           </div>
-          <div className="context-title" title="D-Mart - Store 001">
-            D-Mart - Store 001
+          <div className="context-title" title={me?.workspace || me?.name || "Merchant Store"}>
+            {me?.workspace || me?.name || "Merchant Store"}
           </div>
           <div className="context-mono-id">
-            TERMINAL: DEV-101 (COUNTER 1)
+            AUTHORIZED MERCHANT POS
           </div>
         </div>
       ) : role === "agent" ? (

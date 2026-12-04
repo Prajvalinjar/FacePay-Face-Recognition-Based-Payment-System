@@ -9,6 +9,48 @@ import numpy as np
 from typing import List, Dict, Any, Optional
 
 
+def build_vectorized_face_index(enrolled_templates: List[Dict[str, Any]]):
+    """Create one normalized BLAS row AND one metadata record per face embedding.
+
+    Some enrolled users have a matrix of representative embeddings rather than
+    one vector. Never flatten users together or normalize an entire matrix as
+    one vector. Keep original templates separately for safe fallback matching.
+    """
+    vectors = []
+    metadata = []
+    embedding_dim = None
+    for template in enrolled_templates:
+        ref = template.get("vector")
+        if ref is None:
+            continue
+        try:
+            arr = np.asarray(ref, dtype=np.float32)
+        except (ValueError, TypeError):
+            continue
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.ndim != 2 or arr.shape[1] == 0:
+            continue
+        for row in arr:
+            if not np.all(np.isfinite(row)):
+                continue
+            norm = float(np.linalg.norm(row))
+            if not np.isfinite(norm) or norm <= 1e-8:
+                continue
+            if embedding_dim is None:
+                embedding_dim = row.size
+            if row.size != embedding_dim:
+                # Mixed legacy dimensions are handled by the safe per-template
+                # matcher if query dimension differs from this cached matrix.
+                continue
+            vectors.append(row / norm)
+            metadata.append({
+                k: v for k, v in template.items()
+                if k not in ("vector", "encrypted_template")
+            })
+    return (np.stack(vectors).astype(np.float32) if vectors else None), metadata
+
+
 class FaceMatcher:
     """
     Open-set face matcher for FacePay.

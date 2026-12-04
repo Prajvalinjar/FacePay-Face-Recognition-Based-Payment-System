@@ -3,7 +3,7 @@ from typing import Optional
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_
+from sqlalchemy import String, cast, func, or_, select
 from backend.app.db.session import get_db
 from backend.app.core.deps import get_current_user, require_role
 from backend.app.db.models.user import User
@@ -22,25 +22,88 @@ def iso_ts(dt: Optional[datetime]) -> str:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.isoformat()
 
-_admin_settings = {
+_DEFAULT_ADMIN_SETTINGS = {
     "workspace": "FacePay Operations Console",
-    "pageSize": 10
+    "pageSize": 10,
 }
 
+
+async def _load_persisted_settings(db: AsyncSession) -> dict:
+    row = (
+        await db.execute(
+            select(AuditLog)
+            .where(
+                AuditLog.action == "admin.settings_updated",
+                AuditLog.resource_type == "settings",
+                AuditLog.resource_id == "global",
+            )
+            .order_by(AuditLog.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if row and isinstance(row.details, dict):
+        ws = str(row.details.get("workspace") or _DEFAULT_ADMIN_SETTINGS["workspace"]).strip()
+        try:
+            ps = int(row.details.get("pageSize", _DEFAULT_ADMIN_SETTINGS["pageSize"]))
+        except (TypeError, ValueError):
+            ps = _DEFAULT_ADMIN_SETTINGS["pageSize"]
+        return {
+            "workspace": ws[:80] if len(ws) >= 2 else _DEFAULT_ADMIN_SETTINGS["workspace"],
+            "pageSize": max(5, min(50, ps)),
+        }
+    return dict(_DEFAULT_ADMIN_SETTINGS)
+
+
 @router.get("/settings", response_model=SettingsResponse)
-async def get_settings(current_user: User = Depends(get_current_user)):
-    return SettingsResponse(**_admin_settings)
+async def get_settings(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    cfg = await _load_persisted_settings(db)
+    return SettingsResponse(**cfg)
+
 
 @router.patch("/settings", response_model=SettingsResponse)
 async def update_settings(
     req: dict,
     current_user: User = Depends(require_role(["admin"])),
+    db: AsyncSession = Depends(get_db),
 ):
+    cfg = await _load_persisted_settings(db)
     if "workspace" in req:
-        _admin_settings["workspace"] = req["workspace"]
+        ws = str(req["workspace"] or "").strip()
+        if len(ws) < 2 or len(ws) > 80:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Workspace name must be between 2 and 80 characters.",
+            )
+        cfg["workspace"] = ws
     if "pageSize" in req:
-        _admin_settings["pageSize"] = int(req["pageSize"])
-    return SettingsResponse(**_admin_settings)
+        try:
+            ps = int(req["pageSize"])
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Records per page must be a valid integer between 5 and 50.",
+            )
+        if ps < 5 or ps > 50:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Records per page must be between 5 and 50.",
+            )
+        cfg["pageSize"] = ps
+
+    db.add(
+        AuditLog(
+            actor_id=current_user.id,
+            action="admin.settings_updated",
+            resource_type="settings",
+            resource_id="global",
+            details={"workspace": cfg["workspace"], "pageSize": cfg["pageSize"]},
+        )
+    )
+    await db.commit()
+    return SettingsResponse(**cfg)
 
 @router.get("/records/{resource}", response_model=Page)
 async def get_records(
@@ -156,6 +219,13 @@ async def get_records(
 
     elif resource == "devices":
         stmt = select(Device)
+        if current_user.role == "store":
+            owned_store_ids = (
+                await db.execute(select(Store.id).where(Store.owner_id == current_user.id))
+            ).scalars().all()
+            if not owned_store_ids:
+                return Page(items=[], total=0, page=page, pages=1)
+            stmt = stmt.where(Device.store_id.in_(owned_store_ids))
         if query_str:
             stmt = stmt.where(Device.name.ilike(f"%{query_str}%"))
         if status_val:
@@ -264,8 +334,14 @@ async def get_records(
 
     elif resource == "audit":
         stmt = select(AuditLog)
-        if q:
-            stmt = stmt.where(or_(AuditLog.action.ilike(f"%{q}%"), AuditLog.details.ilike(f"%{q}%")))
+        if query_str:
+            stmt = stmt.where(
+                or_(
+                    AuditLog.action.ilike(f"%{query_str}%"),
+                    AuditLog.resource_type.ilike(f"%{query_str}%"),
+                    cast(AuditLog.details, String).ilike(f"%{query_str}%"),
+                )
+            )
             
         count_res = await db.execute(select(func.count()).select_from(stmt.subquery()))
         total = count_res.scalar_one()
@@ -363,6 +439,49 @@ async def create_record(
             userId=current_user.id
         )
     elif resource == "devices":
+        requested_store_id = (req.get("storeId") or "").strip()
+        target_store: Optional[Store] = None
+        if requested_store_id:
+            target_store = (
+                await db.execute(select(Store).where(Store.id == requested_store_id))
+            ).scalar_one_or_none()
+            if not target_store:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "STORE_NOT_FOUND", "message": f"Store '{requested_store_id}' not found"},
+                )
+            if current_user.role == "store" and target_store.owner_id != current_user.id:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "FORBIDDEN", "message": "Cannot register a device on another merchant's store"},
+                )
+        elif current_user.role == "store":
+            owned_stores = (
+                await db.execute(
+                    select(Store)
+                    .where(Store.owner_id == current_user.id)
+                    .order_by(Store.created_at.asc())
+                )
+            ).scalars().all()
+            active_owned = [s for s in owned_stores if (s.status or "").lower() == "active"]
+            target_store = active_owned[0] if active_owned else (owned_stores[0] if owned_stores else None)
+            if not target_store:
+                raise HTTPException(
+                    status_code=404,
+                    detail={"code": "STORE_NOT_FOUND", "message": "No store profile found for merchant account"},
+                )
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "STORE_REQUIRED", "message": "storeId is required to register a device"},
+            )
+
+        if (target_store.status or "").lower() != "active":
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "STORE_NOT_ACTIVE", "message": f"Store '{target_store.name}' must be Active to register a device"},
+            )
+
         custom_id = req.get("id")
         if custom_id:
             existing_dev = await db.execute(select(Device).where(Device.id == custom_id))
@@ -373,9 +492,9 @@ async def create_record(
             d_id = f"DEV-{uuid.uuid4().hex[:6].upper()}"
         new_d = Device(
             id=d_id,
-            store_id=req.get("storeId", "STR-101"),
+            store_id=target_store.id,
             name=req.get("name", "New Scanner"),
-            device_type=req.get("detail", "RGB/NIR Webcam Scanner"),
+            device_type=req.get("detail", "browser-rgb"),
             status="Active"
         )
         db.add(new_d)
