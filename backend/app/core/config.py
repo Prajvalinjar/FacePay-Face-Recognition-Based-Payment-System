@@ -91,7 +91,9 @@ class Settings(BaseSettings):
     EXPOSE_DEV_OTP: bool = Field(
         default_factory=lambda: os.getenv(
             "EXPOSE_DEV_OTP",
-            "true" if os.getenv("FACEPAY_ENV", "development").strip().lower() != "production" else "false",
+            "true"
+            if os.getenv("FACEPAY_ENV", "development").strip().lower() not in {"production", "staging"}
+            else "false",
         ).strip().lower() == "true"
     )
     LIVENESS_CHALLENGE_TIMEOUT_SECONDS: int = 60
@@ -154,6 +156,11 @@ class Settings(BaseSettings):
         f"{os.getenv('FRONTEND_URL', 'http://localhost:3000').strip().rstrip('/')}/user/wallet?cashfree_order_id={{order_id}}",
     )
     CASHFREE_WEBHOOK_URL: str = os.getenv("CASHFREE_WEBHOOK_URL", "")
+
+    # Resend Transactional Email (OTP verification delivery)
+    RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "").strip()
+    RESEND_FROM_EMAIL: str = os.getenv("RESEND_FROM_EMAIL", "").strip()
+    RESEND_API_BASE_URL: str = os.getenv("RESEND_API_BASE_URL", "https://api.resend.com").strip().rstrip("/")
 
     model_config = SettingsConfigDict(env_file=(".env", ".env.local"), extra="ignore")
 
