@@ -7,7 +7,7 @@ import { overview } from "@/mocks/metrics";
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
 const allowed =
-  /^(auth\/(login|register|logout|session|reset|forgot|demo|send-verification|verify-contact|consent|identity-verify)|scanners(\/[a-zA-Z0-9-]+\/capture)?|dashboard|profile|settings|preview\/dashboard|records\/(users|owners|stores|devices|identifications|enrollments|audit|templates)(\/[a-zA-Z0-9-]+)?|enrollment\/(start|capture|batch|cancel|status\/[a-zA-Z0-9-]+)|biometrics\/(status|my-data)|identification|wallet(\/(topups|transactions|transfers|gateway\/(config|orders(\/[a-zA-Z0-9_-]+(\/(attempt|authorize|confirm|retry|outcome))?)?)|cashfree\/(config|orders(\/[a-zA-Z0-9_-]+\/verify)?)))?|merchant(\/(devices|payments(\/[a-zA-Z0-9-]+(\/(scan|authorize))?)?|transactions|analytics|refunds))?|registration\/(centers|appointments(\/[a-zA-Z0-9-]+|\/me)?)|agent\/(overview|assignments(\/[a-zA-Z0-9-]+)?)|admin\/(overview|transactions|security-events|system-info|biometrics\/diagnostics|reviews(\/[a-zA-Z0-9-]+\/decision)?|stores\/(pending|[a-zA-Z0-9_-]+\/(approve|reject)))|events)$/;
+  /^(auth\/(login|register|logout|session|reset|forgot|demo|send-verification|verify-contact|consent|identity-verify)|scanners(\/[a-zA-Z0-9-]+\/capture)?|dashboard|profile|settings|preview\/dashboard|records\/(users|owners|stores|devices|identifications|enrollments|audit|templates)(\/[a-zA-Z0-9-]+)?|enrollment\/(start|capture|batch|cancel|status\/[a-zA-Z0-9-]+)|biometrics\/(status|my-data)|identification|wallet(\/(topups|transactions|transfers|gateway\/(config|orders(\/[a-zA-Z0-9_-]+(\/(attempt|authorize|confirm|retry|outcome))?)?)|cashfree\/(config|orders(\/[a-zA-Z0-9_-]+\/verify)?)))?|merchant(\/(devices|payments(\/[a-zA-Z0-9-]+(\/(scan|authorize|challenge))?)?|transactions|analytics|refunds))?|registration\/(centers|appointments(\/[a-zA-Z0-9-]+|\/me)?)|agent\/(overview|assignments(\/[a-zA-Z0-9-]+)?)|admin\/(overview|transactions|security-events|system-info|biometrics\/diagnostics|reviews(\/[a-zA-Z0-9-]+\/decision)?|stores\/(pending|[a-zA-Z0-9_-]+\/(approve|reject)))|events)$/;
 async function handle(
   req: NextRequest,
   ctx: { params: Promise<{ path: string[] }> },
@@ -24,6 +24,8 @@ async function handle(
     if ((path === "admin/biometrics/diagnostics" || path === "admin/system-info") && req.method !== "GET")
       throw new ApiError(405, "Method not allowed.");
     if (path === "merchant/devices" && req.method !== "GET" && req.method !== "POST")
+      throw new ApiError(405, "Method not allowed.");
+    if (/^merchant\/payments\/[a-zA-Z0-9-]+\/challenge$/.test(path) && req.method !== "POST")
       throw new ApiError(405, "Method not allowed.");
     if (/^admin\/stores\/[a-zA-Z0-9_-]+\/(approve|reject)$/.test(path) && req.method !== "POST")
       throw new ApiError(405, "Method not allowed.");

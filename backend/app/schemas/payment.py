@@ -38,6 +38,7 @@ class MerchantDeviceCreateRequest(BaseModel):
 
 class PaymentScanRequest(BaseModel):
     capture: Capture
+    frames: Optional[List[str]] = None
     challenge_nonce: Optional[str] = None
 
 class PaymentAuthorizeRequest(BaseModel):
@@ -67,6 +68,9 @@ class PaymentSessionResponse(BaseModel):
     failure_reason: Optional[str] = None
     receipt: Optional[ReceiptResponse] = None
     challenge_nonce: Optional[str] = None
+    challenge_action: Optional[str] = None
+    challenge_instruction: Optional[str] = None
+    challenge_expires_at: Optional[str] = None
     liveness_status: Optional[str] = None
     liveness_score: Optional[float] = None
     attack_type: Optional[str] = None

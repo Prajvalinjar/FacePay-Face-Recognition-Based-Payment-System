@@ -159,8 +159,13 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   });
 
   const scanMutation = useMutation({
-    mutationFn: (capture: Capture) => {
-      return api.scanPayment(session!.id, capture, session?.challenge_nonce || undefined);
+    mutationFn: ({ capture, frames }: { capture: Capture; frames?: string[] }) => {
+      return api.scanPayment(
+        session!.id,
+        capture,
+        session?.challenge_nonce || undefined,
+        frames,
+      );
     },
     onSuccess: (data) => {
       if (data.status === "AWAITING_AUTHORIZATION" || data.status === "SUCCEEDED") {
@@ -170,7 +175,26 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
         if (data.status === "AWAITING_AUTHORIZATION" && data.customer_name) {
           handleCustomerRecognizedEvent({ sessionId: data.id, customerName: data.customer_name });
         }
-      } else if (
+        return;
+      }
+
+      if (data.challenge_nonce) {
+        setSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                challenge_nonce: data.challenge_nonce,
+                challenge_action: data.challenge_action ?? prev.challenge_action,
+                challenge_instruction: data.challenge_instruction ?? prev.challenge_instruction,
+                challenge_expires_at: data.challenge_expires_at ?? prev.challenge_expires_at,
+                liveness_status: data.liveness_status,
+                attack_type: data.attack_type,
+              }
+            : prev,
+        );
+      }
+
+      if (
         data.failure_reason?.includes("SPOOF_DETECTED") ||
         data.liveness_status === "SPOOF_DETECTED" ||
         data.liveness_status === "SPOOF"
@@ -183,6 +207,14 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
       } else if (data.failure_reason?.includes("REPLAY_ATTACK_DETECTED")) {
         setSession(data);
         setLiveHint("⚠️ Replay Attack Detected: Re-submitting identical video or photo frames is prohibited.");
+      } else if (
+        data.failure_reason?.includes("CHALLENGE_FAILED") ||
+        data.failure_reason?.includes("CHALLENGE_EXPIRED")
+      ) {
+        const nextPrompt = data.challenge_instruction
+          ? ` Next prompt: ${data.challenge_instruction}`
+          : "";
+        setLiveHint(`⚠️ Liveness action not verified — please follow the prompt naturally.${nextPrompt}`);
       } else if (
         data.failure_reason?.includes("LIVENESS_INCONCLUSIVE") ||
         data.liveness_status === "LIVENESS_INCONCLUSIVE" ||
@@ -301,7 +333,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     authorizeMutation.reset();
   }
 
-  function handleRetryScan() {
+  async function handleRetryScan() {
     if (!session) return;
     if (session.status === "EXPIRED") {
       const currentAmount = session.amount_rupees;
@@ -313,19 +345,26 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     setClientError(null);
     setCountdown(120);
     scanMutation.reset();
-    setSession({
-      ...session,
-      status: "AWAITING_SCAN",
-      failure_reason: undefined,
-    });
+    try {
+      const refreshed = await api.refreshPaymentChallenge(session.id);
+      setSession(refreshed);
+    } catch (err: unknown) {
+      const msg = (err as { message?: string })?.message || "Could not refresh liveness challenge. Please retry.";
+      setClientError(msg);
+      setSession({
+        ...session,
+        status: "AWAITING_SCAN",
+        failure_reason: undefined,
+      });
+    }
   }
 
   const handleCapture = useCallback(
-    (cap: Capture) => {
+    (cap: Capture, frames?: string[]) => {
       if (scanMutation.isPending || !session || session.status !== "AWAITING_SCAN") {
         return;
       }
-      scanMutation.mutate(cap);
+      scanMutation.mutate({ capture: cap, frames });
     },
     [scanMutation, session],
   );
@@ -1032,6 +1071,30 @@ Thank you for using FacePay contactless payments!
                 </div>
               </div>
 
+              {session.challenge_instruction && (
+                <div
+                  data-testid="payment-challenge-banner"
+                  style={{
+                    padding: "8px 12px",
+                    borderRadius: "8px",
+                    background: "#F0FDF4",
+                    border: "1px solid #86EFAC",
+                    fontSize: "0.82rem",
+                    fontWeight: 700,
+                    color: "#14532D",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "8px",
+                  }}
+                >
+                  <span>Liveness Check: {session.challenge_instruction}</span>
+                  <span style={{ fontSize: "0.7rem", fontWeight: 600, color: "#15803D", whiteSpace: "nowrap" }}>
+                    Server Challenge
+                  </span>
+                </div>
+              )}
+
               {liveHint && (
                 <div
                   style={{
@@ -1053,6 +1116,9 @@ Thank you for using FacePay contactless payments!
                 isActive={session.status === "AWAITING_SCAN"}
                 isScanning={scanMutation.isPending}
                 liveHint={liveHint}
+                challengeAction={session.challenge_action}
+                challengeInstruction={session.challenge_instruction}
+                challengeNonce={session.challenge_nonce}
                 onCaptureFrame={handleCapture}
                 onCancelScan={handleReset}
               />
@@ -1087,12 +1153,14 @@ Thank you for using FacePay contactless payments!
                     fontWeight: 700,
                     padding: "2px 8px",
                     borderRadius: "9999px",
-                    background: "#E6F7F4",
-                    border: "1px solid #B7E4DC",
-                    color: "#0F766E",
+                    background: session.liveness_status === "LIVE" ? "#E6F7F4" : "#FEF2F2",
+                    border: session.liveness_status === "LIVE" ? "1px solid #B7E4DC" : "1px solid #FECACA",
+                    color: session.liveness_status === "LIVE" ? "#0F766E" : "#991B1B",
                   }}
                 >
-                  Biometric Face Matched &amp; Liveness Verified ✓
+                  {session.liveness_status === "LIVE"
+                    ? "Biometric Face Matched & Liveness Verified ✓"
+                    : "Liveness Verification Required"}
                 </span>
                 <h3 style={{ fontSize: "1.3rem", fontWeight: 800, margin: "6px 0 2px", color: "#111827" }}>
                   {session.customer_name || "Enrolled Customer"}
@@ -1125,7 +1193,16 @@ Thank you for using FacePay contactless payments!
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
                   <span style={{ color: "#526579" }}>Security:</span>
-                  <span style={{ color: "#0F766E", fontWeight: 700 }}>Optical Liveness Passed (Live Human)</span>
+                  <span
+                    style={{
+                      color: session.liveness_status === "LIVE" ? "#0F766E" : "#991B1B",
+                      fontWeight: 700,
+                    }}
+                  >
+                    {session.liveness_status === "LIVE"
+                      ? "Optical Liveness Passed (Live Human)"
+                      : "Optical Liveness Unverified"}
+                  </span>
                 </div>
               </div>
 
@@ -1136,7 +1213,7 @@ Thank you for using FacePay contactless payments!
               <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
                 <Button
                   onClick={() => authorizeMutation.mutate(true)}
-                  disabled={authorizeMutation.isPending}
+                  disabled={authorizeMutation.isPending || session.liveness_status !== "LIVE"}
                   style={{
                     flex: 1,
                     height: "40px",

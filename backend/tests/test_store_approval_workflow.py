@@ -429,13 +429,13 @@ async def test_approved_store_biometric_identification_and_payment_auth_guard(mo
         assert ident.json()["status"] == "Matched"
         assert ident.json()["userId"] == cust_id
 
+        from backend.tests.active_liveness_test_helper import generate_live_scan_payload
         pay = (await client.post("/merchant/payments", json={"amount_paise": 25000, "device_id": device_id})).json()
+        assert pay["challenge_action"] in {"BLINK_TWICE", "TURN_LEFT", "TURN_RIGHT"}
+        assert pay["challenge_instruction"]
         scan = await client.post(
             f"/merchant/payments/{pay['id']}/scan",
-            json={
-                "capture": {"image": _encode_b64(frames[0]), "source": "browser-rgb", "sampleId": str(uuid.uuid4())},
-                "challenge_nonce": pay["challenge_nonce"],
-            },
+            json=generate_live_scan_payload(frames[0], pay, sample_id=str(uuid.uuid4())),
         )
         assert scan.status_code == 200
         assert scan.json()["status"] == "AWAITING_AUTHORIZATION"

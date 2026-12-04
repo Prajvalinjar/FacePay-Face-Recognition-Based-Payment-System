@@ -255,11 +255,21 @@ export const api = {
       amount_paise,
       device_id,
     }),
-  scanPayment: (session_id: string, capture: Capture, challenge_nonce?: string) =>
+  scanPayment: (session_id: string, capture: Capture, challenge_nonce?: string, frames?: string[]) =>
     request<import("@/types").PaymentSession>(
       `merchant/payments/${encodeURIComponent(session_id)}/scan`,
       "POST",
-      { capture, challenge_nonce },
+      {
+        capture,
+        challenge_nonce,
+        ...(frames && frames.length >= 2 ? { frames } : {}),
+      },
+    ),
+  refreshPaymentChallenge: (session_id: string) =>
+    request<import("@/types").PaymentSession>(
+      `merchant/payments/${encodeURIComponent(session_id)}/challenge`,
+      "POST",
+      {},
     ),
   authorizePayment: (session_id: string, confirmed: boolean, pin?: string, capture_auth_token?: string) =>
     request<import("@/types").PaymentSession>(
