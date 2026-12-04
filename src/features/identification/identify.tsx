@@ -58,18 +58,18 @@ export function Identify({ mock }: { mock: boolean }) {
   return (
     <>
       <PageTitle
-        tag="Store workspace"
-        title="FacePay - Customer Face Identification"
-        subtitle="Select an active scanner device and capture customer face for biometric identification."
+        tag="Store Management"
+        title="Identify Customer"
+        subtitle="Use your Browser Camera to capture a live face and verify an enrolled customer."
       />
       <div className="workflow-grid">
         <section className="card form-card stack">
           {devices.isPending ? (
-            <Loading label="Checking devices…" />
+            <Loading label="Loading POS terminals…" />
           ) : devices.error ? (
             <Failure error={devices.error} retry={() => devices.refetch()} />
           ) : !deviceList.length ? (
-            <Empty>No active devices are assigned to your stores.</Empty>
+            <Empty>No active POS terminals are assigned to your stores.</Empty>
           ) : identify.isPending ? (
             <Loading label="Awaiting identification result…" />
           ) : identify.data ? (
@@ -105,8 +105,34 @@ export function Identify({ mock }: { mock: boolean }) {
             </>
           ) : (
             <>
+              {sample ? (
+                <>
+                  <h2>Review identification capture</h2>
+                  <Review sample={sample} />
+                  {identify.error && <Failure error={identify.error} />}
+                  <div className="actions">
+                    <Button onClick={() => identify.mutate()}>
+                      {identify.error
+                        ? "Retry submission"
+                        : "Submit for identification"}
+                    </Button>
+                    <Button variant="outline" onClick={reset}>
+                      Retake
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <CaptureStation
+                  key={device}
+                  deviceId={device}
+                  mock={mock}
+                  browserOnly
+                  purpose="payment"
+                  onCapture={setSample}
+                />
+              )}
               <label className="field">
-                Active scanner
+                POS Terminal
                 <select
                   value={device}
                   onChange={(e) => {
@@ -137,45 +163,21 @@ export function Identify({ mock }: { mock: boolean }) {
                   </select>
                 </label>
               )}
-              {sample ? (
-                <>
-                  <h2>Review identification capture</h2>
-                  <Review sample={sample} />
-                  {identify.error && <Failure error={identify.error} />}
-                  <div className="actions">
-                    <Button onClick={() => identify.mutate()}>
-                      {identify.error
-                        ? "Retry submission"
-                        : "Submit for identification"}
-                    </Button>
-                    <Button variant="outline" onClick={reset}>
-                      Retake
-                    </Button>
-                  </div>
-                </>
-              ) : (
-                <CaptureStation
-                  key={device}
-                  deviceId={device}
-                  mock={mock}
-                  onCapture={setSample}
-                />
-              )}
             </>
           )}
         </section>
         <aside className="card form-card workflow-aside">
           <ScanFace />
-          <h2>Scanner readiness</h2>
+          <h2>Browser Camera</h2>
           <p>
             {device
-              ? "A registered device is selected. Start the camera to check local preview readiness."
-              : "Select an active device before capturing a sample."}
+              ? "Active POS Terminal selected. Start the Browser Camera to capture a live customer face."
+              : "Select an active POS Terminal before starting a scan."}
           </p>
           <hr />
           <p>
-            Each completed attempt records its store, device, time, and service
-            result.
+            Each completed attempt records its store, POS terminal, time, and
+            match result.
           </p>
         </aside>
       </div>

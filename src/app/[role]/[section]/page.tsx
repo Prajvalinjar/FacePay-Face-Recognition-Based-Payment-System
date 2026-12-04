@@ -20,6 +20,8 @@ const BiometricIdFeature = nextDynamic(() => import("@/features/customer/biometr
 const CustomerOverview = nextDynamic(() => import("@/features/customer/customer-overview").then((m) => m.CustomerOverview));
 const AgentDashboardFeature = nextDynamic(() => import("@/features/agent/agent-dashboard").then((m) => m.AgentDashboardFeature));
 const MerchantOverviewFeature = nextDynamic(() => import("@/features/merchant/merchant-overview").then((m) => m.MerchantOverviewFeature));
+const MerchantReportsFeature = nextDynamic(() => import("@/features/merchant/merchant-reports").then((m) => m.MerchantReportsFeature));
+const MerchantTerminalsFeature = nextDynamic(() => import("@/features/merchant/merchant-terminals").then((m) => m.MerchantTerminalsFeature));
 const MerchantTransactionsFeature = nextDynamic(() => import("@/features/merchant/merchant-transactions").then((m) => m.MerchantTransactionsFeature));
 const MerchantSettlementsFeature = nextDynamic(() => import("@/features/merchant/merchant-settlements").then((m) => m.MerchantSettlementsFeature));
 const AdminOverviewFeature = nextDynamic(() => import("@/features/admin/admin-overview").then((m) => m.AdminOverviewFeature));
@@ -74,10 +76,11 @@ export default async function Workspace({
     else if (section === "enroll") content = <Enrollment mock={mock} me={me} />;
     else if (section === "settings") content = <Profile me={me} />;
   } else if (role === "store") {
-    if (section === "dashboard" || section === "reports") content = <MerchantOverviewFeature />;
+    if (section === "dashboard") content = <MerchantOverviewFeature />;
+    else if (section === "reports") content = <MerchantReportsFeature />;
+    else if (section === "devices") content = <MerchantTerminalsFeature />;
     else if (section === "payments") content = <PaymentTerminalFeature mock={mock} />;
     else if (section === "transactions") content = <MerchantTransactionsFeature />;
-    else if (section === "settlements") content = <MerchantSettlementsFeature />;
     else if (section === "refunds") content = <MerchantSettlementsFeature refundMode={true} />;
     else if (section === "identify") content = <Identify mock={mock} />;
     else if (section === "settings" || section === "profile") content = <Profile me={me} />;

@@ -5,3 +5,9 @@ export { DemoAuthorization } from "./DemoAuthorization";
 export { ProcessingState } from "./ProcessingState";
 export { PaymentResult } from "./PaymentResult";
 export { DemoReceipt } from "./DemoReceipt";
+export {
+  PrintableWalletReceipt,
+  PrintableWalletReceiptCard,
+  canPrintWalletReceipt,
+  cleanWalletMethodLabel,
+} from "./PrintableWalletReceipt";

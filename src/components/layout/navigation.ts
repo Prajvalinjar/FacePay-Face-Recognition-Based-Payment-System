@@ -18,7 +18,6 @@ import {
   BarChart3,
   ShieldAlert,
   Cpu,
-  FileCheck,
   ShieldCheck,
 } from "lucide-react";
 import type { Role } from "@/types";
@@ -69,8 +68,7 @@ export const nav: Record<Role, NavGroup[]> = {
         { slug: "dashboard", label: "Overview", icon: LayoutDashboard },
         { slug: "payments", label: "Payment Requests", icon: CreditCard, badge: "POS" },
         { slug: "transactions", label: "Transactions", icon: History },
-        { slug: "devices", label: "Terminals & Hardware", icon: ScanLine },
-        { slug: "settlements", label: "Settlements", icon: FileCheck },
+        { slug: "devices", label: "POS Terminals", icon: ScanLine },
         { slug: "refunds", label: "Refunds", icon: RotateCcw },
         { slug: "reports", label: "Reports & Analytics", icon: BarChart3 },
         { slug: "identify", label: "Identify Customer", icon: Scan },

@@ -19,6 +19,7 @@ export function CaptureStation({
   currentCount = 0,
   purpose = "enrollment",
   initialStream = null,
+  browserOnly = false,
   onCameraStateChange,
   onTelemetryChange,
 }: {
@@ -31,6 +32,7 @@ export function CaptureStation({
   currentCount?: number;
   purpose?: "enrollment" | "payment";
   initialStream?: MediaStream | null;
+  browserOnly?: boolean;
   onCameraStateChange?: (state: {
     status: "idle" | "requesting" | "ready" | "error";
     code?: CameraErrorCode;
@@ -40,7 +42,7 @@ export function CaptureStation({
 }) {
   const [source, setSource] = useState<"scanner" | "browser">("browser");
 
-  if (mock) {
+  if (mock || browserOnly) {
     return (
       <PalmCamera
         mock

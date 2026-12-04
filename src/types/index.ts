@@ -359,6 +359,8 @@ export interface MerchantAnalytics {
 
 export interface RefundResult {
   amount_rupees: number;
+  payment_session_id?: string;
+  ledger_transaction_id?: string;
   status?: string;
   message?: string;
 }

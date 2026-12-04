@@ -4,10 +4,7 @@ import "./globals.css";
 import { Providers } from "@/components/layout/providers";
 
 export const metadata: Metadata = {
-  title: {
-    default: "FacePay | AI Biometric Payments",
-    template: "%s | FacePay",
-  },
+  title: "FacePay",
   description: "FacePay facial recognition biometric payment and enrollment platform.",
 };
 
