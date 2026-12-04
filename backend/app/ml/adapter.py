@@ -401,9 +401,12 @@ class MLBiometricAdapter:
         encrypted_b64 = encrypt_biometric_template(rep_matrix.tobytes())
         return encrypted_b64, count
 
-    def decrypt_template_to_vector(self, encrypted_b64: str) -> np.ndarray:
+    def decrypt_template_to_vector(self, encrypted_b64: str) -> Optional[np.ndarray]:
         """Decrypt AES-256 template to numpy array (512-dim or 128-dim or stacked (K, D))."""
-        vec_bytes = decrypt_biometric_template(encrypted_b64)
+        try:
+            vec_bytes = decrypt_biometric_template(encrypted_b64)
+        except Exception:
+            return None
         arr = np.frombuffer(vec_bytes, dtype=np.float32)
         if arr.size % 512 == 0 and arr.size > 512:
             return arr.reshape(-1, 512)
