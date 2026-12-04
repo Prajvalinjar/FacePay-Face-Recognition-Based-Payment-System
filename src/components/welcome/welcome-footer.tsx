@@ -2,59 +2,54 @@
 
 import React from "react";
 import Link from "next/link";
-import { ScanFace } from "lucide-react";
+import { FacePayLogo } from "./facepay-logo";
+import { useSafeReducedMotion } from "./motion-primitives";
+
+const GITHUB_REPO_URL =
+  "https://github.com/Prajvalinjar/FacePay-Face-Recognition-Based-Payment-System";
 
 export function WelcomeFooter() {
+  const reduced = useSafeReducedMotion();
+
   function handleAnchorClick(e: React.MouseEvent<HTMLAnchorElement>, href: string) {
     if (href.startsWith("#")) {
       e.preventDefault();
       const target = document.querySelector(href);
       if (target) {
-        target.scrollIntoView({ behavior: "smooth" });
+        target.scrollIntoView({ behavior: reduced ? "auto" : "smooth" });
       }
     }
   }
 
   return (
-    <footer className="bg-[#111827] text-[#94A3B8] text-[14px] pt-20 pb-12 border-t border-[#1F2937]">
-      <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-10 lg:gap-12 pb-14 border-b border-[#1F2937]">
-          {/* Brand Info */}
-          <div className="lg:col-span-2 flex flex-col">
-            <Link href="/" className="flex items-center gap-3 mb-5 inline-flex w-fit">
-              <div className="w-10 h-10 rounded-xl bg-[#0D9488] text-white flex items-center justify-center shadow-sm">
-                <ScanFace size={22} />
-              </div>
-              <div className="flex flex-col">
-                <span className="text-[20px] font-extrabold text-white tracking-tight leading-none">
-                  FacePay
-                </span>
-                <span className="text-[10px] font-bold uppercase tracking-wider text-[#0D9488] mt-1">
-                  BIOMETRIC PAYMENTS
-                </span>
-              </div>
+    <footer className="bg-[#0B1120] text-[#94A3B8] text-[14px] pt-16 pb-10 border-t border-[#1E293B]">
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-10 pb-12 border-b border-[#1E293B]">
+          {/* Brand & Educational Project Identity */}
+          <div className="lg:col-span-5 flex flex-col gap-4">
+            <Link href="/welcome" className="w-fit rounded-xl">
+              <FacePayLogo size="md" theme="dark" subtitle="Face Recognition Payments" />
             </Link>
-            <p className="text-[14px] text-[#94A3B8] leading-relaxed max-w-[360px] mb-6">
-              Contactless facial recognition biometric identification and digital payment platform.
-              Powered by Next.js, FastAPI, OpenCV YuNet, and ArcFace SFace unit embeddings.
+            <p className="text-[14px] text-[#CBD5E1] leading-relaxed max-w-[380px]">
+              FacePay combines browser facial recognition, AES-256-GCM vector protection, a simulated digital wallet, and retail POS billing into one cohesive academic fintech prototype.
             </p>
-            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#0D9488]/10 border border-[#0D9488]/25 text-[#0D9488] text-[12px] font-bold w-fit">
-              <span className="w-2 h-2 rounded-full bg-[#0D9488]" />
-              <span>ACID Ledger Engine Online</span>
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#10B981]/12 border border-[#10B981]/25 text-[#34D399] text-[12px] font-bold w-fit">
+              <span className="w-2 h-2 rounded-full bg-[#10B981]" />
+              <span>Educational Demonstration — No Real Money</span>
             </div>
           </div>
 
-          {/* Product Links */}
-          <div>
-            <h4 className="text-[13px] font-bold text-white uppercase tracking-wider mb-5">
+          {/* Product Navigation */}
+          <div className="lg:col-span-3">
+            <h4 className="text-[12.5px] font-bold text-white uppercase tracking-wider mb-4">
               Product
             </h4>
-            <ul className="space-y-3">
+            <ul className="space-y-2.5">
               <li>
                 <a
                   href="#how-it-works"
                   onClick={(e) => handleAnchorClick(e, "#how-it-works")}
-                  className="hover:text-[#0D9488] transition-colors"
+                  className="text-[#CBD5E1] hover:text-white transition-colors"
                 >
                   How It Works
                 </a>
@@ -63,111 +58,81 @@ export function WelcomeFooter() {
                 <a
                   href="#face-enrollment"
                   onClick={(e) => handleAnchorClick(e, "#face-enrollment")}
-                  className="hover:text-[#0D9488] transition-colors"
+                  className="text-[#CBD5E1] hover:text-white transition-colors"
                 >
                   Face Enrollment
                 </a>
               </li>
               <li>
                 <a
-                  href="#features"
-                  onClick={(e) => handleAnchorClick(e, "#features")}
-                  className="hover:text-[#0D9488] transition-colors"
-                >
-                  Platform Features
-                </a>
-              </li>
-              <li>
-                <a
                   href="#identification"
                   onClick={(e) => handleAnchorClick(e, "#identification")}
-                  className="hover:text-[#0D9488] transition-colors"
+                  className="text-[#CBD5E1] hover:text-white transition-colors"
                 >
-                  Identification Pipeline
+                  Identification
                 </a>
               </li>
               <li>
                 <a
-                  href="#benefits"
-                  onClick={(e) => handleAnchorClick(e, "#benefits")}
-                  className="hover:text-[#0D9488] transition-colors"
+                  href="#security"
+                  onClick={(e) => handleAnchorClick(e, "#security")}
+                  className="text-[#CBD5E1] hover:text-white transition-colors"
                 >
-                  Benefits & Matrix
+                  Security &amp; Privacy
                 </a>
               </li>
               <li>
                 <a
                   href="#faq"
                   onClick={(e) => handleAnchorClick(e, "#faq")}
-                  className="hover:text-[#0D9488] transition-colors"
+                  className="text-[#CBD5E1] hover:text-white transition-colors"
                 >
-                  Frequently Asked Questions
+                  FAQ
                 </a>
               </li>
             </ul>
           </div>
 
-          {/* Customer & Merchant Links */}
-          <div>
-            <h4 className="text-[13px] font-bold text-white uppercase tracking-wider mb-5">
-              Portals
+          {/* Account & Source Links */}
+          <div className="lg:col-span-4">
+            <h4 className="text-[12.5px] font-bold text-white uppercase tracking-wider mb-4">
+              Access &amp; Repository
             </h4>
-            <ul className="space-y-3">
+            <ul className="space-y-2.5">
               <li>
-                <Link href="/register?role=user" className="hover:text-[#0D9488] transition-colors">
-                  Customer Face Enrollment
-                </Link>
-              </li>
-              <li>
-                <Link href="/user/dashboard" className="hover:text-[#0D9488] transition-colors">
-                  Customer Dashboard
-                </Link>
-              </li>
-              <li>
-                <Link href="/register?role=store" className="hover:text-[#0D9488] transition-colors">
-                  Store POS Registration
-                </Link>
-              </li>
-              <li>
-                <Link href="/store/payments" className="hover:text-[#0D9488] transition-colors">
-                  Store Owner Terminal
-                </Link>
-              </li>
-              <li>
-                <Link href="/login" className="hover:text-[#0D9488] transition-colors">
+                <Link href="/login" className="text-[#CBD5E1] hover:text-white transition-colors">
                   Sign In
                 </Link>
               </li>
-            </ul>
-          </div>
-
-          {/* Security & Privacy Links */}
-          <div>
-            <h4 className="text-[13px] font-bold text-white uppercase tracking-wider mb-5">
-              Security & Trust
-            </h4>
-            <ul className="space-y-3 text-[13px]">
+              <li>
+                <Link href="/register" className="text-[#CBD5E1] hover:text-white transition-colors">
+                  Register
+                </Link>
+              </li>
+              <li>
+                <Link href="/register?role=store" className="text-[#CBD5E1] hover:text-white transition-colors">
+                  Register Store POS
+                </Link>
+              </li>
               <li>
                 <a
-                  href="#security"
-                  onClick={(e) => handleAnchorClick(e, "#security")}
-                  className="hover:text-[#0D9488] transition-colors"
+                  href={GITHUB_REPO_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[#DDD6FE] hover:text-white font-semibold transition-colors"
                 >
-                  Security Architecture
+                  GitHub Repository ↗
                 </a>
               </li>
-              <li className="text-[#94A3B8]">AES-256 Vector Encryption</li>
-              <li className="text-[#94A3B8]">Optical Liveness Defense</li>
-              <li className="text-[#94A3B8]">Double-Entry Ledger Audit</li>
-              <li className="text-[#94A3B8]">WCAG 2.2 AA Accessible</li>
             </ul>
           </div>
         </div>
 
-        {/* Footer Bottom */}
-        <div className="pt-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-[13px] text-[#64748B]">
-          <p>© 2026 FacePay Biometric Payment Systems. All rights reserved.</p>
-          <p>Engineered for high-speed contactless fintech authentication.</p>
+        <div className="pt-7 flex flex-col sm:flex-row items-center justify-between gap-3 text-[12.5px] text-[#64748B]">
+          <p className="font-semibold text-[#94A3B8]">
+            FacePay — Face Recognition Based Payment System
+          </p>
+          <p>Educational Demonstration — No Real Money · Simulated Fintech Environment</p>
         </div>
       </div>
     </footer>

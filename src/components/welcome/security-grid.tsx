@@ -1,162 +1,165 @@
 "use client";
 
 import React from "react";
-import { ShieldCheck, Eye, Lock, CheckCircle2, FileSpreadsheet, Shield, Server } from "lucide-react";
+import {
+  CheckCircle2,
+  Eye,
+  FileSpreadsheet,
+  KeyRound,
+  Lock,
+  Shield,
+  ShieldCheck,
+} from "lucide-react";
+import { Reveal } from "./motion-primitives";
 
 interface SecurityPillar {
   icon: React.ComponentType<{ size?: number; className?: string }>;
   title: string;
   tag: string;
   description: string;
-  implementationDetail: string;
 }
 
 const SECURITY_PILLARS: SecurityPillar[] = [
   {
-    icon: Eye,
-    title: "Facial Biometric Authentication",
-    tag: "YuNet + ArcFace",
+    icon: Lock,
+    title: "Biometric Template Encryption",
+    tag: "AES-256-GCM",
     description:
-      "OpenCV YuNet performs face isolation, affine landmark normalization, and ArcFace computes a 512-dimensional Euclidean unit vector.",
-    implementationDetail: "Calibrated cosine similarity (threshold >= 0.68) verifies customer identity against enrolled vectors.",
+      "512-dimensional vector embeddings are encrypted at rest with AES-256-GCM and a 96-bit nonce. Raw camera captures are processed in memory and not retained.",
+  },
+  {
+    icon: Eye,
+    title: "Face Verification & Fail-Closed Matching",
+    tag: "SCRFD + ArcFace",
+    description:
+      "Probe vectors extracted during checkout are compared against active enrolled templates. Unmatched or ambiguous scans fail closed without debiting funds.",
   },
   {
     icon: ShieldCheck,
-    title: "Liveness & Presentation-Attack Defense",
-    tag: "Optical Heuristics",
+    title: "Presentation Attack Detection",
+    tag: "Browser RGB PAD",
     description:
-      "Real-time optical frequency and specular highlight analysis detects and rejects static paper photos, tablet screens, and replay attempts.",
-    implementationDetail: "Evaluates Laplacian sharpness variance and optical distribution before admitting frames to inference.",
+      "MiniFASNet passive optical liveness helps screen out static images on standard browser RGB webcams. Because standard webcams lack hardware depth or IR sensors, software liveness works alongside payment confirmation rather than claiming absolute spoof immunity.",
   },
   {
-    icon: Lock,
-    title: "Encrypted Biometric Template Protection",
-    tag: "AES-256 Storage",
+    icon: KeyRound,
+    title: "Authentication & Access Controls",
+    tag: "RBAC + OTP",
     description:
-      "Extracted 512-d embeddings are encrypted with AES-256 cipher storage. These mathematical vectors cannot be reversed to recreate the original face.",
-    implementationDetail: "Camera frames are processed strictly in-memory and discarded immediately after template extraction.",
-  },
-  {
-    icon: CheckCircle2,
-    title: "Secure Transaction Processing",
-    tag: "Authorization Control",
-    description:
-      "Payments require explicit merchant initiation, biometric customer confirmation, and backend transaction validation before settlement.",
-    implementationDetail: "Strict fail-closed safety policy guarantees zero wallet balance debit on unverified or unknown matches.",
+      "HttpOnly cookie-backed sessions, salted password hashing, email OTP verification, rate limiting, and server-side role enforcement isolate Customer, Store, Admin, and Agent portals.",
   },
   {
     icon: FileSpreadsheet,
-    title: "Double-Entry Ledger Records",
-    tag: "Atomic Accounting",
+    title: "Payment Auditability",
+    tag: "Double-Entry Ledger",
     description:
-      "All transactions execute through an ACID double-entry ledger with debit-and-credit parity, maintaining complete auditability.",
-    implementationDetail: "Customer debits and merchant credits commit simultaneously with permanent timestamps and auditable receipts.",
+      "Simulated wallet debits and store credits commit with double-entry parity, per-transaction caps, daily customer spend limits, and timestamped audit records.",
+  },
+  {
+    icon: Shield,
+    title: "Data Handling & Consent Separation",
+    tag: "User Controls",
+    description:
+      "Biometric consent and contact verification are tracked independently from template approval, and customers can permanently delete their stored biometric credential anytime.",
   },
 ];
 
 export function SecurityGrid() {
   return (
-    <section id="security" className="py-24 bg-white relative overflow-hidden border-b border-[#B7E4DC]">
-      <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8">
-        {/* Section Header */}
-        <div className="text-center max-w-[760px] mx-auto mb-16">
-          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F4] border border-[#B7E4DC] px-4 py-1.5 rounded-full mb-4">
-            Security & Privacy
-          </span>
-          <h2 className="text-[32px] sm:text-[40px] font-extrabold text-[#111827] tracking-tight leading-tight mb-4">
-            Security at the Core of Every Payment
-          </h2>
-          <p className="text-[16px] sm:text-[18px] text-[#526579] leading-relaxed">
-            FacePay integrates biometric verification, liveness defense, template encryption, and double-entry financial ledger accounting into a cohesive, verified platform.
-          </p>
-        </div>
+    <section
+      id="security"
+      className="py-20 sm:py-24 bg-[#0B1120] text-white relative overflow-hidden border-b border-[#1E293B]"
+    >
+      {/* Subtle architectural lattice grid background */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 opacity-[0.16]"
+        style={{
+          backgroundImage:
+            "radial-gradient(rgba(167,139,250,0.45) 1px, transparent 1px)",
+          backgroundSize: "28px 28px",
+        }}
+      />
 
-        {/* Two-Column: Explanation + Structured Feature Panel */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
-          {/* Left Column: High-Level Architecture Explanation */}
-          <div className="lg:col-span-5 flex flex-col gap-6">
-            <div className="bg-[#F0FAF8] rounded-3xl p-7 sm:p-8 border border-[#B7E4DC] shadow-sm">
-              <div className="w-12 h-12 rounded-2xl bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center mb-6 border border-[#B7E4DC]">
-                <Shield size={24} />
-              </div>
-              <h3 className="text-[22px] font-bold text-[#111827] mb-3 leading-snug">
-                Privacy-Preserving Verification Principles
-              </h3>
-              <p className="text-[14px] text-[#526579] leading-relaxed mb-6">
-                Unlike legacy systems that rely on susceptible passwords, physical cards, or magnetic stripes, FacePay authenticates users using irrecoverable mathematical vectors with zero raw photo retention.
-              </p>
-
-              <div className="space-y-4 pt-5 border-t border-[#B7E4DC]">
-                <div className="flex items-start gap-3">
-                  <div className="w-5 h-5 rounded-full bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center shrink-0 mt-0.5">
-                    <CheckCircle2 size={13} />
-                  </div>
-                  <div className="text-[13px] text-[#111827]">
-                    <strong>Local Microservice Inference:</strong> Biometric models run directly within the backend FastAPI microservice.
-                  </div>
-                </div>
-
-                <div className="flex items-start gap-3">
-                  <div className="w-5 h-5 rounded-full bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center shrink-0 mt-0.5">
-                    <CheckCircle2 size={13} />
-                  </div>
-                  <div className="text-[13px] text-[#111827]">
-                    <strong>Zero Raw Image Retention:</strong> Captured frames are destroyed in RAM immediately following vector extraction.
-                  </div>
-                </div>
-
-                <div className="flex items-start gap-3">
-                  <div className="w-5 h-5 rounded-full bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center shrink-0 mt-0.5">
-                    <CheckCircle2 size={13} />
-                  </div>
-                  <div className="text-[13px] text-[#111827]">
-                    <strong>Strict Fail-Closed Policy:</strong> Any vector matching score below the 0.68 threshold instantly aborts checkout.
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Architecture Callout */}
-            <div className="p-5 rounded-2xl bg-[#E6F7F4]/60 border border-[#B7E4DC] flex items-center gap-4">
-              <Server size={22} className="text-[#0D9488] shrink-0" />
-              <div className="text-[12px] text-[#0F766E] leading-relaxed">
-                <strong>Verified Codebase Implementation:</strong> Every security feature described corresponds directly to the active OpenCV, ArcFace, and SQLite/PostgreSQL ledger pipelines in this repository.
-              </div>
-            </div>
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8 relative z-10">
+        <Reveal>
+          <div className="max-w-[760px] mb-14">
+            <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#34D399] bg-[#10B981]/12 border border-[#10B981]/30 px-3.5 py-1 rounded-full mb-3.5">
+              Security &amp; Privacy
+            </span>
+            <h2 className="text-[30px] sm:text-[38px] font-extrabold text-white tracking-[-0.025em] leading-[1.15] mb-3.5">
+              Honest Safeguards Built Into the Application Stack
+            </h2>
+            <p className="text-[15.5px] sm:text-[17px] text-[#CBD5E1] leading-[1.65]">
+              FacePay operates as an educational payment simulator using standard browser RGB cameras. Every safeguard below reflects controls implemented in the FastAPI backend and frontend portals.
+            </p>
           </div>
+        </Reveal>
 
-          {/* Right Column: Structured Feature Panel */}
-          <div className="lg:col-span-7 flex flex-col gap-4">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+          {/* Left Architecture Summary */}
+          <Reveal className="lg:col-span-5">
+            <div className="rounded-2xl bg-[#111827] border border-[#1F2937] p-6 sm:p-8 grid gap-6">
+              <div>
+                <div className="w-11 h-11 rounded-xl bg-[#7C3AED]/20 border border-[#7C3AED]/40 text-[#A78BFA] flex items-center justify-center mb-5">
+                  <Shield size={22} />
+                </div>
+                <h3 className="text-[21px] font-bold text-white mb-2.5">
+                  Transparent Prototype Scope
+                </h3>
+                <p className="text-[14px] text-[#CBD5E1] leading-relaxed">
+                  Unlike production bank networks requiring dedicated infrared/ToF hardware, FacePay explores contactless checkout UX and server-enforced accounting using standard webcams and a simulated wallet ledger.
+                </p>
+              </div>
+
+              <div className="space-y-3.5 pt-5 border-t border-[#1F2937] text-[13.5px] text-[#E2E8F0]">
+                <div className="flex items-start gap-3">
+                  <CheckCircle2 size={16} className="text-[#34D399] shrink-0 mt-0.5" />
+                  <span>
+                    <strong className="text-white">No Hardware IR/Depth Claims:</strong> Operates solely on standard 2D RGB webcam streams with software-side liveness checks.
+                  </span>
+                </div>
+                <div className="flex items-start gap-3">
+                  <CheckCircle2 size={16} className="text-[#34D399] shrink-0 mt-0.5" />
+                  <span>
+                    <strong className="text-white">Explicit Customer Confirmation:</strong> Matched checkout sessions pause for authorization rather than silently debiting balances.
+                  </span>
+                </div>
+                <div className="flex items-start gap-3">
+                  <CheckCircle2 size={16} className="text-[#34D399] shrink-0 mt-0.5" />
+                  <span>
+                    <strong className="text-white">Simulated Funds Only:</strong> Wallet balances, top-ups, and store settlements run on internal ledger tables with zero live card rails.
+                  </span>
+                </div>
+              </div>
+            </div>
+          </Reveal>
+
+          {/* Right 6 Security Pillars */}
+          <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-4">
             {SECURITY_PILLARS.map((pillar, idx) => {
               const Icon = pillar.icon;
               return (
-                <div
-                  key={idx}
-                  className="bg-[#F0FAF8] rounded-2xl p-6 border border-[#B7E4DC] shadow-sm hover:border-[#0D9488] hover:bg-white transition-all duration-200"
-                >
-                  <div className="flex items-start gap-4">
-                    <div className="w-11 h-11 rounded-xl bg-[#E6F7F4] text-[#0D9488] border border-[#B7E4DC] flex items-center justify-center shrink-0">
-                      <Icon size={20} />
-                    </div>
-                    <div className="flex-1">
-                      <div className="flex items-center justify-between mb-1">
-                        <h4 className="text-[16px] font-bold text-[#111827]">
-                          {pillar.title}
-                        </h4>
-                        <span className="text-[11px] font-mono font-bold text-[#0F766E] bg-[#E6F7F4] border border-[#B7E4DC] px-2 py-0.5 rounded-md">
+                <Reveal key={pillar.title} delay={Math.min(idx * 0.04, 0.2)}>
+                  <div className="h-full rounded-2xl bg-[#111827] border border-[#1F2937] hover:border-[#7C3AED]/55 p-5 transition-colors flex flex-col justify-between gap-3">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-3.5">
+                        <div className="w-9 h-9 rounded-lg bg-white/8 text-[#34D399] flex items-center justify-center">
+                          <Icon size={18} />
+                        </div>
+                        <span className="text-[10.5px] font-mono font-bold text-[#A78BFA] bg-[#7C3AED]/15 border border-[#7C3AED]/30 px-2.5 py-0.5 rounded-full">
                           {pillar.tag}
                         </span>
                       </div>
-                      <p className="text-[13px] text-[#526579] leading-relaxed mb-2">
+                      <h4 className="text-[15.5px] font-bold text-white mb-1.5">
+                        {pillar.title}
+                      </h4>
+                      <p className="text-[13px] text-[#CBD5E1] leading-relaxed">
                         {pillar.description}
                       </p>
-                      <div className="text-[12px] font-medium text-[#111827] bg-white p-2.5 rounded-lg border border-[#B7E4DC]">
-                        <span className="text-[#0D9488] font-bold mr-1">Implementation:</span>
-                        {pillar.implementationDetail}
-                      </div>
                     </div>
                   </div>
-                </div>
+                </Reveal>
               );
             })}
           </div>
