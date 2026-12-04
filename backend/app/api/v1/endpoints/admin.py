@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from backend.app.db.session import get_db
 from backend.app.core.deps import get_current_user, require_role
 from backend.app.core.events import event_bus
+from backend.app.ml.adapter import ml_adapter
 from backend.app.db.models.user import User
 from backend.app.db.models.store import Store, Device
 from backend.app.db.models.payment import PaymentSession, Receipt
@@ -363,6 +364,7 @@ async def decide_biometric_review(
             type="security",
         ))
     await db.commit()
+    ml_adapter.invalidate_template_cache()
 
     await event_bus.publish(
         "BIOMETRIC_REVIEW_UPDATED",
