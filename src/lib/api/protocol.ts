@@ -182,9 +182,43 @@ const paymentSessionSchema = z.object({
   amount_rupees: z.number(),
   status: z.string(),
   failure_reason: z.string().nullish(),
+  challenge_nonce: z.string().nullish(),
+  challenge_action: z.string().nullish(),
+  challenge_instruction: z.string().nullish(),
+  challenge_expires_at: z.string().nullish(),
+  capture_auth_token: z.string().nullish(),
+  liveness_status: z.string().nullish(),
+  liveness_score: z.number().nullish(),
+  attack_type: z.string().nullish(),
   receipt: receiptSchema.nullish(),
   expires_at: z.string(),
   created_at: z.string(),
+});
+const pendingStoreSchema = z.object({
+  user_id: z.string(),
+  name: z.string(),
+  email: z.string(),
+  phone: z.string().optional(),
+  workspace: z.string().nullish(),
+  status: z.string(),
+  registered_at: z.string(),
+  store_id: z.string().nullish(),
+  store_name: z.string().nullish(),
+  store_status: z.string().nullish(),
+});
+const storeDecisionSchema = z.object({
+  user_id: z.string(),
+  name: z.string(),
+  email: z.string(),
+  status: z.string(),
+  decision: z.string(),
+  store_id: z.string().nullish(),
+  store_name: z.string().nullish(),
+  store_status: z.string().nullish(),
+  device_id: z.string().nullish(),
+  reason: z.string().nullish(),
+  audit_log_id: z.string(),
+  message: z.string(),
 });
 export function parseResponse(path: string, method: string, data: unknown) {
   let schema: z.ZodType | undefined;
@@ -220,6 +254,40 @@ export function parseResponse(path: string, method: string, data: unknown) {
     path.startsWith("wallet/cashfree/orders/")
   )
     schema = z.union([z.record(z.string(), z.any()), z.array(z.any())]);
+  else if (path === "merchant/devices")
+    schema =
+      method === "POST"
+        ? z.object({
+            id: z.string(),
+            store_id: z.string(),
+            store_name: z.string(),
+            name: z.string(),
+            device_type: z.string(),
+            status: z.string(),
+            ready: z.boolean(),
+            message: z.string(),
+          })
+        : z.object({
+            stores: z.array(
+              z.object({
+                id: z.string(),
+                name: z.string(),
+                status: z.string(),
+              }),
+            ),
+            devices: z.array(
+              z.object({
+                id: z.string(),
+                store_id: z.string(),
+                store_name: z.string(),
+                name: z.string(),
+                device_type: z.string(),
+                status: z.string(),
+                ready: z.boolean(),
+                message: z.string(),
+              }),
+            ),
+          });
   else if (path.startsWith("merchant/payments")) schema = paymentSessionSchema;
   else if (path === "merchant/transactions") schema = z.array(z.any());
   else if (path === "merchant/analytics" || path === "merchant/refunds") schema = z.record(z.string(), z.any());
@@ -228,7 +296,11 @@ export function parseResponse(path: string, method: string, data: unknown) {
   else if (path === "agent/overview") schema = z.record(z.string(), z.any());
   else if (path.startsWith("agent/assignments")) schema = z.union([z.array(z.any()), z.record(z.string(), z.any())]);
   else if (path === "admin/overview") schema = z.record(z.string(), z.any());
+  else if (path === "admin/biometrics/diagnostics" || path === "admin/system-info")
+    schema = z.record(z.string(), z.any());
   else if (path === "admin/transactions" || path === "admin/security-events" || path === "admin/reviews") schema = z.array(z.any());
+  else if (path === "admin/stores/pending") schema = z.array(pendingStoreSchema);
+  else if (/^admin\/stores\/[a-zA-Z0-9_-]+\/(approve|reject)$/.test(path)) schema = storeDecisionSchema;
   else if (path.startsWith("admin/reviews/")) schema = z.record(z.string(), z.any());
   else if (path === "events") schema = z.any();
   if (!schema) throw new ApiError(502, "Unrecognized service contract.");

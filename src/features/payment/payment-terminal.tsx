@@ -39,9 +39,12 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   const [amountRupees, setAmountRupees] = useState<number>(500);
   const [customAmount, setCustomAmount] = useState<string>("500");
   const [useCustom, setUseCustom] = useState(false);
-  const [orderId, setOrderId] = useState<string>("DMART-2026-00128");
-  const [itemNote, setItemNote] = useState<string>("D-Mart Retail Purchase");
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("DEV-101");
+  const [orderId, setOrderId] = useState<string>("FP-2026-00128");
+  const [itemNote, setItemNote] = useState<string>("FacePay Retail Purchase");
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(mock ? "DEV-101" : "");
+  const [showRegisterTerminal, setShowRegisterTerminal] = useState<boolean>(false);
+  const [newTerminalName, setNewTerminalName] = useState<string>("");
+  const [registerError, setRegisterError] = useState<string | null>(null);
   const [session, setSession] = useState<PaymentSession | null>(null);
   const [countdown, setCountdown] = useState<number>(120);
   const [liveHint, setLiveHint] = useState<string | null>(null);
@@ -50,18 +53,81 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
 
   const activeAmount = useCustom ? Number(customAmount) || 0 : amountRupees;
 
-  const scannersQuery = useQuery({
-    queryKey: ["scanners"],
-    queryFn: () => api.scanners(),
-    refetchInterval: 10000,
+  const merchantDevicesQuery = useQuery({
+    queryKey: ["merchantDevices"],
+    queryFn: () => api.merchantDevices(),
+    enabled: !mock,
+    staleTime: 20_000,
   });
 
+  const availableDevices = useMemo(() => {
+    if (mock) {
+      return [
+        {
+          id: "DEV-101",
+          store_id: "STR-101",
+          store_name: "Demo Store",
+          name: "Demo Terminal #001",
+          device_type: "browser-rgb",
+          status: "Active",
+          ready: true,
+          message: "Mock terminal ready",
+        },
+      ];
+    }
+    return merchantDevicesQuery.data?.devices ?? [];
+  }, [mock, merchantDevicesQuery.data?.devices]);
+
+  const activeDevices = useMemo(
+    () => availableDevices.filter((d) => (d.status || "").toLowerCase() === "active"),
+    [availableDevices],
+  );
+
+  useEffect(() => {
+    if (mock) return;
+    if (!activeDevices.length) {
+      setSelectedDeviceId("");
+      return;
+    }
+    if (!activeDevices.some((d) => d.id === selectedDeviceId)) {
+      setSelectedDeviceId(activeDevices[0].id);
+    }
+  }, [mock, activeDevices, selectedDeviceId]);
+
+  const selectedDevice = useMemo(
+    () => availableDevices.find((d) => d.id === selectedDeviceId) ?? null,
+    [availableDevices, selectedDeviceId],
+  );
+
   const terminalOnline = useMemo(() => {
-    if (scannersQuery.isLoading) return "connecting";
-    if (scannersQuery.isError) return "offline";
-    const devs = scannersQuery.data || [];
-    return devs.length > 0 || !mock ? "online" : "offline";
-  }, [scannersQuery.isLoading, scannersQuery.isError, scannersQuery.data, mock]);
+    if (mock) return "online";
+    if (merchantDevicesQuery.isLoading) return "connecting";
+    if (merchantDevicesQuery.isError) return "offline";
+    return activeDevices.length > 0 ? "online" : "offline";
+  }, [mock, merchantDevicesQuery.isLoading, merchantDevicesQuery.isError, activeDevices.length]);
+
+  const registerDeviceMutation = useMutation({
+    mutationFn: (name: string) =>
+      api.registerMerchantDevice({
+        name: name.trim(),
+        store_id: merchantDevicesQuery.data?.stores?.[0]?.id,
+        device_type: "browser-rgb",
+      }),
+    onSuccess: async (created) => {
+      setRegisterError(null);
+      setNewTerminalName("");
+      setShowRegisterTerminal(false);
+      setSelectedDeviceId(created.id);
+      setClientError(null);
+      await queryClient.invalidateQueries({ queryKey: ["merchantDevices"] });
+      await queryClient.invalidateQueries({ queryKey: ["records"] });
+    },
+    onError: (err: unknown) => {
+      setRegisterError(
+        (err as { message?: string })?.message || "Failed to register POS terminal.",
+      );
+    },
+  });
 
   const createPaymentMutation = useMutation({
     mutationFn: (amount: number) => {
@@ -93,8 +159,13 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   });
 
   const scanMutation = useMutation({
-    mutationFn: (capture: Capture) => {
-      return api.scanPayment(session!.id, capture, session?.challenge_nonce || undefined);
+    mutationFn: ({ capture, frames }: { capture: Capture; frames?: string[] }) => {
+      return api.scanPayment(
+        session!.id,
+        capture,
+        session?.challenge_nonce || undefined,
+        frames,
+      );
     },
     onSuccess: (data) => {
       if (data.status === "AWAITING_AUTHORIZATION" || data.status === "SUCCEEDED") {
@@ -104,7 +175,26 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
         if (data.status === "AWAITING_AUTHORIZATION" && data.customer_name) {
           handleCustomerRecognizedEvent({ sessionId: data.id, customerName: data.customer_name });
         }
-      } else if (
+        return;
+      }
+
+      if (data.challenge_nonce) {
+        setSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                challenge_nonce: data.challenge_nonce,
+                challenge_action: data.challenge_action ?? prev.challenge_action,
+                challenge_instruction: data.challenge_instruction ?? prev.challenge_instruction,
+                challenge_expires_at: data.challenge_expires_at ?? prev.challenge_expires_at,
+                liveness_status: data.liveness_status,
+                attack_type: data.attack_type,
+              }
+            : prev,
+        );
+      }
+
+      if (
         data.failure_reason?.includes("SPOOF_DETECTED") ||
         data.liveness_status === "SPOOF_DETECTED" ||
         data.liveness_status === "SPOOF"
@@ -117,6 +207,14 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
       } else if (data.failure_reason?.includes("REPLAY_ATTACK_DETECTED")) {
         setSession(data);
         setLiveHint("⚠️ Replay Attack Detected: Re-submitting identical video or photo frames is prohibited.");
+      } else if (
+        data.failure_reason?.includes("CHALLENGE_FAILED") ||
+        data.failure_reason?.includes("CHALLENGE_EXPIRED")
+      ) {
+        const nextPrompt = data.challenge_instruction
+          ? ` Next prompt: ${data.challenge_instruction}`
+          : "";
+        setLiveHint(`⚠️ Liveness action not verified — please follow the prompt naturally.${nextPrompt}`);
       } else if (
         data.failure_reason?.includes("LIVENESS_INCONCLUSIVE") ||
         data.liveness_status === "LIVENESS_INCONCLUSIVE" ||
@@ -208,6 +306,10 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   });
 
   function handleCreate() {
+    if (!selectedDeviceId) {
+      setClientError("Select or register an active POS terminal before creating a payment request.");
+      return;
+    }
     if (activeAmount <= 0) {
       setClientError("Please enter a valid payment amount greater than ₹0.");
       return;
@@ -231,7 +333,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     authorizeMutation.reset();
   }
 
-  function handleRetryScan() {
+  async function handleRetryScan() {
     if (!session) return;
     if (session.status === "EXPIRED") {
       const currentAmount = session.amount_rupees;
@@ -243,19 +345,26 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     setClientError(null);
     setCountdown(120);
     scanMutation.reset();
-    setSession({
-      ...session,
-      status: "AWAITING_SCAN",
-      failure_reason: undefined,
-    });
+    try {
+      const refreshed = await api.refreshPaymentChallenge(session.id);
+      setSession(refreshed);
+    } catch (err: unknown) {
+      const msg = (err as { message?: string })?.message || "Could not refresh liveness challenge. Please retry.";
+      setClientError(msg);
+      setSession({
+        ...session,
+        status: "AWAITING_SCAN",
+        failure_reason: undefined,
+      });
+    }
   }
 
   const handleCapture = useCallback(
-    (cap: Capture) => {
+    (cap: Capture, frames?: string[]) => {
       if (scanMutation.isPending || !session || session.status !== "AWAITING_SCAN") {
         return;
       }
-      scanMutation.mutate(cap);
+      scanMutation.mutate({ capture: cap, frames });
     },
     [scanMutation, session],
   );
@@ -269,7 +378,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
 ========================================
 Receipt Number: ${rc?.receipt_number || "RCP-" + session.id.slice(0, 8).toUpperCase()}
 Order ID:       ${orderId}
-Store:          ${rc?.merchant_name || "D-Mart - Store 001"}
+Store:          ${rc?.merchant_name || selectedDevice?.store_name || "FacePay Merchant"}
 Terminal ID:    ${session.device_id || selectedDeviceId}
 Customer:       ${session.customer_name || "Enrolled Customer"}
 Date & Time:    ${rc ? new Date(rc.timestamp).toLocaleString("en-IN") : new Date().toLocaleString("en-IN")}
@@ -305,6 +414,8 @@ Thank you for using FacePay contactless payments!
   const isButtonDisabled =
     createPaymentMutation.isPending ||
     authorizeMutation.isPending ||
+    (!mock && merchantDevicesQuery.isLoading) ||
+    !selectedDeviceId ||
     activeAmount <= 0 ||
     activeAmount > MAX_ALLOWED_AMOUNT ||
     session?.status === "AWAITING_SCAN" ||
@@ -372,10 +483,10 @@ Thank you for using FacePay contactless payments!
             />
             <span>
               {terminalOnline === "online"
-                ? "Terminal #001 Online"
+                ? `${selectedDevice?.name || "POS Terminal"} Online`
                 : terminalOnline === "connecting"
-                  ? "Terminal Connecting…"
-                  : "Terminal Offline"}
+                  ? "Loading Terminals…"
+                  : "No Active Terminal"}
             </span>
           </div>
 
@@ -546,20 +657,135 @@ Thank you for using FacePay contactless payments!
 
           {/* Section C: Assigned POS Terminal */}
           <div className="payment-field-group">
-            <label className="payment-field-label">
-              <span style={{ color: "#111827" }}>Assigned POS Terminal</span>
-            </label>
-            <select
-              value={selectedDeviceId}
-              onChange={(e) => setSelectedDeviceId(e.target.value)}
-              className="payment-select"
-              style={{ borderColor: "#B7E4DC", color: "#111827" }}
-            >
-              <option value="DEV-101">FACEPAY TERMINAL #001 (Counter 1 - Main) • Active</option>
-              <option value="DEV-102">FACEPAY TERMINAL #002 (Express Kiosk 2) • Active</option>
-            </select>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+              <label className="payment-field-label" htmlFor="pos-terminal-select" style={{ marginBottom: 0 }}>
+                <span style={{ color: "#111827" }}>Assigned POS Terminal</span>
+              </label>
+              {!mock && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRegisterError(null);
+                    setShowRegisterTerminal((v) => !v);
+                  }}
+                  style={{
+                    fontSize: "0.72rem",
+                    fontWeight: 700,
+                    color: "#0F766E",
+                    background: "none",
+                    border: "none",
+                    padding: 0,
+                    cursor: "pointer",
+                  }}
+                >
+                  {showRegisterTerminal ? "Close" : "+ Register terminal"}
+                </button>
+              )}
+            </div>
+
+            {!mock && merchantDevicesQuery.isLoading ? (
+              <div style={{ fontSize: "0.8rem", color: "#526579", padding: "8px 0" }}>
+                Loading store POS terminals…
+              </div>
+            ) : !mock && merchantDevicesQuery.isError ? (
+              <div
+                style={{
+                  fontSize: "0.78rem",
+                  color: "#991B1B",
+                  background: "#FEF2F2",
+                  border: "1px solid #FECACA",
+                  borderRadius: "8px",
+                  padding: "8px 10px",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: "8px",
+                }}
+              >
+                <span>
+                  {(merchantDevicesQuery.error as { message?: string })?.message ||
+                    "Could not load POS terminals."}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void merchantDevicesQuery.refetch()}
+                  className="btn outline small"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : activeDevices.length === 0 ? (
+              <div
+                style={{
+                  fontSize: "0.78rem",
+                  color: "#92400E",
+                  background: "#FFFBEB",
+                  border: "1px solid #FDE68A",
+                  borderRadius: "8px",
+                  padding: "8px 10px",
+                }}
+              >
+                No active POS terminals registered for your store yet. Register a terminal to create payment requests.
+              </div>
+            ) : (
+              <select
+                id="pos-terminal-select"
+                aria-label="Assigned POS Terminal"
+                value={selectedDeviceId}
+                onChange={(e) => setSelectedDeviceId(e.target.value)}
+                className="payment-select"
+                style={{ borderColor: "#B7E4DC", color: "#111827" }}
+              >
+                {activeDevices.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name} ({d.id}) • {d.store_name || "Store"} • {d.status}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {!mock && showRegisterTerminal && (
+              <div
+                style={{
+                  marginTop: "6px",
+                  padding: "10px",
+                  borderRadius: "8px",
+                  border: "1px solid #B7E4DC",
+                  background: "#F0FDFA",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "8px",
+                }}
+              >
+                <div style={{ display: "flex", gap: "8px" }}>
+                  <input
+                    type="text"
+                    placeholder="e.g. Counter 1 Optical POS"
+                    value={newTerminalName}
+                    onChange={(e) => setNewTerminalName(e.target.value)}
+                    aria-label="New terminal name"
+                    className="payment-text-input"
+                    style={{ borderColor: "#99F6E4", color: "#111827", flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    disabled={registerDeviceMutation.isPending || newTerminalName.trim().length < 2}
+                    onClick={() => registerDeviceMutation.mutate(newTerminalName)}
+                    className="btn primary small"
+                  >
+                    {registerDeviceMutation.isPending ? "Saving…" : "Save"}
+                  </button>
+                </div>
+                {registerError && (
+                  <span style={{ fontSize: "0.75rem", color: "#991B1B" }}>{registerError}</span>
+                )}
+              </div>
+            )}
+
             <span style={{ fontSize: "0.7rem", color: "#526579", display: "block", marginTop: "1px" }}>
-              Hardware device connected to Counter 1 optical scanner &amp; camera.
+              {selectedDevice
+                ? `Linked to ${selectedDevice.store_name} (${selectedDevice.device_type}).`
+                : "Select or register a terminal belonging to your approved store."}
             </span>
           </div>
 
@@ -845,6 +1071,30 @@ Thank you for using FacePay contactless payments!
                 </div>
               </div>
 
+              {session.challenge_instruction && (
+                <div
+                  data-testid="payment-challenge-banner"
+                  style={{
+                    padding: "8px 12px",
+                    borderRadius: "8px",
+                    background: "#F0FDF4",
+                    border: "1px solid #86EFAC",
+                    fontSize: "0.82rem",
+                    fontWeight: 700,
+                    color: "#14532D",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "8px",
+                  }}
+                >
+                  <span>Liveness Check: {session.challenge_instruction}</span>
+                  <span style={{ fontSize: "0.7rem", fontWeight: 600, color: "#15803D", whiteSpace: "nowrap" }}>
+                    Server Challenge
+                  </span>
+                </div>
+              )}
+
               {liveHint && (
                 <div
                   style={{
@@ -866,6 +1116,9 @@ Thank you for using FacePay contactless payments!
                 isActive={session.status === "AWAITING_SCAN"}
                 isScanning={scanMutation.isPending}
                 liveHint={liveHint}
+                challengeAction={session.challenge_action}
+                challengeInstruction={session.challenge_instruction}
+                challengeNonce={session.challenge_nonce}
                 onCaptureFrame={handleCapture}
                 onCancelScan={handleReset}
               />
@@ -900,12 +1153,14 @@ Thank you for using FacePay contactless payments!
                     fontWeight: 700,
                     padding: "2px 8px",
                     borderRadius: "9999px",
-                    background: "#E6F7F4",
-                    border: "1px solid #B7E4DC",
-                    color: "#0F766E",
+                    background: session.liveness_status === "LIVE" ? "#E6F7F4" : "#FEF2F2",
+                    border: session.liveness_status === "LIVE" ? "1px solid #B7E4DC" : "1px solid #FECACA",
+                    color: session.liveness_status === "LIVE" ? "#0F766E" : "#991B1B",
                   }}
                 >
-                  Biometric Face Matched &amp; Liveness Verified ✓
+                  {session.liveness_status === "LIVE"
+                    ? "Biometric Face Matched & Liveness Verified ✓"
+                    : "Liveness Verification Required"}
                 </span>
                 <h3 style={{ fontSize: "1.3rem", fontWeight: 800, margin: "6px 0 2px", color: "#111827" }}>
                   {session.customer_name || "Enrolled Customer"}
@@ -938,7 +1193,16 @@ Thank you for using FacePay contactless payments!
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
                   <span style={{ color: "#526579" }}>Security:</span>
-                  <span style={{ color: "#0F766E", fontWeight: 700 }}>Optical Liveness Passed (Live Human)</span>
+                  <span
+                    style={{
+                      color: session.liveness_status === "LIVE" ? "#0F766E" : "#991B1B",
+                      fontWeight: 700,
+                    }}
+                  >
+                    {session.liveness_status === "LIVE"
+                      ? "Optical Liveness Passed (Live Human)"
+                      : "Optical Liveness Unverified"}
+                  </span>
                 </div>
               </div>
 
@@ -949,7 +1213,7 @@ Thank you for using FacePay contactless payments!
               <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
                 <Button
                   onClick={() => authorizeMutation.mutate(true)}
-                  disabled={authorizeMutation.isPending}
+                  disabled={authorizeMutation.isPending || session.liveness_status !== "LIVE"}
                   style={{
                     flex: 1,
                     height: "40px",

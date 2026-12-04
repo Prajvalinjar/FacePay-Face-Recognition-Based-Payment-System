@@ -411,9 +411,13 @@ async def start_enrollment(
 
 async def _process_frame(enrollment: Enrollment, capture: Capture, current_user: User, db: AsyncSession) -> Tuple[bool, str]:
     """Process a single live camera frame: decoding, replay check, quality, MiniFASNet PAD, ArcFace extraction, and diversity."""
-    # Reject fixture/gallery submissions in production mode
-    if settings.ENV == "production" and capture.source == "fixture":
-        return False, "REJECTED: Simulated captures are disabled in deployed environments."
+    # Reject simulated/fixture/test-keyword captures on enrollment endpoints
+    raw_source = str(getattr(capture, "source", "") or "").strip().lower()
+    raw_mode = str(getattr(capture, "input_mode", "") or "").strip().upper()
+    if raw_source in {"fixture", "dataset", "preextracted"} or any(
+        k in raw_mode for k in ("FIXTURE", "DATASET", "PREEXTRACTED", "SYNTHETIC", "TEST")
+    ):
+        return False, "SPOOF_DETECTED (UNTRUSTED_SOURCE): Simulated or test-mode captures are not accepted."
 
     if not capture.image:
         return False, "Empty image payload"

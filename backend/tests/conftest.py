@@ -75,6 +75,9 @@ async def _do_cleanup():
 
 @pytest.fixture(scope="function", autouse=True)
 def cleanup_test_db():
+    from backend.app.ml.adapter import ml_adapter
+    ml_adapter.invalidate_template_cache()
     asyncio.run(_do_cleanup())
     yield
+    ml_adapter.invalidate_template_cache()
     asyncio.run(_do_cleanup())

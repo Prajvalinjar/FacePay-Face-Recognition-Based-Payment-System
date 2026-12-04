@@ -206,11 +206,12 @@ async def test_final_acceptance_two_independent_customers_wallet_debit_credit_an
         m_login = await client.post("/auth/login", json={"email": merch_email, "password": "merchpass123"})
         m_cookie = m_login.cookies["facepay_session"]
         client.cookies.set("facepay_session", m_cookie)
+        from backend.tests.active_liveness_test_helper import generate_live_scan_payload
         p_blocked = (await client.post("/merchant/payments", json={"amount_paise": 50000, "device_id": device_id})).json()
         scan_blocked = (
             await client.post(
                 f"/merchant/payments/{p_blocked['id']}/scan",
-                json={"capture": {"image": _encode_b64(frames[0]), "source": "browser-rgb", "sampleId": str(uuid.uuid4())}},
+                json=generate_live_scan_payload(frames[0], p_blocked, sample_id=str(uuid.uuid4())),
             )
         ).json()
         assert scan_blocked["status"] == "FAILED"
@@ -242,13 +243,16 @@ async def test_final_acceptance_two_independent_customers_wallet_debit_credit_an
         scan_ok = (
             await client.post(
                 f"/merchant/payments/{pay['id']}/scan",
-                json={"capture": {"image": _encode_b64(frames[1]), "source": "browser-rgb", "sampleId": str(uuid.uuid4())}},
+                json=generate_live_scan_payload(frames[1], pay, sample_id=str(uuid.uuid4())),
             )
         ).json()
         assert scan_ok["status"] == "AWAITING_AUTHORIZATION"
         assert scan_ok["customer_user_id"] == cust_a_id
 
-        auth1 = await client.post(f"/merchant/payments/{pay['id']}/authorize", json={"confirmed": True})
+        auth1 = await client.post(
+            f"/merchant/payments/{pay['id']}/authorize",
+            json={"confirmed": True, "capture_auth_token": scan_ok["capture_auth_token"]},
+        )
         assert auth1.status_code == 200
         assert auth1.json()["status"] == "SUCCEEDED"
         receipt_num = auth1.json()["receipt"]["receipt_number"]

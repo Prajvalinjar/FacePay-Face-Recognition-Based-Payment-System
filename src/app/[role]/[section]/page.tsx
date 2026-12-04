@@ -1,29 +1,31 @@
 import { notFound } from "next/navigation";
+import nextDynamic from "next/dynamic";
 import { roles, resources, type Resource, type Role } from "@/types";
 import { authorize } from "@/lib/auth/server";
 import { mockMode } from "@/lib/api/server";
 import { Shell } from "@/components/layout/shell";
 import { AdminLayout, CustomerLayout, StoreOwnerLayout } from "@/components/layout/portals";
 import { nav } from "@/components/layout/navigation";
-import { Overview } from "@/components/dashboard/overview";
-import { Enrollment } from "@/features/enrollment/enrollment";
-import { Identify } from "@/features/identification/identify";
-import { Profile } from "@/features/auth/profile";
-import { Directory } from "@/features/admin/directory";
-import { Settings } from "@/features/admin/settings";
-import { WalletFeature } from "@/features/wallet/wallet";
-import { PaymentTerminalFeature } from "@/features/payment/payment-terminal";
-import { SendMoneyFeature } from "@/features/customer/send-money";
-import { BiometricIdFeature } from "@/features/customer/biometric-id";
-import { CustomerOverview } from "@/features/customer/customer-overview";
-import { AgentDashboardFeature } from "@/features/agent/agent-dashboard";
-import { MerchantOverviewFeature } from "@/features/merchant/merchant-overview";
-import { MerchantTransactionsFeature } from "@/features/merchant/merchant-transactions";
-import { MerchantSettlementsFeature } from "@/features/merchant/merchant-settlements";
-import { AdminOverviewFeature } from "@/features/admin/admin-overview";
-import { BiometricTrainingFeature } from "@/features/admin/biometric-training";
-import { EnrollmentReviewFeature } from "@/features/admin/enrollment-reviews";
-import { AdminTransactionsFeature } from "@/features/admin/admin-transactions";
+
+const Overview = nextDynamic(() => import("@/components/dashboard/overview").then((m) => m.Overview));
+const Enrollment = nextDynamic(() => import("@/features/enrollment/enrollment").then((m) => m.Enrollment));
+const Identify = nextDynamic(() => import("@/features/identification/identify").then((m) => m.Identify));
+const Profile = nextDynamic(() => import("@/features/auth/profile").then((m) => m.Profile));
+const Directory = nextDynamic(() => import("@/features/admin/directory").then((m) => m.Directory));
+const Settings = nextDynamic(() => import("@/features/admin/settings").then((m) => m.Settings));
+const WalletFeature = nextDynamic(() => import("@/features/wallet/wallet").then((m) => m.WalletFeature));
+const PaymentTerminalFeature = nextDynamic(() => import("@/features/payment/payment-terminal").then((m) => m.PaymentTerminalFeature));
+const SendMoneyFeature = nextDynamic(() => import("@/features/customer/send-money").then((m) => m.SendMoneyFeature));
+const BiometricIdFeature = nextDynamic(() => import("@/features/customer/biometric-id").then((m) => m.BiometricIdFeature));
+const CustomerOverview = nextDynamic(() => import("@/features/customer/customer-overview").then((m) => m.CustomerOverview));
+const AgentDashboardFeature = nextDynamic(() => import("@/features/agent/agent-dashboard").then((m) => m.AgentDashboardFeature));
+const MerchantOverviewFeature = nextDynamic(() => import("@/features/merchant/merchant-overview").then((m) => m.MerchantOverviewFeature));
+const MerchantTransactionsFeature = nextDynamic(() => import("@/features/merchant/merchant-transactions").then((m) => m.MerchantTransactionsFeature));
+const MerchantSettlementsFeature = nextDynamic(() => import("@/features/merchant/merchant-settlements").then((m) => m.MerchantSettlementsFeature));
+const AdminOverviewFeature = nextDynamic(() => import("@/features/admin/admin-overview").then((m) => m.AdminOverviewFeature));
+const BiometricTrainingFeature = nextDynamic(() => import("@/features/admin/biometric-training").then((m) => m.BiometricTrainingFeature));
+const EnrollmentReviewFeature = nextDynamic(() => import("@/features/admin/enrollment-reviews").then((m) => m.EnrollmentReviewFeature));
+const AdminTransactionsFeature = nextDynamic(() => import("@/features/admin/admin-transactions").then((m) => m.AdminTransactionsFeature));
 
 export const dynamic = "force-dynamic";
 
@@ -87,11 +89,11 @@ export default async function Workspace({
       content = <Enrollment mock={mock} me={me} />;
     }
   } else if (role === "admin") {
-    if (section === "dashboard" || section === "fraud-radar") content = <AdminOverviewFeature />;
+    if (section === "dashboard") content = <AdminOverviewFeature />;
     else if (section === "enrollment-reviews") content = <EnrollmentReviewFeature />;
     else if (section === "biometric-training") content = <BiometricTrainingFeature />;
     else if (section === "transactions") content = <AdminTransactionsFeature />;
-    else if (section === "settings") content = <Settings />;
+    else if (section === "settings") content = <Settings me={me} />;
     else if (resources.includes(section as Resource)) content = <Directory key={section} role={role} resource={section as Resource} />;
   }
 
