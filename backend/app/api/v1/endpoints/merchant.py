@@ -17,12 +17,19 @@ from backend.app.db.models.identification import IdentificationLog
 from backend.app.db.models.wallet import Wallet
 from backend.app.db.models.ledger import LedgerTransaction, LedgerEntry
 from backend.app.db.models.payment import PaymentSession, Receipt
-from backend.app.db.models.audit import PaymentAuditLog
+from backend.app.db.models.audit import AuditLog, PaymentAuditLog
 from backend.app.db.models.notification import Notification
 from backend.app.core.events import event_bus
 from backend.app.schemas.payment import (
-    PaymentCreateRequest, PaymentScanRequest, PaymentAuthorizeRequest,
-    PaymentSessionResponse, ReceiptResponse
+    MerchantDeviceCreateRequest,
+    MerchantDeviceResponse,
+    MerchantDevicesPayload,
+    MerchantStoreSummary,
+    PaymentCreateRequest,
+    PaymentScanRequest,
+    PaymentAuthorizeRequest,
+    PaymentSessionResponse,
+    ReceiptResponse,
 )
 from backend.app.ml.adapter import ml_adapter
 
@@ -32,6 +39,260 @@ def ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt
+
+async def _resolve_device_and_store_for_merchant(
+    raw_device_id: str,
+    current_user: User,
+    db: AsyncSession,
+) -> tuple[Device, Store]:
+    """Validate user status, device existence, store ownership, and active statuses."""
+    if (current_user.status or "").lower() != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "ACCOUNT_INACTIVE",
+                "message": "Your merchant account is not active for POS operations.",
+            },
+        )
+
+    clean_device_id = (raw_device_id or "").strip()
+    if not clean_device_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "INVALID_DEVICE_ID",
+                "message": "A valid registered POS terminal must be selected.",
+            },
+        )
+
+    device = (
+        await db.execute(select(Device).where(Device.id == clean_device_id))
+    ).scalar_one_or_none()
+    if not device:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "DEVICE_NOT_FOUND",
+                "message": (
+                    f"POS terminal '{clean_device_id}' does not exist. "
+                    "Select an active terminal assigned to your store or register one."
+                ),
+            },
+        )
+
+    store = (
+        await db.execute(select(Store).where(Store.id == device.store_id))
+    ).scalar_one_or_none()
+    if not store:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "STORE_NOT_FOUND",
+                "message": "The store linked to this POS terminal could not be found.",
+            },
+        )
+
+    if current_user.role == "store" and store.owner_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "DEVICE_OWNERSHIP_DENIED",
+                "message": "You are not authorized to initiate payments using another store's terminal.",
+            },
+        )
+
+    if (store.status or "").lower() != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "STORE_NOT_ACTIVE",
+                "message": f"Store '{store.name}' is currently '{store.status}' and cannot process payments.",
+            },
+        )
+
+    if (device.status or "").lower() != "active":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "DEVICE_NOT_ACTIVE",
+                "message": f"POS terminal '{device.name}' is currently '{device.status}'. Only active terminals can create payment requests.",
+            },
+        )
+
+    return device, store
+
+
+@router.get("/devices", response_model=MerchantDevicesPayload)
+async def list_merchant_devices(
+    current_user: User = Depends(require_role(["store", "admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """List stores and POS devices accessible to the authenticated merchant (or admin)."""
+    if (current_user.status or "").lower() != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "ACCOUNT_INACTIVE",
+                "message": "Merchant account must be active to access POS terminals.",
+            },
+        )
+
+    store_stmt = select(Store).order_by(Store.created_at.asc())
+    if current_user.role == "store":
+        store_stmt = store_stmt.where(Store.owner_id == current_user.id)
+    else:
+        store_stmt = store_stmt.where(Store.status == "Active")
+
+    stores = (await db.execute(store_stmt)).scalars().all()
+    store_by_id = {s.id: s for s in stores}
+    store_ids = list(store_by_id.keys())
+
+    devices: list[Device] = []
+    if store_ids:
+        devices = (
+            await db.execute(
+                select(Device)
+                .where(Device.store_id.in_(store_ids))
+                .order_by(Device.created_at.asc())
+            )
+        ).scalars().all()
+
+    return MerchantDevicesPayload(
+        stores=[
+            MerchantStoreSummary(id=s.id, name=s.name, status=s.status)
+            for s in stores
+        ],
+        devices=[
+            MerchantDeviceResponse(
+                id=d.id,
+                store_id=d.store_id,
+                store_name=store_by_id[d.store_id].name if d.store_id in store_by_id else "",
+                name=d.name,
+                device_type=d.device_type,
+                status=d.status,
+                ready=bool(d.ready),
+                message=d.message,
+            )
+            for d in devices
+        ],
+    )
+
+
+@router.post("/devices", response_model=MerchantDeviceResponse)
+async def register_merchant_device(
+    req: MerchantDeviceCreateRequest,
+    current_user: User = Depends(require_role(["store", "admin"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """Allow an approved merchant (or admin) to register a real POS terminal on an active owned store."""
+    if (current_user.status or "").lower() != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "ACCOUNT_INACTIVE",
+                "message": "Your merchant account must be approved and active before registering POS devices.",
+            },
+        )
+
+    clean_name = req.name.strip()
+    if len(clean_name) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": "INVALID_DEVICE_NAME",
+                "message": "Terminal name must be at least 2 characters.",
+            },
+        )
+
+    store: Optional[Store] = None
+    if req.store_id and req.store_id.strip():
+        store = (
+            await db.execute(select(Store).where(Store.id == req.store_id.strip()))
+        ).scalar_one_or_none()
+        if not store:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={"code": "STORE_NOT_FOUND", "message": "Target store not found."},
+            )
+        if current_user.role == "store" and store.owner_id != current_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "STORE_OWNERSHIP_DENIED",
+                    "message": "You cannot register POS devices on another merchant's store.",
+                },
+            )
+    else:
+        owned_stores = (
+            await db.execute(
+                select(Store)
+                .where(Store.owner_id == current_user.id)
+                .order_by(Store.created_at.asc())
+            )
+        ).scalars().all()
+        active_owned = [s for s in owned_stores if (s.status or "").lower() == "active"]
+        store = active_owned[0] if active_owned else (owned_stores[0] if owned_stores else None)
+        if not store:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={
+                    "code": "STORE_NOT_FOUND",
+                    "message": "No store profile is linked to your account. Contact an administrator.",
+                },
+            )
+
+    if (store.status or "").lower() != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "STORE_NOT_ACTIVE",
+                "message": f"Store '{store.name}' is '{store.status}' and must be Active to register terminals.",
+            },
+        )
+
+    now = datetime.now(timezone.utc)
+    device = Device(
+        id=f"DEV-{uuid.uuid4().hex[:8].upper()}",
+        store_id=store.id,
+        name=clean_name,
+        device_type=(req.device_type or "browser-rgb").strip(),
+        hardware_id=(req.hardware_id or "").strip(),
+        status="Active",
+        ready=True,
+        message="Device online and ready",
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(device)
+    db.add(
+        AuditLog(
+            id=str(uuid.uuid4()),
+            actor_id=current_user.id,
+            action="merchant.device_registered",
+            resource_type="device",
+            resource_id=device.id,
+            details={
+                "store_id": store.id,
+                "store_name": store.name,
+                "device_name": device.name,
+                "device_type": device.device_type,
+            },
+        )
+    )
+    await db.commit()
+    await db.refresh(device)
+
+    return MerchantDeviceResponse(
+        id=device.id,
+        store_id=store.id,
+        store_name=store.name,
+        name=device.name,
+        device_type=device.device_type,
+        status=device.status,
+        ready=bool(device.ready),
+        message=device.message,
+    )
+
 
 @router.post("/payments", response_model=PaymentSessionResponse)
 @router.post("", response_model=PaymentSessionResponse)
@@ -52,25 +313,17 @@ async def create_payment_session(
             detail=f"Amount exceeds maximum per-transaction limit of ₹{settings.MAX_PAYMENT_PAISE / 100.0:.2f}"
         )
 
-    # Find store owned by user or associated with device
-    dev_res = await db.execute(select(Device).where(Device.id == req.device_id))
-    device = dev_res.scalar_one_or_none()
-    store_id = device.store_id if device else None
-    
-    if not store_id:
-        store_res = await db.execute(select(Store).where(Store.owner_id == current_user.id))
-        store = store_res.scalars().first()
-        store_id = store.id if store else "STR-101"
-        
+    device, store = await _resolve_device_and_store_for_merchant(req.device_id, current_user, db)
+
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(seconds=settings.PAYMENT_AUTH_TIMEOUT_SECONDS)
-    
+
     session_id = f"PAY-{uuid.uuid4().hex[:10].upper()}"
     challenge_nonce = secrets.token_hex(16)
     payment_session = PaymentSession(
         id=session_id,
-        store_id=store_id,
-        device_id=req.device_id,
+        store_id=store.id,
+        device_id=device.id,
         merchant_user_id=current_user.id,
         customer_user_id=None,
         amount_paise=req.amount_paise,

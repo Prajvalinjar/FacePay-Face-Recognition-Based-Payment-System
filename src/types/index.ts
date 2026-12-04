@@ -415,27 +415,131 @@ export interface AgentOverview {
 
 export interface AdminHourlyVolumePoint {
   hour: string;
-  volume: number;
+  amount_rupees: number;
+  transaction_count?: number;
 }
 
-export interface AdminGeoCluster {
-  city: string;
-  nodes: number;
-  volume: string;
-  sync: string;
+export interface AdminSystemHealthSummary {
+  api_status: string;
+  database_status: string;
+  scrfd_available: boolean;
+  arcface_available: boolean;
+  minifasnet_v2_available: boolean;
+  minifasnet_v1se_available: boolean;
+  pad_ensemble_ready: boolean;
+  pending_biometric_reviews: number;
+  pending_store_approvals: number;
+  checked_at: string;
+  environment: string;
+}
+
+export interface AdminRecentActivityItem {
+  id: string;
+  category: string;
+  title: string;
+  detail: string;
+  status: string;
+  timestamp: string;
 }
 
 export interface AdminOverview {
-  total_registered_users?: number;
-  total_users?: number;
-  active_merchants?: number;
-  transactions_today?: number;
-  transactions_volume_rupees?: number;
-  volume_today_rupees?: number;
-  biometric_match_rate_pct?: number;
-  active_pos_devices?: number;
-  hourly_volume?: AdminHourlyVolumePoint[];
-  geographic_density?: AdminGeoCluster[];
+  total_registered_users: number;
+  active_users: number;
+  pending_users: number;
+  active_merchants: number;
+  active_merchant_names: string[];
+  pending_store_approvals: number;
+  transactions_today: number;
+  transactions_cleared: number;
+  transactions_volume_paise: number;
+  transactions_volume_rupees: number;
+  total_settled_volume_rupees: number;
+  biometric_match_rate_pct: number | null;
+  total_identification_attempts: number;
+  matched_identifications: number;
+  active_pos_devices: number;
+  online_pos_devices: number;
+  selected_date: string;
+  peak_hour_label?: string | null;
+  has_hourly_transactions: boolean;
+  hourly_volume: AdminHourlyVolumePoint[];
+  system_health: AdminSystemHealthSummary;
+  recent_activity: AdminRecentActivityItem[];
+}
+
+export interface AdminBiometricEngineComponent {
+  key: string;
+  name: string;
+  stage: string;
+  checkpoint: string;
+  available: boolean;
+  protection: string;
+  detail: string;
+}
+
+export interface AdminBiometricDiagnostics {
+  engine_status: AdminBiometricEngineComponent[];
+  pad_ensemble_ready: boolean;
+  recognition_diagnostics: {
+    total_attempts: number;
+    matched: number;
+    unknown_user: number;
+    rejected: number;
+    liveness_rejections: number;
+    quality_rejections: number;
+    model_failures: number;
+    match_rate_pct: number | null;
+  };
+  model_info: {
+    model_version: string;
+    preprocessing_version: string;
+    embedding_dim: number;
+    similarity_threshold: number;
+    candidate_separation_margin: number;
+    duplicate_threshold: number;
+    pad_threshold: number;
+    thresholds_editable: boolean;
+  };
+  enrollment_status_counts: Record<string, number>;
+  pending_reviews_count: number;
+  recent_outcomes: Array<{
+    id: string;
+    status: string;
+    match_score: number;
+    store_id: string;
+    device_id: string;
+    created_at: string;
+  }>;
+  recent_security_events: Array<{
+    id: string;
+    action: string;
+    resource_type: string;
+    created_at: string;
+    summary: string;
+  }>;
+  checked_at: string;
+}
+
+export interface AdminSystemInfo {
+  environment: string;
+  backend_version: string;
+  api_status: string;
+  database_status: string;
+  payment_mode: string;
+  demo_mode: boolean;
+  real_money_payments_enabled: boolean;
+  automatic_wallet_settlement_enabled: boolean;
+  biometric_recognition_ready: boolean;
+  cookie_secure: boolean;
+  session_max_age_seconds: number;
+  admin_account: {
+    id: string;
+    name: string;
+    email: string;
+    role: string;
+    status: string;
+  };
+  checked_at: string;
 }
 
 export interface BiometricStatusResponse {
@@ -519,4 +623,54 @@ export interface AdminReviewDecisionResult {
   review_reason?: string | null;
   payment_eligible?: boolean;
   message?: string;
+}
+
+export interface PendingStoreRegistration {
+  user_id: string;
+  name: string;
+  email: string;
+  phone?: string;
+  workspace?: string | null;
+  status: string;
+  registered_at: string;
+  store_id?: string | null;
+  store_name?: string | null;
+  store_status?: string | null;
+}
+
+export interface StoreApprovalDecisionResult {
+  user_id: string;
+  name: string;
+  email: string;
+  status: string;
+  decision: "approve" | "reject" | string;
+  store_id?: string | null;
+  store_name?: string | null;
+  store_status?: string | null;
+  device_id?: string | null;
+  reason?: string | null;
+  audit_log_id: string;
+  message: string;
+}
+
+export interface MerchantStoreSummary {
+  id: string;
+  name: string;
+  status: string;
+}
+
+export interface MerchantDevice {
+  id: string;
+  store_id: string;
+  store_name: string;
+  name: string;
+  device_type: string;
+  status: string;
+  ready: boolean;
+  message: string;
+}
+
+export interface MerchantDevicesPayload {
+  stores: MerchantStoreSummary[];
+  devices: MerchantDevice[];
 }
