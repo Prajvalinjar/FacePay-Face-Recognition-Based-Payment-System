@@ -620,7 +620,7 @@ async def scan_customer_face(
                     if det_f.count > 1
                     else "NO_FACE: Face moved out of frame during capture."
                 )
-                payment.liveness_status = "INCONCLUSIVE"
+                payment.liveness_status = "MULTIPLE_FACES" if det_f.count > 1 else "NO_FACE"
                 payment.attack_type = "NONE"
                 payment.liveness_score = 0.0
                 payment.challenge_nonce = secrets.token_hex(16)
@@ -635,10 +635,16 @@ async def scan_customer_face(
             payment.liveness_status = "SPOOF_DETECTED" if multi_pad.status == "SPOOF" else multi_pad.status
             payment.attack_type = multi_pad.attack_type
             payment.liveness_score = multi_pad.liveness_score
+            diag_reason = multi_pad.reasons[0] if multi_pad.reasons else "Liveness confidence inconclusive. Hold steady in clear lighting."
             payment.failure_reason = (
                 f"SPOOF_DETECTED: Photo or screen detected ({multi_pad.attack_type}). Please use your real face."
                 if multi_pad.status == "SPOOF"
-                else "LIVENESS_INCONCLUSIVE: Multi-frame optical reflection inconclusive. Adjust lighting and hold steady."
+                else f"LIVENESS_INCONCLUSIVE: {diag_reason}"
+            )
+            print(
+                f"[FACEPAY-SCAN-DIAG] session={payment.id} stage=multi_frame_pad "
+                f"status={multi_pad.status} atk={multi_pad.attack_type} score={multi_pad.liveness_score:.3f} "
+                f"metrics={multi_pad.metrics} reason={diag_reason}"
             )
             payment.challenge_nonce = secrets.token_hex(16)
             db.add(
@@ -647,7 +653,7 @@ async def scan_customer_face(
                     actor_id=current_user.id,
                     previous_state="AWAITING_SCAN",
                     new_state="FAILED",
-                    reason=f"Multi-frame PAD failed ({multi_pad.status}/{multi_pad.attack_type}, score={multi_pad.liveness_score:.3f}). Zero debit.",
+                    reason=f"Multi-frame PAD failed ({multi_pad.status}/{multi_pad.attack_type}, score={multi_pad.liveness_score:.3f}): {diag_reason}. Zero debit.",
                 )
             )
             await db.commit()
@@ -707,13 +713,23 @@ async def scan_customer_face(
             )
             db.add(audit)
         elif match_status in ["INCONCLUSIVE", "LIVENESS_INCONCLUSIVE"]:
-            failure_reason = "LIVENESS_INCONCLUSIVE: Optical reflection inconclusive. Please adjust lighting and face the camera directly."
+            diag_reasons = match_outcome.get("reasons") or []
+            diag_detail = (
+                diag_reasons[0]
+                if diag_reasons
+                else match_outcome.get("message") or "Liveness confidence inconclusive. Hold steady in clear, even lighting."
+            )
+            failure_reason = f"LIVENESS_INCONCLUSIVE: {diag_detail}"
+            print(
+                f"[FACEPAY-SCAN-DIAG] session={payment.id} stage=single_frame_pad "
+                f"status={match_status} atk={attack_type} score={liveness_score:.3f} reason={diag_detail}"
+            )
             audit = PaymentAuditLog(
                 payment_session_id=payment.id,
                 actor_id=current_user.id,
                 previous_state="AWAITING_SCAN",
                 new_state="FAILED",
-                reason="Liveness inconclusive. Hold steady under clear lighting."
+                reason=f"Liveness inconclusive ({liveness_score:.3f}): {diag_detail}"
             )
             db.add(audit)
         elif match_status in ["MODEL_UNAVAILABLE", "LIVENESS_UNAVAILABLE"]:

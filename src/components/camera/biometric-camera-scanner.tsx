@@ -105,6 +105,13 @@ export function BiometricCameraScanner({
     }
   }, [isActive, startCamera, status, stopCamera]);
 
+  // Give hardware camera auto-exposure a brief 500ms settling window when stream begins
+  useEffect(() => {
+    if (status === "streaming") {
+      lastCaptureTimeRef.current = Date.now();
+    }
+  }, [status]);
+
   // Real-time detection loop with fast stable-face gating (~160ms cadence, ~480ms trigger)
   useEffect(() => {
     if (!isActive || status !== "streaming" || isPaused) return;

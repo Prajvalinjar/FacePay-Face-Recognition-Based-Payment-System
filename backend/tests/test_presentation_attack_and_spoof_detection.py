@@ -666,3 +666,114 @@ async def test_liveness_bypass_attempts_disagreement_spoof_burst_replay_and_serv
             assert mw_after.balance_paise == 25000
             audits = (await db.execute(select(PaymentAuditLog).where(PaymentAuditLog.payment_session_id == sid))).scalars().all()
             assert len(audits) >= 5
+
+
+@pytest.mark.anyio
+async def test_noisy_webcam_live_passes_and_inconclusive_returns_exact_reason():
+    """
+    Verify:
+    1. Realistic 640x480 webcam capture with moderate indoor noise (where MiniFASNetV2 is high
+       and V1SE sits in [0.40, 0.49] with ensemble >= 0.65) passes as LIVE instead of false INCONCLUSIVE.
+    2. Genuinely inconclusive PAD (< 0.65 ensemble) still fails closed with exact diagnostic reason
+       (never treated as LIVE, never debits wallet, and never returns hardcoded optical-reflection copy).
+    """
+    genuine_face = cv2.imread("ml_engine/test_data/anti_spoof/image_T1.jpg")
+    assert genuine_face is not None
+
+    det_orig = ml_adapter.detector.detect(genuine_face)
+    assert det_orig.count == 1
+    bx, by, bw, bh = det_orig.faces[0].box
+    cx, cy = bx + bw // 2, by + bh // 2
+    h0, w0 = genuine_face.shape[:2]
+    ch43 = int(bh / 0.52)
+    cw43 = int(ch43 * 4 / 3)
+    x04 = max(0, min(w0 - cw43, cx - cw43 // 2))
+    y04 = max(0, min(h0 - ch43, cy - ch43 // 2))
+    wc = cv2.resize(genuine_face[y04:min(h0, y04 + ch43), x04:min(w0, x04 + cw43)], (640, 480))
+    noisy_wc = np.clip(wc.astype(np.float32) + np.random.default_rng(7).normal(0, 14, wc.shape), 0, 255).astype(np.uint8)
+
+    d_n = ml_adapter.detector.detect(noisy_wc)
+    assert d_n.count == 1
+    pad_n = ml_adapter.pad.evaluate_single_frame(noisy_wc, tuple(d_n.faces[0].box))
+    assert pad_n.is_live and pad_n.status == "LIVE"
+    assert pad_n.metrics["minifasnet_v1se_live_score"] >= 0.90
+    assert pad_n.metrics["ensemble_live_prob"] >= 0.65
+
+    emb, st_ok, _ = ml_adapter.extract_embedding_detailed(genuine_face)
+    assert emb is not None and st_ok == "SUCCESS"
+    enc, _ = ml_adapter.create_enrolled_template([emb])
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        sfx = secrets.token_hex(4)
+        merch_id = f"USR-WN-M-{sfx}"
+        cust_id = f"USR-WN-C-{sfx}"
+        store_id = f"STR-WN-{sfx}"
+        dev_id = f"DEV-WN-{sfx}"
+        merch_email = f"wn_m_{sfx}@facepay.local"
+        cust_email = f"wn_c_{sfx}@facepay.local"
+
+        async with AsyncSessionLocal() as db:
+            db.add_all([
+                User(id=merch_id, name="WC Merchant", email=merch_email, password_hash=hash_password("pw123"), role="store", status="active"),
+                User(id=cust_id, name="WC Customer", email=cust_email, password_hash=hash_password("pw123"), role="user", status="active", payment_eligible=True),
+                Store(id=store_id, name="WC Store", owner_id=merch_id, status="Active"),
+                Device(id=dev_id, store_id=store_id, name="WC POS 1", status="Active", ready=True),
+                Wallet(id=f"WLT-WNC-{sfx}", user_id=cust_id, balance_paise=100000, wallet_type="customer"),
+                Wallet(id=f"WLT-WNM-{sfx}", user_id=merch_id, balance_paise=0, wallet_type="merchant"),
+                BiometricTemplate(
+                    id=f"TPL-WN-{sfx}", user_id=cust_id, template_data=enc,
+                    status="Active", model_version=ml_adapter.model_version,
+                    preprocessing_version=ml_adapter.preprocessing_version,
+                ),
+            ])
+            await db.commit()
+        ml_adapter.invalidate_template_cache()
+
+        assert (await client.post("/api/v1/auth/login", json={"email": merch_email, "password": "pw123"})).status_code == 200
+        pay = (await client.post("/api/v1/merchant/payments", json={"amount_paise": 20000, "device_id": dev_id})).json()
+        sid = pay["id"]
+
+        # 1. Noisy genuine webcam passes fast scan -> AWAITING_AUTHORIZATION
+        wc_b64 = to_b64(noisy_wc)
+        ok_res = (await client.post(
+            f"/api/v1/merchant/payments/{sid}/scan",
+            json={
+                "capture": {"image": wc_b64, "sampleId": "WC-NOISY-14", "source": "browser-rgb"},
+                "challenge_nonce": pay["challenge_nonce"],
+            },
+        )).json()
+        assert ok_res["status"] == "AWAITING_AUTHORIZATION"
+        assert ok_res["liveness_status"] == "LIVE"
+
+        # 2. Genuinely inconclusive score (< 0.65) stays blocked (never treated as LIVE) and emits specific non-optical reason
+        pay2 = (await client.post("/api/v1/merchant/payments", json={"amount_paise": 20000, "device_id": dev_id})).json()
+        orig_eval = ml_adapter.pad.evaluate_single_frame
+        from ml_engine.face.presentation_attack_detector import LivenessResult, LivenessStatus
+        try:
+            ml_adapter.pad.evaluate_single_frame = lambda *_a, **_k: LivenessResult(
+                is_live=False,
+                liveness_score=0.58,
+                status=LivenessStatus.INCONCLUSIVE,
+                attack_type=AttackType.INCONCLUSIVE,
+                reasons=["Liveness confidence below threshold (ensemble: 0.58 < 0.65, min_scale: 0.55). Hold steady in clear, even lighting."],
+                metrics={"ensemble_live_prob": 0.58},
+            )
+            inc_res = (await client.post(
+                f"/api/v1/merchant/payments/{pay2['id']}/scan",
+                json={
+                    "capture": {"image": to_b64(genuine_face), "sampleId": "WC-INC-1", "source": "browser-rgb"},
+                    "challenge_nonce": pay2["challenge_nonce"],
+                },
+            )).json()
+        finally:
+            ml_adapter.pad.evaluate_single_frame = orig_eval
+
+        assert inc_res["status"] == "FAILED"
+        assert inc_res["liveness_status"] == "INCONCLUSIVE"
+        assert "Liveness confidence below threshold (ensemble: 0.58 < 0.65" in (inc_res["failure_reason"] or "")
+        assert "Optical reflection" not in (inc_res["failure_reason"] or "")
+
+        async with AsyncSessionLocal() as db:
+            cw_chk = await db.get(Wallet, f"WLT-WNC-{sfx}")
+            assert cw_chk.balance_paise == 100000

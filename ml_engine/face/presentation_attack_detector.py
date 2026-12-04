@@ -217,8 +217,8 @@ class PresentationAttackDetector:
         specular_clip_ratio = float(np.mean(specular_mask))
 
         mean_sat = float(np.mean(sat))
-        print_suspected = (sat_std < 9.0) or (mean_sat < 10.0)
-        screen_suspected = specular_clip_ratio > 0.09
+        print_suspected = (sat_std < 7.5) or (mean_sat < 8.0)
+        screen_suspected = specular_clip_ratio > 0.14
 
         return sat_std, val_std, specular_clip_ratio, print_suspected, screen_suspected
 
@@ -355,10 +355,6 @@ class PresentationAttackDetector:
             bx1, by1, bx2, by2 = self.cropper.get_new_box(image.shape[1], image.shape[0], face_box, scale=2.7)
             full_res_context = image[by1:by2 + 1, bx1:bx2 + 1]
             bezel_detected = self._detect_bezel_edges(full_res_context)
-            if not bezel_detected:
-                bx4_1, by4_1, bx4_2, by4_2 = self.cropper.get_new_box(image.shape[1], image.shape[0], face_box, scale=4.0)
-                full_res_4x = image[by4_1:by4_2 + 1, bx4_1:bx4_2 + 1]
-                bezel_detected = self._detect_bezel_edges(full_res_4x)
             metrics["bezel_detected"] = bezel_detected
 
             # 4. Attack Classification & Decision Synthesis
@@ -391,20 +387,34 @@ class PresentationAttackDetector:
                 )
 
             # Final Decision
+            # Keep strict spoof floor via spoof_votes (argmax != 1 and score < 0.35),
+            # while allowing minor secondary-scale variance down to 0.40 when ensemble >= threshold (0.65).
             if attack_type != AttackType.NONE:
                 status = LivenessStatus.SPOOF
                 is_live = False
-            elif live_prob < self.liveness_threshold or min_model_live < 0.50:
+            elif live_prob < self.liveness_threshold or min_model_live < 0.40:
                 status = LivenessStatus.INCONCLUSIVE
                 attack_type = AttackType.INCONCLUSIVE
                 is_live = False
-                reasons.append(
-                    f"Liveness confidence (ensemble: {live_prob:.2f}, min_scale: {min_model_live:.2f}) inconclusive. Please face camera directly in clear lighting."
-                )
+                if live_prob < self.liveness_threshold:
+                    reasons.append(
+                        f"Liveness confidence below threshold (ensemble: {live_prob:.2f} < {self.liveness_threshold:.2f}, min_scale: {min_model_live:.2f}). Hold steady in clear, even lighting."
+                    )
+                else:
+                    reasons.append(
+                        f"Multi-scale liveness score diverged (ensemble: {live_prob:.2f}, min_scale: {min_model_live:.2f} < 0.40). Center your face in even lighting."
+                    )
             else:
                 status = LivenessStatus.LIVE
                 attack_type = AttackType.NONE
                 is_live = True
+
+            print(
+                f"[FACEPAY-PAD-DIAG] status={status} atk={attack_type} ens={live_prob:.3f} "
+                f"v2={metrics.get('minifasnet_v2_live_score')} v1se={metrics.get('minifasnet_v1se_live_score')} "
+                f"min_scale={min_model_live:.3f} sat_std={sat_std:.1f} spec_clip={spec_clip_ratio:.4f} "
+                f"moire={moire_ratio:.2f} bezel={bezel_detected} reasons={reasons}"
+            )
 
             return LivenessResult(
                 is_live=is_live,
@@ -504,12 +514,17 @@ class PresentationAttackDetector:
         # Check for inconclusive frames
         inconclusive_results = [r for r in individual_results if r.status == LivenessStatus.INCONCLUSIVE]
         if len(inconclusive_results) > num_frames // 2:
+            first_inc_reason = next((r.reasons[0] for r in inconclusive_results if r.reasons), None)
+            inc_msg = (
+                first_inc_reason
+                or f"Multi-frame liveness inconclusive ({len(inconclusive_results)}/{num_frames} frames below confidence floor). Hold steady in clear lighting."
+            )
             return LivenessResult(
                 is_live=False,
                 liveness_score=float(np.mean([r.liveness_score for r in individual_results])),
                 status=LivenessStatus.INCONCLUSIVE,
                 attack_type=AttackType.INCONCLUSIVE,
-                reasons=["Inconclusive liveness across multiple frames. Please steady your position and face camera."],
+                reasons=[inc_msg],
                 metrics={
                     "frames_analyzed": num_frames,
                     "inconclusive_frames_count": len(inconclusive_results),

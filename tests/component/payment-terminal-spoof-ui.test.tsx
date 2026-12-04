@@ -190,4 +190,37 @@ describe("Fast Payment Terminal Spoof Feedback & Error Distinction", () => {
     expect((await screen.findByTestId("scanner-live-hint")).textContent).toContain("No face detected");
     expect(screen.queryByTestId("payment-failed-card")).toBeNull();
   });
+
+  it("displays exact backend LIVENESS_INCONCLUSIVE diagnostic reason instead of hardcoded optical reflection message", async () => {
+    mockReadyDeviceAndPayment("nonce-inc-1");
+    const scanSpy = vi.spyOn(api, "scanPayment").mockResolvedValueOnce({
+      id: "PAY-UI-1",
+      store_id: "STR-1",
+      device_id: "DEV-FAST-1",
+      merchant_user_id: "USR-M-1",
+      amount_paise: 25000,
+      amount_rupees: 250,
+      status: "FAILED",
+      failure_reason:
+        "LIVENESS_INCONCLUSIVE: Liveness confidence below threshold (ensemble: 0.58 < 0.65, min_scale: 0.55). Hold steady in clear, even lighting.",
+      liveness_status: "INCONCLUSIVE",
+      attack_type: "INCONCLUSIVE",
+      liveness_score: 0.58,
+      challenge_nonce: "nonce-inc-2",
+      expires_at: new Date(Date.now() + 120_000).toISOString(),
+      created_at: new Date().toISOString(),
+    });
+
+    renderTerminal();
+    const startBtn = await screen.findByRole("button", { name: /Request Contactless Payment/i });
+    await waitFor(() => expect((startBtn as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(startBtn);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Trigger Mock Scan/i }));
+    await waitFor(() => expect(scanSpy).toHaveBeenCalledTimes(1));
+
+    const hint = await screen.findByTestId("scanner-live-hint");
+    expect(hint.textContent).toContain("Liveness confidence below threshold (ensemble: 0.58 < 0.65");
+    expect(hint.textContent).not.toContain("Optical reflection check failed");
+  });
 });

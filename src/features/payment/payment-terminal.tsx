@@ -236,7 +236,14 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
         data.liveness_status === "LIVENESS_INCONCLUSIVE" ||
         data.liveness_status === "INCONCLUSIVE"
       ) {
-        setLiveHint("⚠️ Liveness Inconclusive: Optical reflection check failed. Please face the camera squarely in even lighting.");
+        const cleanedDetail = data.failure_reason
+          ? data.failure_reason.replace(/^LIVENESS_INCONCLUSIVE:\s*/i, "").trim()
+          : "";
+        setLiveHint(
+          cleanedDetail
+            ? `⚠️ ${cleanedDetail}`
+            : "⚠️ Liveness verification inconclusive — hold steady in clear, even lighting.",
+        );
       } else if (data.failure_reason?.includes("UNKNOWN_USER")) {
         setLiveHint("Unknown User — Face not recognized. Hold steady inside the oval guide.");
       } else {

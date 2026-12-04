@@ -300,7 +300,10 @@ class CropImage:
         src_h, src_w = org_img.shape[:2]
         x1, y1, x2, y2 = self.get_new_box(src_w, src_h, bbox, scale)
         patch = org_img[y1:y2 + 1, x1:x2 + 1]
-        return cv2.resize(patch, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+        # Downscaling large 4.0x webcam/JPEG crops with INTER_LINEAR aliases sensor grain
+        # into checkerboard artifacts that trigger false MiniFASNetV1SE spoof scores.
+        interp = cv2.INTER_AREA if (patch.shape[0] > out_h and patch.shape[1] > out_w) else cv2.INTER_LINEAR
+        return cv2.resize(patch, (out_w, out_h), interpolation=interp)
 
 
 def load_minifasnet_checkpoint(model: nn.Module, checkpoint_path: str, device: torch.device) -> bool:
