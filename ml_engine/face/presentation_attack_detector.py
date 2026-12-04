@@ -355,6 +355,10 @@ class PresentationAttackDetector:
             bx1, by1, bx2, by2 = self.cropper.get_new_box(image.shape[1], image.shape[0], face_box, scale=2.7)
             full_res_context = image[by1:by2 + 1, bx1:bx2 + 1]
             bezel_detected = self._detect_bezel_edges(full_res_context)
+            if not bezel_detected:
+                bx4_1, by4_1, bx4_2, by4_2 = self.cropper.get_new_box(image.shape[1], image.shape[0], face_box, scale=4.0)
+                full_res_4x = image[by4_1:by4_2 + 1, bx4_1:bx4_2 + 1]
+                bezel_detected = self._detect_bezel_edges(full_res_4x)
             metrics["bezel_detected"] = bezel_detected
 
             # 4. Attack Classification & Decision Synthesis
@@ -452,6 +456,8 @@ class PresentationAttackDetector:
         for i in range(len(frames) - 1):
             f1_gray = cv2.cvtColor(frames[i], cv2.COLOR_BGR2GRAY)
             f2_gray = cv2.cvtColor(frames[i + 1], cv2.COLOR_BGR2GRAY)
+            if f1_gray.shape != f2_gray.shape:
+                f2_gray = cv2.resize(f2_gray, (f1_gray.shape[1], f1_gray.shape[0]))
             diff = cv2.absdiff(f1_gray, f2_gray)
             mean_diff = float(np.mean(diff))
             frame_diffs.append(mean_diff)

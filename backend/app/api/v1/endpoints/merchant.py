@@ -8,11 +8,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 from backend.app.db.session import get_db
 from backend.app.core.config import settings
-from backend.app.core.liveness_challenge import (
-    extract_challenge_metadata,
-    issue_liveness_challenge,
-    verify_liveness_challenge,
-)
 from backend.app.core.rate_limit import rate_limiter, client_identifier
 from backend.app.core.deps import get_current_user, require_role
 from backend.app.db.models.user import User
@@ -309,9 +304,6 @@ def _build_payment_session_response(
     receipt: Optional[ReceiptResponse] = None,
     include_auth_token: bool = False,
 ) -> PaymentSessionResponse:
-    c_action, c_instruction, c_expires_at = extract_challenge_metadata(
-        payment.id, payment.challenge_nonce
-    )
     return PaymentSessionResponse(
         id=payment.id,
         store_id=payment.store_id,
@@ -325,9 +317,6 @@ def _build_payment_session_response(
         failure_reason=failure_reason if failure_reason is not None else payment.failure_reason,
         receipt=receipt,
         challenge_nonce=payment.challenge_nonce,
-        challenge_action=c_action,
-        challenge_instruction=c_instruction,
-        challenge_expires_at=c_expires_at,
         capture_auth_token=payment.capture_auth_token if include_auth_token else None,
         liveness_status=payment.liveness_status,
         liveness_score=payment.liveness_score,
@@ -335,73 +324,6 @@ def _build_payment_session_response(
         expires_at=payment.expires_at.isoformat(),
         created_at=payment.created_at.isoformat(),
     )
-
-
-@router.post("/payments/{session_id}/challenge", response_model=PaymentSessionResponse)
-@router.post("/{session_id}/challenge", response_model=PaymentSessionResponse)
-async def refresh_payment_liveness_challenge(
-    session_id: str,
-    current_user: User = Depends(require_role(["store", "admin"])),
-    db: AsyncSession = Depends(get_db),
-):
-    """Issue a fresh unpredictable server-side active liveness challenge for a scan or retry."""
-    res = await db.execute(select(PaymentSession).where(PaymentSession.id == session_id))
-    payment = res.scalar_one_or_none()
-    if not payment:
-        raise HTTPException(status_code=404, detail="Payment session not found")
-
-    if current_user.role != "admin" and payment.merchant_user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "code": "FORBIDDEN",
-                "message": "Only the initiating merchant store or an administrator can refresh this liveness challenge.",
-            },
-        )
-
-    if payment.status == "SUCCEEDED":
-        receipt_resp = None
-        if payment.receipt_id:
-            r_res = await db.execute(select(Receipt).where(Receipt.id == payment.receipt_id))
-            r = r_res.scalar_one_or_none()
-            if r:
-                receipt_resp = ReceiptResponse(
-                    id=r.id,
-                    receipt_number=r.receipt_number,
-                    merchant_name=r.merchant_name,
-                    customer_name=r.customer_name,
-                    amount_paise=r.amount_paise,
-                    amount_rupees=r.amount_paise / 100.0,
-                    timestamp=r.timestamp.isoformat(),
-                )
-        return _build_payment_session_response(payment, receipt=receipt_resp)
-
-    now = datetime.now(timezone.utc)
-    if ensure_utc(payment.expires_at) < now:
-        payment.status = "EXPIRED"
-        payment.failure_reason = "Payment session timed out before scan"
-        await db.commit()
-        return _build_payment_session_response(payment)
-
-    retryable_states = {"CREATED", "AWAITING_SCAN", "AWAITING_AUTHORIZATION", "FAILED"}
-    if payment.status not in retryable_states:
-        raise HTTPException(status_code=400, detail=f"Cannot issue liveness challenge in session status '{payment.status}'")
-
-    if payment.status == "FAILED":
-        non_retryable = ("INSUFFICIENT_FUNDS", "UNVALIDATED_BIOMETRIC")
-        if payment.failure_reason and any(tag in payment.failure_reason for tag in non_retryable):
-            raise HTTPException(status_code=400, detail=f"Cannot retry scan in session failure state '{payment.failure_reason}'")
-
-    payment.status = "AWAITING_SCAN"
-    payment.failure_reason = None
-    payment.customer_user_id = None
-    payment.capture_auth_token = None
-    payment.liveness_status = None
-    payment.liveness_score = None
-    payment.attack_type = None
-    payment.challenge_nonce, _, _, _ = issue_liveness_challenge(payment.id)
-    await db.commit()
-    return _build_payment_session_response(payment)
 
 
 @router.post("/payments", response_model=PaymentSessionResponse)
@@ -429,7 +351,7 @@ async def create_payment_session(
     expires_at = now + timedelta(seconds=settings.PAYMENT_AUTH_TIMEOUT_SECONDS)
 
     session_id = f"PAY-{uuid.uuid4().hex[:10].upper()}"
-    challenge_nonce, _, _, _ = issue_liveness_challenge(session_id)
+    challenge_nonce = secrets.token_hex(16)
     payment_session = PaymentSession(
         id=session_id,
         store_id=store.id,
@@ -529,7 +451,7 @@ async def scan_customer_face(
         scan_retryable_reasons = [
             "RETRY_REQUIRED", "UNKNOWN_USER", "SPOOF", "SPOOF_DETECTED", "REPLAY_ATTACK_DETECTED",
             "INCONCLUSIVE", "LIVENESS_INCONCLUSIVE", "MODEL_UNAVAILABLE", "LIVENESS_UNAVAILABLE", "POOR_QUALITY", "NO_FACE",
-            "MULTIPLE_FACES", "INVALID_CHALLENGE_NONCE", "CHALLENGE_FAILED", "CHALLENGE_EXPIRED"
+            "MULTIPLE_FACES", "INVALID_CHALLENGE_NONCE"
         ]
         if payment.status == "FAILED" and payment.failure_reason and any(k in payment.failure_reason for k in scan_retryable_reasons):
             payment.status = "AWAITING_SCAN"
@@ -589,7 +511,7 @@ async def scan_customer_face(
         payment.liveness_status = "SPOOF_DETECTED"
         payment.attack_type = "NONE"
         payment.liveness_score = 0.0
-        payment.challenge_nonce, _, _, _ = issue_liveness_challenge(payment.id)
+        payment.challenge_nonce = secrets.token_hex(16)
         db.add(
             PaymentAuditLog(
                 payment_session_id=payment.id,
@@ -615,7 +537,7 @@ async def scan_customer_face(
         payment.liveness_status = "SPOOF_DETECTED"
         payment.attack_type = "VIDEO_REPLAY"
         payment.liveness_score = 0.0
-        payment.challenge_nonce, _, _, _ = issue_liveness_challenge(payment.id)
+        payment.challenge_nonce = secrets.token_hex(16)
         audit = PaymentAuditLog(
             payment_session_id=payment.id,
             actor_id=current_user.id,
@@ -628,33 +550,23 @@ async def scan_customer_face(
         return _build_payment_session_response(payment, status_override="FAILED")
     payment.capture_hash = img_hash
 
-    # Cryptographic Single-Use Active-Liveness Challenge Verification (HMAC-bound, TTL-checked, consumed)
+    # Cryptographic Single-Use Challenge Nonce Verification (required & consumed)
     expected_nonce = payment.challenge_nonce
     provided_nonce = req.challenge_nonce.strip() if isinstance(req.challenge_nonce, str) else ""
-    challenge_ok, challenge_action, challenge_err_code = verify_liveness_challenge(
-        payment.id, provided_nonce, expected_nonce
-    )
-    if not challenge_ok or not challenge_action:
+    if not expected_nonce or not provided_nonce or not secrets.compare_digest(provided_nonce, expected_nonce):
         payment.status = "FAILED"
-        if challenge_err_code == "CHALLENGE_EXPIRED":
-            payment.failure_reason = "CHALLENGE_EXPIRED: Active liveness challenge timed out. Follow the new prompt and retry."
-            payment.liveness_status = "INCONCLUSIVE"
-            payment.attack_type = "NONE"
-            audit_reason = "Active liveness challenge expired before scan submission. Fresh challenge issued. Zero debit."
-        else:
-            payment.failure_reason = "INVALID_CHALLENGE_NONCE: Missing, reused, or mismatched security challenge nonce. Replay suspected."
-            payment.liveness_status = "SPOOF_DETECTED"
-            payment.attack_type = "VIDEO_REPLAY"
-            audit_reason = "Security alert: Invalid or reused scan challenge nonce rejected. Zero debit."
+        payment.failure_reason = "INVALID_CHALLENGE_NONCE: Missing, reused, or mismatched security challenge nonce. Replay suspected."
+        payment.liveness_status = "SPOOF_DETECTED"
+        payment.attack_type = "VIDEO_REPLAY"
         payment.liveness_score = 0.0
-        payment.challenge_nonce, _, _, _ = issue_liveness_challenge(payment.id)
+        payment.challenge_nonce = secrets.token_hex(16)
         db.add(
             PaymentAuditLog(
                 payment_session_id=payment.id,
                 actor_id=current_user.id,
                 previous_state="AWAITING_SCAN",
                 new_state="FAILED",
-                reason=audit_reason,
+                reason="Security alert: Invalid or reused scan challenge nonce rejected. Zero debit.",
             )
         )
         await db.commit()
@@ -662,68 +574,98 @@ async def scan_customer_face(
     # Consume single-use challenge nonce immediately
     payment.challenge_nonce = None
 
-    # Enforce server-verified active liveness multi-frame capture sequence (never accept single-frame bypass)
-    min_frames = 6 if challenge_action == "BLINK_TWICE" else 4
-    if not req.frames or len(req.frames) < min_frames or len(req.frames) > 20:
-        payment.status = "FAILED"
-        payment.failure_reason = (
-            f"CHALLENGE_FAILED: Active liveness '{challenge_action}' requires {min_frames} to 20 live camera frames."
-        )
-        payment.liveness_status = "INCONCLUSIVE"
-        payment.attack_type = "NONE"
-        payment.liveness_score = 0.0
-        payment.challenge_nonce, _, _, _ = issue_liveness_challenge(payment.id)
-        db.add(
-            PaymentAuditLog(
-                payment_session_id=payment.id,
-                actor_id=current_user.id,
-                previous_state="AWAITING_SCAN",
-                new_state="FAILED",
-                reason=f"Rejected scan with insufficient active-liveness frames ({len(req.frames) if req.frames else 0}/{min_frames} for {challenge_action}). Zero debit.",
-            )
-        )
-        await db.commit()
-        return _build_payment_session_response(payment, status_override="FAILED")
+    # Fast multi-frame passive PAD when burst frames are submitted by camera scanner
+    if req.frames is not None:
+        if len(req.frames) < 2 or len(req.frames) > 6:
+            payment.status = "FAILED"
+            payment.failure_reason = "LIVENESS_INCONCLUSIVE: Multi-frame capture requires 2 to 6 frames."
+            payment.liveness_status = "INCONCLUSIVE"
+            payment.attack_type = "INCONCLUSIVE"
+            payment.liveness_score = 0.0
+            payment.challenge_nonce = secrets.token_hex(16)
+            await db.commit()
+            return _build_payment_session_response(payment, status_override="FAILED")
 
-    burst_hashes = {hashlib.sha256(f.encode("utf-8")).hexdigest() for f in req.frames if f}
-    if len(burst_hashes) < min_frames:
-        payment.status = "FAILED"
-        payment.failure_reason = "REPLAY_ATTACK_DETECTED: Duplicate identical frames submitted in active liveness capture."
-        payment.liveness_status = "SPOOF_DETECTED"
-        payment.attack_type = "VIDEO_REPLAY"
-        payment.liveness_score = 0.0
-        payment.challenge_nonce, _, _, _ = issue_liveness_challenge(payment.id)
-        db.add(
-            PaymentAuditLog(
-                payment_session_id=payment.id,
-                actor_id=current_user.id,
-                previous_state="AWAITING_SCAN",
-                new_state="FAILED",
-                reason="Security alert: Duplicated frames inside active-liveness capture burst (VIDEO_REPLAY). Zero debit.",
+        burst_hashes = {hashlib.sha256(f.encode("utf-8")).hexdigest() for f in req.frames if f}
+        if len(burst_hashes) < 2:
+            payment.status = "FAILED"
+            payment.failure_reason = "REPLAY_ATTACK_DETECTED: Duplicate identical frames submitted in capture burst."
+            payment.liveness_status = "SPOOF_DETECTED"
+            payment.attack_type = "VIDEO_REPLAY"
+            payment.liveness_score = 0.0
+            payment.challenge_nonce = secrets.token_hex(16)
+            db.add(
+                PaymentAuditLog(
+                    payment_session_id=payment.id,
+                    actor_id=current_user.id,
+                    previous_state="AWAITING_SCAN",
+                    new_state="FAILED",
+                    reason="Security alert: Duplicated burst frames (VIDEO_REPLAY) detected. Zero debit.",
+                )
             )
-        )
-        await db.commit()
-        return _build_payment_session_response(payment, status_override="FAILED")
+            await db.commit()
+            return _build_payment_session_response(payment, status_override="FAILED")
 
-    burst_imgs = []
-    for raw_frame in req.frames:
-        dec = ml_adapter.decode_base64_image(raw_frame)
-        if dec is None:
-            raise HTTPException(status_code=422, detail="Invalid frame encoding in capture burst")
-        burst_imgs.append(dec)
+        burst_imgs = []
+        burst_boxes = []
+        for raw_frame in req.frames:
+            dec = ml_adapter.decode_base64_image(raw_frame)
+            if dec is None:
+                raise HTTPException(status_code=422, detail="Invalid frame encoding in capture burst")
+            det_f = ml_adapter.detector.detect(dec)
+            if det_f.count != 1:
+                payment.status = "FAILED"
+                payment.failure_reason = (
+                    "MULTIPLE_FACES: Multiple faces detected in burst."
+                    if det_f.count > 1
+                    else "NO_FACE: Face moved out of frame during capture."
+                )
+                payment.liveness_status = "INCONCLUSIVE"
+                payment.attack_type = "NONE"
+                payment.liveness_score = 0.0
+                payment.challenge_nonce = secrets.token_hex(16)
+                await db.commit()
+                return _build_payment_session_response(payment, status_override="FAILED")
+            burst_imgs.append(dec)
+            burst_boxes.append(tuple(det_f.faces[0].box))
+
+        multi_pad = ml_adapter.pad.evaluate_multi_frame(burst_imgs, burst_boxes)
+        if not multi_pad.is_live:
+            payment.status = "FAILED"
+            payment.liveness_status = "SPOOF_DETECTED" if multi_pad.status == "SPOOF" else multi_pad.status
+            payment.attack_type = multi_pad.attack_type
+            payment.liveness_score = multi_pad.liveness_score
+            payment.failure_reason = (
+                f"SPOOF_DETECTED: Photo or screen detected ({multi_pad.attack_type}). Please use your real face."
+                if multi_pad.status == "SPOOF"
+                else "LIVENESS_INCONCLUSIVE: Multi-frame optical reflection inconclusive. Adjust lighting and hold steady."
+            )
+            payment.challenge_nonce = secrets.token_hex(16)
+            db.add(
+                PaymentAuditLog(
+                    payment_session_id=payment.id,
+                    actor_id=current_user.id,
+                    previous_state="AWAITING_SCAN",
+                    new_state="FAILED",
+                    reason=f"Multi-frame PAD failed ({multi_pad.status}/{multi_pad.attack_type}, score={multi_pad.liveness_score:.3f}). Zero debit.",
+                )
+            )
+            await db.commit()
+            return _build_payment_session_response(payment, status_override="FAILED")
 
     # Load actively enrolled FacePay customer templates via high-performance vector cache
     enrolled_data, enrolled_matrix, enrolled_meta = await ml_adapter.get_enrolled_templates_cached(db)
 
-    # Run sequential biometric pipeline with BOTH server-verified active liveness + passive PAD strictly enforced:
-    # Landmark/Pose Challenge -> Intra-Sequence Identity Consistency -> Multi-frame MiniFASNet PAD -> ArcFace -> 1:N Match
-    match_outcome = ml_adapter.verify_active_challenge_and_identify(
-        action=challenge_action,
-        frames=burst_imgs,
+    # Run fast sequential biometric pipeline with passive MiniFASNet PAD strictly enforced (allow_test_bypass=False):
+    # Detection -> Quality Gate -> MiniFASNetV2/V1SE PAD -> ArcFace MobileFaceNet -> 1:N Vector Match
+    match_outcome = ml_adapter.identify(
+        query_image=img,
         enrolled_templates=enrolled_data,
         threshold=settings.BIOMETRIC_MATCH_THRESHOLD,
+        input_mode="RAW_RGB",
         enrolled_matrix=enrolled_matrix,
         enrolled_meta=enrolled_meta,
+        allow_test_bypass=False,
     )
     
     log_id = f"ID-{uuid.uuid4().hex[:10].upper()}"
@@ -755,7 +697,7 @@ async def scan_customer_face(
 
     if match_status not in ["MATCH", "MATCHED"]:
         if match_status in ["SPOOF", "SPOOF_DETECTED", "REPLAY_DETECTED"]:
-            failure_reason = f"SPOOF_DETECTED: Physical live face required ({attack_type}). Printed photos and screen displays are prohibited."
+            failure_reason = f"SPOOF_DETECTED: Photo or screen detected ({attack_type}). Please use your real face."
             audit = PaymentAuditLog(
                 payment_session_id=payment.id,
                 actor_id=current_user.id,
@@ -764,17 +706,6 @@ async def scan_customer_face(
                 reason=f"Security alert: Presentation attack ({attack_type}) detected. Liveness score: {liveness_score:.3f}. Zero funds debited."
             )
             db.add(audit)
-        elif match_status == "CHALLENGE_FAILED":
-            failure_reason = f"CHALLENGE_FAILED: {match_outcome.get('message', 'Active liveness action not verified. Follow the prompt and try again.')}"
-            db.add(
-                PaymentAuditLog(
-                    payment_session_id=payment.id,
-                    actor_id=current_user.id,
-                    previous_state="AWAITING_SCAN",
-                    new_state="FAILED",
-                    reason=f"Active liveness challenge ({challenge_action}) failed: {failure_reason}. Zero debit.",
-                )
-            )
         elif match_status in ["INCONCLUSIVE", "LIVENESS_INCONCLUSIVE"]:
             failure_reason = "LIVENESS_INCONCLUSIVE: Optical reflection inconclusive. Please adjust lighting and face the camera directly."
             audit = PaymentAuditLog(
@@ -786,7 +717,7 @@ async def scan_customer_face(
             )
             db.add(audit)
         elif match_status in ["MODEL_UNAVAILABLE", "LIVENESS_UNAVAILABLE"]:
-            failure_reason = "LIVENESS_UNAVAILABLE: Presentation-attack or landmark model unavailable. Authorization declined."
+            failure_reason = "LIVENESS_UNAVAILABLE: Presentation-attack model unavailable. Authorization declined."
         elif match_status == "UNVALIDATED_BIOMETRIC":
             failure_reason = "UNVALIDATED_BIOMETRIC: Account biometric enrollment is pending administrative review. Face payments are disabled."
         elif match_status == "VERSION_MISMATCH":
@@ -806,30 +737,28 @@ async def scan_customer_face(
 
         payment.status = "FAILED"
         payment.failure_reason = failure_reason
-        payment.challenge_nonce, _, _, _ = issue_liveness_challenge(payment.id)
+        payment.challenge_nonce = secrets.token_hex(16)
         await db.commit()
         
         return _build_payment_session_response(payment, status_override="FAILED")
 
-    # Strict server-side liveness verification invariant:
-    # Require BOTH passive PAD (LIVE) AND server-verified active liveness before advancing.
-    active_info = match_outcome.get("active_liveness") or {}
+    # Strict server-side passive PAD verification invariant:
+    # Never advance on face recognition match alone unless PAD explicitly passed LIVE.
     if (
-        not bool(active_info.get("passed"))
-        or liveness_status != "LIVE"
+        liveness_status != "LIVE"
         or attack_type != "NONE"
         or float(liveness_score or 0.0) < float(settings.BIOMETRIC_PAD_THRESHOLD)
     ):
         payment.status = "FAILED"
-        payment.failure_reason = "SPOOF_DETECTED: Biometric passive + active liveness verification was not satisfied."
-        payment.challenge_nonce, _, _, _ = issue_liveness_challenge(payment.id)
+        payment.failure_reason = "SPOOF_DETECTED: Biometric passive liveness verification was not satisfied."
+        payment.challenge_nonce = secrets.token_hex(16)
         db.add(
             PaymentAuditLog(
                 payment_session_id=payment.id,
                 actor_id=current_user.id,
                 previous_state="AWAITING_SCAN",
                 new_state="FAILED",
-                reason=f"Blocked authorization transition without satisfied passive+active liveness (active={active_info.get('passed')}, status={liveness_status}, score={liveness_score}). Zero debit.",
+                reason=f"Blocked authorization transition without valid LIVE PAD outcome (status={liveness_status}, score={liveness_score}). Zero debit.",
             )
         )
         await db.commit()
@@ -844,7 +773,7 @@ async def scan_customer_face(
     if not customer_user or not bool(getattr(customer_user, "payment_eligible", False)):
         payment.status = "FAILED"
         payment.failure_reason = "UNVALIDATED_BIOMETRIC: Customer biometric enrollment is awaiting supervised verification. Face payments are disabled."
-        payment.challenge_nonce, _, _, _ = issue_liveness_challenge(payment.id)
+        payment.challenge_nonce = secrets.token_hex(16)
         db.add(PaymentAuditLog(
             payment_session_id=payment.id,
             actor_id=current_user.id,

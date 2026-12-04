@@ -18,7 +18,6 @@ from ml_engine.face.face_validator import FaceValidator, FaceValidityStatus
 from ml_engine.face.face_recognizer import FaceRecognizer
 from ml_engine.face.face_matcher import FaceMatcher, build_vectorized_face_index
 from ml_engine.face.presentation_attack_detector import PresentationAttackDetector, LivenessResult
-from ml_engine.face.active_liveness import ActiveLivenessVerifier
 from backend.app.core.config import settings
 from backend.app.core.security import encrypt_biometric_template, decrypt_biometric_template
 
@@ -44,7 +43,6 @@ class MLBiometricAdapter:
         self.validator = FaceValidator()
         self.recognizer = FaceRecognizer()
         self.pad = PresentationAttackDetector(liveness_threshold=self.pad_threshold)
-        self.active_liveness = ActiveLivenessVerifier()
         self.matcher = FaceMatcher(
             default_threshold=self.calibrated_threshold,
             candidate_margin=self.candidate_separation_margin,
@@ -71,16 +69,6 @@ class MLBiometricAdapter:
             _ = self.recognizer.extract_feature(dummy_face)
             # 3. Warm MiniFASNet PAD
             _ = self.pad.evaluate(dummy_face, dummy_frame)
-            # 4. Warm 2d106det landmark model if loaded
-            if self.active_liveness.is_available():
-                from ml_engine.face.face_detector import DetectedFace
-                dummy_det = DetectedFace(
-                    box=[160, 120, 200, 220],
-                    landmarks=[[210, 190], [290, 190], [250, 230], [220, 280], [280, 280]],
-                    confidence=0.99,
-                    raw_face_array=np.zeros(15, dtype=np.float32),
-                )
-                _ = self.active_liveness.extract_ear(dummy_frame, dummy_det)
             print("[FACEPAY-WARMUP] Biometric inference graphs successfully warmed up.")
         except Exception as e:
             print(f"[FACEPAY-WARMUP-WARNING] Warmup exception (non-fatal): {e}")
@@ -597,70 +585,6 @@ class MLBiometricAdapter:
             f"top_candidate={top_cand.get('user_id') if top_cand else None} "
             f"second_candidate={second_cand.get('user_id') if second_cand else None}"
         )
-        return match_res
-
-    def verify_active_challenge_and_identify(
-        self,
-        action: str,
-        frames: List[np.ndarray],
-        enrolled_templates: List[Dict[str, Any]],
-        threshold: Optional[float] = None,
-        enrolled_matrix: Optional[np.ndarray] = None,
-        enrolled_meta: Optional[List[Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
-        """
-        Server-verified active liveness + passive multi-frame PAD + 1:N ArcFace identification.
-        Fails closed if active action, temporal anti-replay, passive PAD, or recognition fails.
-        """
-        active_thresh = threshold if threshold is not None else self.calibrated_threshold
-        act_res = self.active_liveness.verify_sequence(
-            action=action,
-            frames=frames,
-            detector=self.detector,
-            aligner=self.aligner,
-            recognizer=self.recognizer,
-            pad=self.pad,
-        )
-        if not act_res.passed:
-            return {
-                "matched": False,
-                "status": act_res.status,
-                "matched_user_id": None,
-                "matched_username": None,
-                "similarity_score": 0.0,
-                "threshold": active_thresh,
-                "attack_type": act_res.attack_type,
-                "liveness_score": act_res.liveness_score,
-                "liveness_status": act_res.liveness_status,
-                "message": act_res.reason,
-                "active_liveness": {
-                    "passed": False,
-                    "action": act_res.action,
-                    **act_res.diagnostics,
-                },
-            }
-
-        best_frame = frames[act_res.best_frame_idx]
-        match_res = self.identify(
-            query_image=best_frame,
-            enrolled_templates=enrolled_templates,
-            threshold=active_thresh,
-            input_mode="RAW_RGB",
-            enrolled_matrix=enrolled_matrix,
-            enrolled_meta=enrolled_meta,
-            allow_test_bypass=False,
-        )
-        match_res["active_liveness"] = {
-            "passed": True,
-            "action": act_res.action,
-            **act_res.diagnostics,
-        }
-        # Preserve stricter multi-frame PAD score if identify passed single-frame PAD
-        if match_res.get("liveness_status") == "LIVE" and act_res.liveness_score > 0:
-            match_res["liveness_score"] = round(
-                min(float(match_res.get("liveness_score", 1.0)), float(act_res.liveness_score)),
-                4,
-            )
         return match_res
 
 

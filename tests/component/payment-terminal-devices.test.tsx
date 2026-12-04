@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NextRequest } from "next/server";
-import { DELETE, GET, POST } from "@/app/api/[...path]/route";
+import { DELETE, POST } from "@/app/api/[...path]/route";
 import { parseResponse } from "@/lib/api/protocol";
 import { api } from "@/lib/api/client";
 import { PaymentTerminalFeature } from "@/features/payment/payment-terminal";
@@ -235,40 +235,20 @@ describe("Merchant POS device selection, registration, and no hardcoded DEV-101"
     expect(parsedSession.liveness_status).toBe("LIVE");
   });
 
-  it("enforces POST on /challenge proxy, preserves challenge metadata, and displays active prompt", async () => {
-    const badGet = await GET(
-      new NextRequest("http://localhost:3000/api/merchant/payments/PAY-ACT-1/challenge", { method: "GET" }),
-      { params: Promise.resolve({ path: ["merchant", "payments", "PAY-ACT-1", "challenge"] }) },
+  it("shows fast scanner without challenge banner, displays immediate red spoof card, and resets on Try Again", async () => {
+    const blockedChallenge = await POST(
+      new NextRequest("http://localhost:3000/api/merchant/payments/PAY-1/challenge", { method: "POST" }),
+      { params: Promise.resolve({ path: ["merchant", "payments", "PAY-1", "challenge"] }) },
     );
-    expect(badGet.status).toBe(405);
-
-    const parsedChallenge = parseResponse("merchant/payments/PAY-ACT-1/challenge", "POST", {
-      id: "PAY-ACT-1",
-      store_id: "STR-1",
-      device_id: "DEV-1",
-      merchant_user_id: "USR-M-1",
-      amount_paise: 15000,
-      amount_rupees: 150,
-      status: "AWAITING_SCAN",
-      challenge_nonce: "B2.1700000000.salt.sig",
-      challenge_action: "BLINK_TWICE",
-      challenge_instruction: "Look at the camera and blink twice naturally",
-      challenge_expires_at: new Date(Date.now() + 45_000).toISOString(),
-      expires_at: new Date(Date.now() + 60_000).toISOString(),
-      created_at: new Date().toISOString(),
-    }) as { challenge_action?: string; challenge_instruction?: string; challenge_expires_at?: string };
-
-    expect(parsedChallenge.challenge_action).toBe("BLINK_TWICE");
-    expect(parsedChallenge.challenge_instruction).toContain("blink twice");
-    expect(parsedChallenge.challenge_expires_at).toBeTruthy();
+    expect(blockedChallenge.status).toBe(404);
 
     vi.spyOn(api, "merchantDevices").mockResolvedValue({
-      stores: [{ id: "STR-1", name: "Active Store", status: "Active" }],
+      stores: [{ id: "STR-1", name: "Fast Store", status: "Active" }],
       devices: [
         {
-          id: "DEV-ACTIVE-1",
+          id: "DEV-FAST-1",
           store_id: "STR-1",
-          store_name: "Active Store",
+          store_name: "Fast Store",
           name: "Counter 1",
           device_type: "browser-rgb",
           status: "Active",
@@ -278,17 +258,15 @@ describe("Merchant POS device selection, registration, and no hardcoded DEV-101"
       ],
     });
     vi.spyOn(api, "createPayment").mockResolvedValue({
-      id: "PAY-TERM-1",
+      id: "PAY-FAST-1",
       store_id: "STR-1",
-      device_id: "DEV-ACTIVE-1",
+      device_id: "DEV-FAST-1",
       merchant_user_id: "USR-M-1",
       amount_paise: 25000,
       amount_rupees: 250,
       status: "AWAITING_SCAN",
-      challenge_nonce: "TL.1700000000.salt.sig",
-      challenge_action: "TURN_LEFT",
-      challenge_instruction: "Turn your head left, then look back at the camera",
-      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      challenge_nonce: "nonce-initial",
+      expires_at: new Date(Date.now() + 120_000).toISOString(),
       created_at: new Date().toISOString(),
     });
 
@@ -308,7 +286,9 @@ describe("Merchant POS device selection, registration, and no hardcoded DEV-101"
     await waitFor(() => expect((submitBtn as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(submitBtn);
 
-    const banner = await screen.findByTestId("payment-challenge-banner");
-    expect(banner.textContent).toContain("Turn your head left, then look back at the camera");
+    await waitFor(() => {
+      expect(screen.queryByTestId("payment-challenge-banner")).toBeNull();
+      expect(screen.queryByTestId("active-liveness-prompt")).toBeNull();
+    });
   });
 });

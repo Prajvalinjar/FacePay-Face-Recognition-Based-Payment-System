@@ -180,9 +180,6 @@ export interface PaymentSession {
   failure_reason?: string | null;
   receipt?: Receipt | null;
   challenge_nonce?: string | null;
-  challenge_action?: string | null;
-  challenge_instruction?: string | null;
-  challenge_expires_at?: string | null;
   liveness_status?: string | null;
   liveness_score?: number | null;
   attack_type?: string | null;

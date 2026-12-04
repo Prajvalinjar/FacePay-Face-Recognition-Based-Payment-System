@@ -265,12 +265,6 @@ export const api = {
         ...(frames && frames.length >= 2 ? { frames } : {}),
       },
     ),
-  refreshPaymentChallenge: (session_id: string) =>
-    request<import("@/types").PaymentSession>(
-      `merchant/payments/${encodeURIComponent(session_id)}/challenge`,
-      "POST",
-      {},
-    ),
   authorizePayment: (session_id: string, confirmed: boolean, pin?: string, capture_auth_token?: string) =>
     request<import("@/types").PaymentSession>(
       `merchant/payments/${encodeURIComponent(session_id)}/authorize`,

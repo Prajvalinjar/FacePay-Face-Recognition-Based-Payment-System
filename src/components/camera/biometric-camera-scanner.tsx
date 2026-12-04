@@ -19,26 +19,16 @@ interface BiometricCameraScannerProps {
   isActive: boolean;
   isScanning: boolean;
   liveHint?: string | null;
-  challengeAction?: string | null;
-  challengeInstruction?: string | null;
-  challengeNonce?: string | null;
+  scanResetToken?: string | null;
   onCaptureFrame: (capture: Capture, frames?: string[]) => void;
   onCancelScan?: () => void;
 }
-
-const DEFAULT_CHALLENGE_INSTRUCTIONS: Record<string, string> = {
-  BLINK_TWICE: "Look at the camera and blink twice naturally",
-  TURN_LEFT: "Turn your head left, then look back at the camera",
-  TURN_RIGHT: "Turn your head right, then look back at the camera",
-};
 
 export function BiometricCameraScanner({
   isActive,
   isScanning,
   liveHint,
-  challengeAction,
-  challengeInstruction,
-  challengeNonce,
+  scanResetToken,
   onCaptureFrame,
   onCancelScan,
 }: BiometricCameraScannerProps) {
@@ -46,7 +36,6 @@ export function BiometricCameraScanner({
   const [facePresence, setFacePresence] = useState<{ detected: boolean; centered: boolean } | null>(null);
   const [flashActive, setFlashActive] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
-  const [challengeCapturedCount, setChallengeCapturedCount] = useState(0);
   const [pipelineState, setPipelineState] = useState<
     "waiting" | "detecting" | "quality_check" | "stable" | "verifying"
   >("waiting");
@@ -55,15 +44,7 @@ export function BiometricCameraScanner({
   const inFlightRef = useRef(isScanning);
   const consecutiveStableRef = useRef(0);
   const burstFramesRef = useRef<string[]>([]);
-  const challengeFramesRef = useRef<string[]>([]);
-  const lastBurstTickRef = useRef(0);
   const isAnalyzingRef = useRef(false);
-
-  const isBlinkChallenge = challengeAction === "BLINK_TWICE";
-  const targetChallengeFrames = challengeAction ? (isBlinkChallenge ? 13 : 8) : 3;
-  const activePromptText = challengeAction
-    ? challengeInstruction || DEFAULT_CHALLENGE_INSTRUCTIONS[challengeAction] || "Perform the liveness check naturally"
-    : null;
 
   useEffect(() => {
     inFlightRef.current = isScanning;
@@ -72,17 +53,15 @@ export function BiometricCameraScanner({
     }
   }, [isScanning]);
 
-  // Reset buffered challenge frames whenever a fresh server challenge or new scan starts
+  // Reset camera buffers cleanly whenever a fresh scan or Try Again begins
   useEffect(() => {
     consecutiveStableRef.current = 0;
     burstFramesRef.current = [];
-    challengeFramesRef.current = [];
-    lastBurstTickRef.current = 0;
-    setChallengeCapturedCount(0);
+    lastCaptureTimeRef.current = 0;
     if (!inFlightRef.current) {
       setPipelineState("waiting");
     }
-  }, [challengeNonce, challengeAction, isActive]);
+  }, [scanResetToken, isActive]);
 
   const {
     videoRef,
@@ -126,7 +105,7 @@ export function BiometricCameraScanner({
     }
   }, [isActive, startCamera, status, stopCamera]);
 
-  // Real-time detection loop with server-challenge timed capture or standard stability gating
+  // Real-time detection loop with fast stable-face gating (~160ms cadence, ~480ms trigger)
   useEffect(() => {
     if (!isActive || status !== "streaming" || isPaused) return;
 
@@ -135,35 +114,6 @@ export function BiometricCameraScanner({
     let rAF_id: number | null = null;
     let timer_id: ReturnType<typeof setTimeout> | null = null;
     let lastAnalysisTime = 0;
-    const analysisStepMs = challengeAction ? (isBlinkChallenge ? 135 : 160) : 160;
-
-    const resetChallengeBuffers = () => {
-      consecutiveStableRef.current = 0;
-      burstFramesRef.current = [];
-      challengeFramesRef.current = [];
-      lastBurstTickRef.current = 0;
-      setChallengeCapturedCount(0);
-    };
-
-    const emitCapturePayload = (primaryImage: string, frames?: string[]) => {
-      resetChallengeBuffers();
-      lastCaptureTimeRef.current = Date.now();
-      setFlashActive(true);
-      setTimeout(() => setFlashActive(false), 120);
-
-      onCaptureFrame(
-        {
-          source: "browser-rgb",
-          image: primaryImage,
-          sampleId: crypto.randomUUID(),
-          client_channel:
-            typeof window !== "undefined" && window.innerWidth < 768
-              ? "mobile_browser"
-              : "desktop_browser",
-        },
-        frames && frames.length >= 2 ? frames : undefined,
-      );
-    };
 
     const processFrame = () => {
       if (isDisposed) return;
@@ -171,7 +121,8 @@ export function BiometricCameraScanner({
       const now = performance.now();
       const elapsed = now - lastAnalysisTime;
 
-      if (elapsed >= analysisStepMs) {
+      // Target ~160ms interval between analysis steps
+      if (elapsed >= 160) {
         lastAnalysisTime = now;
 
         if (!inFlightRef.current && !isAnalyzingRef.current) {
@@ -184,80 +135,56 @@ export function BiometricCameraScanner({
             setFrameQuality(quality);
             setFacePresence({ detected: presence.detected, centered: presence.centered });
 
-            if (challengeAction) {
-              const inActiveSequence = challengeFramesRef.current.length > 0;
-              if (!presence.detected) {
-                resetChallengeBuffers();
-                setPipelineState("waiting");
-              } else if (!inActiveSequence && !presence.centered) {
-                resetChallengeBuffers();
-                setPipelineState("detecting");
-              } else if (!inActiveSequence && !quality.isAcceptable) {
-                resetChallengeBuffers();
-                setPipelineState("quality_check");
-              } else {
-                consecutiveStableRef.current += 1;
-                setPipelineState("stable");
+            if (!presence.detected) {
+              consecutiveStableRef.current = 0;
+              burstFramesRef.current = [];
+              setPipelineState("waiting");
+            } else if (!presence.centered) {
+              consecutiveStableRef.current = 0;
+              burstFramesRef.current = [];
+              setPipelineState("detecting");
+            } else if (!quality.isAcceptable) {
+              consecutiveStableRef.current = 0;
+              burstFramesRef.current = [];
+              setPipelineState("quality_check");
+            } else {
+              // Face detected, centered, acceptable quality
+              consecutiveStableRef.current += 1;
+              setPipelineState("stable");
 
-                // Require >=2 post-challenge centered frames (~300ms) before starting action sequence
-                const captureElapsed = Date.now() - lastCaptureTimeRef.current;
-                if (consecutiveStableRef.current >= 2 && captureElapsed >= 600) {
-                  const burstStepMs = isBlinkChallenge ? 140 : 175;
-                  if (now - lastBurstTickRef.current >= burstStepMs) {
-                    lastBurstTickRef.current = now;
-                    const { imageDataUrl } = captureCurrentFrame({
-                      maxWidth: 480,
-                      quality: 0.86,
-                      skipQualityEval: true,
-                    });
-                    if (imageDataUrl) {
-                      const prev = challengeFramesRef.current;
-                      if (prev.length === 0 || prev[prev.length - 1] !== imageDataUrl) {
-                        const updated = [...prev, imageDataUrl];
-                        challengeFramesRef.current = updated;
-                        setChallengeCapturedCount(updated.length);
+              const captureElapsed = Date.now() - lastCaptureTimeRef.current;
+              const isTriggerTick = consecutiveStableRef.current >= 3 && captureElapsed >= 500;
+              const { imageDataUrl } = captureCurrentFrame();
 
-                        if (updated.length >= targetChallengeFrames) {
-                          const { imageDataUrl: heroImage } = captureCurrentFrame();
-                          emitCapturePayload(heroImage || updated[updated.length - 1], updated);
-                        }
-                      }
-                    }
-                  }
+              if (imageDataUrl) {
+                const prev = burstFramesRef.current;
+                if (prev.length === 0 || prev[prev.length - 1] !== imageDataUrl) {
+                  burstFramesRef.current = [...prev.slice(-2), imageDataUrl];
                 }
               }
-            } else {
-              if (!presence.detected) {
-                consecutiveStableRef.current = 0;
-                burstFramesRef.current = [];
-                setPipelineState("waiting");
-              } else if (!presence.centered) {
-                consecutiveStableRef.current = 0;
-                burstFramesRef.current = [];
-                setPipelineState("detecting");
-              } else if (!quality.isAcceptable) {
-                consecutiveStableRef.current = 0;
-                burstFramesRef.current = [];
-                setPipelineState("quality_check");
-              } else {
-                // Face detected, centered, acceptable quality
-                consecutiveStableRef.current += 1;
-                setPipelineState("stable");
 
-                const captureElapsed = Date.now() - lastCaptureTimeRef.current;
-                const { imageDataUrl } = captureCurrentFrame();
-                if (imageDataUrl) {
-                  const prev = burstFramesRef.current;
-                  if (prev.length === 0 || prev[prev.length - 1] !== imageDataUrl) {
-                    burstFramesRef.current = [...prev.slice(-2), imageDataUrl];
-                  }
-                }
+              // Fast gated trigger: 3 consecutive stable frames (~480ms)
+              if (isTriggerTick && imageDataUrl) {
+                const burst = burstFramesRef.current.slice(-3);
+                consecutiveStableRef.current = 0;
+                burstFramesRef.current = [];
+                lastCaptureTimeRef.current = Date.now();
 
-                // Gated trigger: require at least 3 consecutive stable frames (~450ms)
-                if (consecutiveStableRef.current >= 3 && captureElapsed >= 500 && imageDataUrl) {
-                  const burst = burstFramesRef.current.slice(-3);
-                  emitCapturePayload(imageDataUrl, burst);
-                }
+                setFlashActive(true);
+                setTimeout(() => setFlashActive(false), 120);
+
+                onCaptureFrame(
+                  {
+                    source: "browser-rgb",
+                    image: imageDataUrl,
+                    sampleId: crypto.randomUUID(),
+                    client_channel:
+                      typeof window !== "undefined" && window.innerWidth < 768
+                        ? "mobile_browser"
+                        : "desktop_browser",
+                  },
+                  burst.length >= 2 ? burst : undefined,
+                );
               }
             }
           }
@@ -293,36 +220,21 @@ export function BiometricCameraScanner({
         clearTimeout(timer_id);
       }
     };
-  }, [
-    isActive,
-    status,
-    isPaused,
-    challengeAction,
-    isBlinkChallenge,
-    targetChallengeFrames,
-    analyzeVideoFrame,
-    captureCurrentFrame,
-    onCaptureFrame,
-    videoRef,
-  ]);
+  }, [isActive, status, isPaused, analyzeVideoFrame, captureCurrentFrame, onCaptureFrame, videoRef]);
 
   // Dynamic guidance text determination
   const guidanceText =
     liveHint ||
     (status === "streaming"
       ? isScanning
-        ? "Verifying active liveness & customer identity…"
-        : challengeAction && challengeCapturedCount > 0
-          ? `${activePromptText} (${challengeCapturedCount}/${targetChallengeFrames})`
-          : activePromptText && pipelineState === "stable"
-            ? activePromptText
-            : pipelineState === "waiting"
-              ? "Position your face inside the biometric oval guide"
-              : pipelineState === "detecting"
-                ? "Move your face toward the center of the guide"
-                : pipelineState === "quality_check"
-                  ? frameQuality?.guidance || "Hold steady in even lighting"
-                  : "Face aligned — hold steady for verification"
+        ? "Verifying physical optical liveness & customer identity…"
+        : pipelineState === "waiting"
+          ? "Position your face inside the biometric oval guide"
+          : pipelineState === "detecting"
+            ? "Move your face toward the center of the guide"
+            : pipelineState === "quality_check"
+              ? frameQuality?.guidance || "Hold steady in even lighting"
+              : "Face aligned — hold steady for verification"
       : status === "requesting"
         ? "Initializing front webcam…"
         : status === "error"
@@ -595,36 +507,6 @@ export function BiometricCameraScanner({
                 borderBottomRightRadius: "6px",
               }}
             />
-
-            {/* Active-Liveness Challenge Banner inside live camera HUD */}
-            {activePromptText && (
-              <div
-                data-testid="active-liveness-prompt"
-                style={{
-                  position: "absolute",
-                  top: "10px",
-                  left: "50%",
-                  transform: "translateX(-50%)",
-                  background: "rgba(15, 118, 110, 0.92)",
-                  backdropFilter: "blur(4px)",
-                  color: "#FFFFFF",
-                  fontSize: "0.75rem",
-                  fontWeight: 800,
-                  padding: "5px 12px",
-                  borderRadius: "9999px",
-                  border: "1px solid rgba(94, 234, 212, 0.55)",
-                  boxShadow: "0 2px 10px rgba(0, 0, 0, 0.35)",
-                  maxWidth: "90%",
-                  textAlign: "center",
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  zIndex: 10,
-                }}
-              >
-                {activePromptText}
-              </div>
-            )}
 
             {/* Central Biometric Oval Guide */}
             <div

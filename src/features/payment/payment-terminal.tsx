@@ -184,9 +184,6 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
             ? {
                 ...prev,
                 challenge_nonce: data.challenge_nonce,
-                challenge_action: data.challenge_action ?? prev.challenge_action,
-                challenge_instruction: data.challenge_instruction ?? prev.challenge_instruction,
-                challenge_expires_at: data.challenge_expires_at ?? prev.challenge_expires_at,
                 liveness_status: data.liveness_status,
                 attack_type: data.attack_type,
               }
@@ -196,37 +193,25 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
 
       if (
         data.failure_reason?.includes("SPOOF_DETECTED") ||
+        data.failure_reason?.includes("REPLAY_ATTACK_DETECTED") ||
         data.liveness_status === "SPOOF_DETECTED" ||
         data.liveness_status === "SPOOF"
       ) {
+        scanGenTokenRef.current += 1;
+        setLiveHint(null);
         setSession(data);
-        const attack = data.attack_type && data.attack_type !== "NONE" ? ` [${data.attack_type}]` : "";
-        setLiveHint(
-          `⚠️ Presentation Attack Detected${attack}: Physical live customer required. Printed photos and electronic screen replays are prohibited.`,
-        );
-      } else if (data.failure_reason?.includes("REPLAY_ATTACK_DETECTED")) {
-        setSession(data);
-        setLiveHint("⚠️ Replay Attack Detected: Re-submitting identical video or photo frames is prohibited.");
-      } else if (
-        data.failure_reason?.includes("CHALLENGE_FAILED") ||
-        data.failure_reason?.includes("CHALLENGE_EXPIRED")
-      ) {
-        const nextPrompt = data.challenge_instruction
-          ? ` Next prompt: ${data.challenge_instruction}`
-          : "";
-        setLiveHint(`⚠️ Liveness action not verified — please follow the prompt naturally.${nextPrompt}`);
-      } else if (
-        data.failure_reason?.includes("LIVENESS_INCONCLUSIVE") ||
-        data.liveness_status === "LIVENESS_INCONCLUSIVE" ||
-        data.liveness_status === "INCONCLUSIVE"
-      ) {
-        setLiveHint("⚠️ Liveness Inconclusive: Optical reflection check failed. Please face the camera squarely in even lighting.");
       } else if (data.failure_reason?.includes("MODEL_UNAVAILABLE") || data.liveness_status === "MODEL_UNAVAILABLE") {
         setLiveHint("⚠️ Anti-Spoofing Model Unavailable: Face verification declined for security.");
-      } else if (data.failure_reason?.includes("INSUFFICIENT_FUNDS")) {
+      } else if (data.failure_reason?.includes("UNVALIDATED_BIOMETRIC") || data.failure_reason?.includes("INSUFFICIENT_FUNDS")) {
         setSession(data);
-        setLiveHint("Insufficient wallet balance for this purchase.");
-      } else if (data.failure_reason?.includes("RETRY_REQUIRED") || data.failure_reason?.includes("VALIDATION_FAILED")) {
+        setLiveHint(null);
+      } else if (
+        data.failure_reason?.includes("RETRY_REQUIRED") ||
+        data.failure_reason?.includes("VALIDATION_FAILED") ||
+        data.failure_reason?.includes("NO_FACE") ||
+        data.failure_reason?.includes("MULTIPLE_FACES") ||
+        data.failure_reason?.includes("POOR_QUALITY")
+      ) {
         let msg = "Align face steadily inside the biometric oval guide";
         if (data.failure_reason.includes("MULTIPLE_FACES") || data.failure_reason.includes("Multiple faces")) {
           msg = "Multiple faces detected. Ensure only one person is in camera view.";
@@ -240,14 +225,20 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
           msg = "Move slightly closer to the center biometric oval guide.";
         } else if (data.failure_reason.includes("TOO_CLOSE") || data.failure_reason.includes("further")) {
           msg = "Step slightly back so your full face fits within the oval.";
-        } else if (data.failure_reason.includes("NO_FACE_DETECTED") || data.failure_reason.includes("No face")) {
-          msg = "Position your face clearly within the oval guide.";
+        } else if (data.failure_reason.includes("NO_FACE")) {
+          msg = "No face detected — position your face clearly inside the oval guide.";
         } else if (data.failure_reason.includes("LIVENESS_FAILED")) {
           msg = "Live face verification required. Please look naturally at the camera.";
         }
         setLiveHint(msg);
+      } else if (
+        data.failure_reason?.includes("LIVENESS_INCONCLUSIVE") ||
+        data.liveness_status === "LIVENESS_INCONCLUSIVE" ||
+        data.liveness_status === "INCONCLUSIVE"
+      ) {
+        setLiveHint("⚠️ Liveness Inconclusive: Optical reflection check failed. Please face the camera squarely in even lighting.");
       } else if (data.failure_reason?.includes("UNKNOWN_USER")) {
-        setLiveHint("Searching enrolled FacePay profiles… Hold face steady within oval guide");
+        setLiveHint("Unknown User — Face not recognized. Hold steady inside the oval guide.");
       } else {
         setLiveHint(data.failure_reason || "Scanning customer face…");
       }
@@ -333,7 +324,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     authorizeMutation.reset();
   }
 
-  async function handleRetryScan() {
+  function handleRetryScan() {
     if (!session) return;
     if (session.status === "EXPIRED") {
       const currentAmount = session.amount_rupees;
@@ -341,22 +332,18 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
       createPaymentMutation.mutate(currentAmount);
       return;
     }
+    scanGenTokenRef.current += 1;
     setLiveHint(null);
     setClientError(null);
     setCountdown(120);
     scanMutation.reset();
-    try {
-      const refreshed = await api.refreshPaymentChallenge(session.id);
-      setSession(refreshed);
-    } catch (err: unknown) {
-      const msg = (err as { message?: string })?.message || "Could not refresh liveness challenge. Please retry.";
-      setClientError(msg);
-      setSession({
-        ...session,
-        status: "AWAITING_SCAN",
-        failure_reason: undefined,
-      });
-    }
+    setSession({
+      ...session,
+      status: "AWAITING_SCAN",
+      failure_reason: undefined,
+      liveness_status: undefined,
+      attack_type: undefined,
+    });
   }
 
   const handleCapture = useCallback(
@@ -948,37 +935,54 @@ Thank you for using FacePay contactless payments!
           {(!session || session.status === "FAILED" || session.status === "EXPIRED") && (
             <div style={{ display: "grid", gap: "clamp(8px, 1.1vh, 12px)" }}>
               {session?.status === "FAILED" || session?.status === "EXPIRED" ? (
-                <div
-                  style={{
-                    padding: "1rem",
-                    borderRadius: "10px",
-                    background: "#FEF2F2",
-                    border: "1px solid #FECACA",
-                    color: "#991B1B",
-                    textAlign: "center",
-                  }}
-                >
-                  <XCircle size={32} style={{ color: "#EF4444", margin: "0 auto 4px" }} />
-                  <h3 style={{ fontSize: "1rem", fontWeight: 700, margin: "0 0 2px" }}>
-                    {session.status === "EXPIRED" ? "Payment Request Expired" : "Payment Authorization Unsuccessful"}
-                  </h3>
-                  <p style={{ margin: "0 0 10px", fontSize: "0.78rem", color: "#B91C1C", lineHeight: 1.4 }}>
-                    {session.failure_reason || "No registered biometric face match found or session expired."}
-                  </p>
-                  <Button
-                    onClick={handleRetryScan}
-                    style={{
-                      height: "36px",
-                      background: "#0D9488",
-                      color: "#FFFFFF",
-                      fontWeight: 700,
-                      fontSize: "0.82rem",
-                      borderRadius: "8px",
-                    }}
-                  >
-                    <RefreshCw size={13} /> Retry Customer Scan
-                  </Button>
-                </div>
+                (() => {
+                  const isSpoofFailure =
+                    session.status === "FAILED" &&
+                    (Boolean(session.failure_reason?.includes("SPOOF_DETECTED")) ||
+                      Boolean(session.failure_reason?.includes("REPLAY_ATTACK_DETECTED")) ||
+                      session.liveness_status === "SPOOF_DETECTED" ||
+                      session.liveness_status === "SPOOF");
+                  return (
+                    <div
+                      data-testid="payment-failed-card"
+                      style={{
+                        padding: "1rem",
+                        borderRadius: "10px",
+                        background: "#FEF2F2",
+                        border: "1px solid #FECACA",
+                        color: "#991B1B",
+                        textAlign: "center",
+                      }}
+                    >
+                      <XCircle size={32} style={{ color: "#EF4444", margin: "0 auto 4px" }} />
+                      <h3 style={{ fontSize: "1rem", fontWeight: 700, margin: "0 0 4px" }}>
+                        {session.status === "EXPIRED"
+                          ? "Payment Request Expired"
+                          : isSpoofFailure
+                            ? "⚠️ Spoof Detected — Verification Failed"
+                            : "Payment Authorization Unsuccessful"}
+                      </h3>
+                      <p style={{ margin: "0 0 10px", fontSize: "0.78rem", color: "#B91C1C", lineHeight: 1.4 }}>
+                        {isSpoofFailure
+                          ? "Photo or screen detected. Please use your real face."
+                          : session.failure_reason || "No registered biometric face match found or session expired."}
+                      </p>
+                      <Button
+                        onClick={handleRetryScan}
+                        style={{
+                          height: "36px",
+                          background: "#0D9488",
+                          color: "#FFFFFF",
+                          fontWeight: 700,
+                          fontSize: "0.82rem",
+                          borderRadius: "8px",
+                        }}
+                      >
+                        <RefreshCw size={13} /> Try Again
+                      </Button>
+                    </div>
+                  );
+                })()
               ) : (
                 <div className="scanner-standby-box" style={{ background: "#F0FAF8", borderColor: "#B7E4DC" }}>
                   {/* Biometric Oval Reticle with Scanning Laser */}
@@ -1071,30 +1075,6 @@ Thank you for using FacePay contactless payments!
                 </div>
               </div>
 
-              {session.challenge_instruction && (
-                <div
-                  data-testid="payment-challenge-banner"
-                  style={{
-                    padding: "8px 12px",
-                    borderRadius: "8px",
-                    background: "#F0FDF4",
-                    border: "1px solid #86EFAC",
-                    fontSize: "0.82rem",
-                    fontWeight: 700,
-                    color: "#14532D",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "8px",
-                  }}
-                >
-                  <span>Liveness Check: {session.challenge_instruction}</span>
-                  <span style={{ fontSize: "0.7rem", fontWeight: 600, color: "#15803D", whiteSpace: "nowrap" }}>
-                    Server Challenge
-                  </span>
-                </div>
-              )}
-
               {liveHint && (
                 <div
                   style={{
@@ -1116,9 +1096,7 @@ Thank you for using FacePay contactless payments!
                 isActive={session.status === "AWAITING_SCAN"}
                 isScanning={scanMutation.isPending}
                 liveHint={liveHint}
-                challengeAction={session.challenge_action}
-                challengeInstruction={session.challenge_instruction}
-                challengeNonce={session.challenge_nonce}
+                scanResetToken={session.challenge_nonce}
                 onCaptureFrame={handleCapture}
                 onCancelScan={handleReset}
               />

@@ -293,11 +293,17 @@ async def test_facepay_enrollment_and_merchant_checkout():
         pay_id = pay_session["id"]
         assert pay_session["status"] == "AWAITING_SCAN"
         
-        # 6. Customer presents live face with server active-liveness challenge and valid challenge_nonce
-        from backend.tests.active_liveness_test_helper import generate_live_scan_payload
+        # 6. Customer presents live face with fast passive PAD and valid challenge_nonce
         scan_res = await client.post(
             f"/merchant/payments/{pay_id}/scan",
-            json=generate_live_scan_payload(base_live, pay_session, sample_id=str(uuid.uuid4())),
+            json={
+                "challenge_nonce": pay_session["challenge_nonce"],
+                "capture": {
+                    "image": encode_b64(base_live),
+                    "source": "browser-rgb",
+                    "sampleId": str(uuid.uuid4()),
+                },
+            },
         )
         assert scan_res.status_code == 200
         scan_data = scan_res.json()
