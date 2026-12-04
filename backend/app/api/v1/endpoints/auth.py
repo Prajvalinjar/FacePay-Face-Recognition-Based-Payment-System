@@ -15,6 +15,11 @@ from backend.app.core.security import (
     generate_session_token, hash_session_token, hash_otp_code,
 )
 from backend.app.core.deps import get_current_user, INTERACTIVE_ROLES
+from backend.app.services.email_service import (
+    EmailDeliveryError,
+    is_resend_configured,
+    send_email_verification_otp,
+)
 from backend.app.db.models.user import User, UserSession, PasswordResetToken
 from backend.app.db.models.wallet import Wallet
 from backend.app.db.models.biometric import BiometricTemplate, BiometricConsentRecord
@@ -259,6 +264,26 @@ async def get_session(
     return await _build_person_response(current_user, db)
 
 
+async def _persist_issued_otp(
+    db: AsyncSession,
+    user: User,
+    otp: str,
+    details: dict,
+) -> None:
+    """Persist hashed 6-digit OTP with 10-minute expiry and issue audit log."""
+    user.verification_code_hash = hash_otp_code(otp, user.id)
+    user.verification_code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
+    user.verification_attempts = 0
+    db.add(AuditLog(
+        actor_id=user.id,
+        action="verification.otp_issued",
+        resource_type="user",
+        resource_id=user.id,
+        details=details,
+    ))
+    await db.commit()
+
+
 @router.post("/send-verification", response_model=SendVerificationResponse)
 async def send_verification_code(
     req: SendVerificationRequest,
@@ -277,25 +302,68 @@ async def send_verification_code(
         )
 
     otp = f"{secrets.randbelow(900000) + 100000}"
-    current_user.verification_code_hash = hash_otp_code(otp, current_user.id)
-    current_user.verification_code_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
-    current_user.verification_attempts = 0
 
-    db.add(AuditLog(
-        actor_id=current_user.id,
-        action="verification.otp_issued",
-        resource_type="user",
-        resource_id=current_user.id,
-        details={"channel": req.channel}
-    ))
-    await db.commit()
+    if req.channel == "phone":
+        await _persist_issued_otp(db, current_user, otp, {"channel": req.channel})
+        return SendVerificationResponse(
+            sent=True,
+            channel=req.channel,
+            destination_masked=_mask_destination(destination, req.channel),
+            expires_in_seconds=600,
+            dev_otp_preview=otp if settings.EXPOSE_DEV_OTP else None,
+        )
+
+    if not is_resend_configured():
+        if settings.ENV in {"production", "staging"} or not settings.EXPOSE_DEV_OTP:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Email verification delivery service is not configured.",
+            )
+        await _persist_issued_otp(db, current_user, otp, {"channel": "email", "provider": "dev_preview"})
+        return SendVerificationResponse(
+            sent=True,
+            channel="email",
+            destination_masked=_mask_destination(destination, "email"),
+            expires_in_seconds=600,
+            dev_otp_preview=otp,
+        )
+
+    try:
+        message_id = await send_email_verification_otp(
+            to_email=destination,
+            otp=otp,
+            recipient_name=current_user.name,
+            expires_minutes=10,
+        )
+    except EmailDeliveryError as exc:
+        db.add(AuditLog(
+            actor_id=current_user.id,
+            action="verification.otp_delivery_failed",
+            resource_type="user",
+            resource_id=current_user.id,
+            details={"channel": "email", "email_domain": _safe_email_domain(destination)},
+        ))
+        await db.commit()
+        raise HTTPException(status_code=exc.status_code, detail=exc.public_message)
+
+    await _persist_issued_otp(
+        db,
+        current_user,
+        otp,
+        {
+            "channel": "email",
+            "provider": "resend",
+            "email_domain": _safe_email_domain(destination),
+            "message_id": message_id,
+        },
+    )
 
     return SendVerificationResponse(
         sent=True,
-        channel=req.channel,
-        destination_masked=_mask_destination(destination, req.channel),
+        channel="email",
+        destination_masked=_mask_destination(destination, "email"),
         expires_in_seconds=600,
-        dev_otp_preview=otp if settings.EXPOSE_DEV_OTP else None,
+        dev_otp_preview=None,
     )
 
 
