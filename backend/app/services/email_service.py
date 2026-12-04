@@ -1,7 +1,13 @@
+from email.message import EmailMessage
+from email.utils import formataddr
 import html
 import logging
 import re
+import smtplib
+import socket
+import ssl
 from typing import Optional
+import anyio
 import httpx
 from fastapi import status
 from backend.app.core.config import settings
@@ -18,14 +24,30 @@ class EmailDeliveryError(Exception):
         self.status_code = status_code
 
 
-def is_resend_configured() -> bool:
-    """Return True when a non-empty Resend API key is configured."""
-    return bool((settings.RESEND_API_KEY or "").strip())
-
-
-def has_resend_sender() -> bool:
-    """Return True when a non-empty Resend sender email is configured."""
-    return bool((settings.RESEND_FROM_EMAIL or "").strip())
+def resolve_email_provider() -> str:
+    """
+    Resolve configured email OTP delivery provider explicitly:
+    - "gmail_smtp": always send via Gmail SMTP (TLS port 587 + Google App Password).
+    - "resend": send via Resend REST API only when explicitly selected.
+    - "": dev preview fallback allowed solely in non-staging/non-production with EXPOSE_DEV_OTP=True;
+      otherwise raises EmailDeliveryError (fail closed).
+    """
+    provider = (settings.EMAIL_PROVIDER or "").strip().lower()
+    if provider == "gmail_smtp":
+        return "gmail_smtp"
+    if provider == "resend":
+        return "resend"
+    if provider == "":
+        if settings.ENV not in {"production", "staging"} and bool(settings.EXPOSE_DEV_OTP):
+            return "dev_preview"
+        raise EmailDeliveryError(
+            "Email verification delivery provider is not configured. Set EMAIL_PROVIDER=gmail_smtp or EMAIL_PROVIDER=resend.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    raise EmailDeliveryError(
+        "Unsupported email verification delivery provider configured.",
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
 
 
 def _safe_domain(email: str) -> str:
@@ -39,15 +61,29 @@ def _sanitize_provider_reason(raw_reason: str, *, secrets_to_strip: tuple[str, .
     for secret in secrets_to_strip:
         if secret:
             cleaned = cleaned.replace(secret, "[REDACTED]")
+            compact = secret.replace(" ", "")
+            if compact:
+                cleaned = cleaned.replace(compact, "[REDACTED]")
     cleaned = re.sub(r"re_[A-Za-z0-9_]{8,}", "[REDACTED]", cleaned)
     return cleaned[:180]
 
 
+def _validate_recipient_email(to_email: str) -> str:
+    clean_to = (to_email or "").strip()
+    if not clean_to or "@" not in clean_to or "\r" in clean_to or "\n" in clean_to:
+        raise EmailDeliveryError(
+            "Invalid destination email address for OTP delivery.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    return clean_to
+
+
 def _build_otp_email_bodies(otp: str, recipient_name: Optional[str], expires_minutes: int) -> tuple[str, str]:
-    safe_name = html.escape((recipient_name or "there").strip() or "there")
+    raw_name = recipient_name.strip() if recipient_name and recipient_name.strip() else "there"
+    safe_name = html.escape(raw_name)
     safe_otp = html.escape(otp)
     text_body = (
-        f"Hello {recipient_name.strip() if recipient_name and recipient_name.strip() else 'there'},\n\n"
+        f"Hello {raw_name},\n\n"
         f"Your FacePay verification code is: {otp}\n\n"
         f"This 6-digit code expires in {expires_minutes} minutes.\n"
         "If you did not request this verification code, you can safely ignore this email.\n"
@@ -72,7 +108,145 @@ def _build_otp_email_bodies(otp: str, recipient_name: Optional[str], expires_min
     return text_body, html_body
 
 
-async def send_email_verification_otp(
+def _format_gmail_from_header(from_email: str, from_name: str) -> str:
+    clean_from = (from_email or "").strip()
+    if "<" in clean_from and ">" in clean_from:
+        return clean_from
+    clean_name = (from_name or "").strip()
+    if clean_name:
+        return formataddr((clean_name, clean_from))
+    return clean_from
+
+
+def _send_gmail_smtp_sync(
+    *,
+    host: str,
+    port: int,
+    smtp_user: str,
+    app_password: str,
+    from_header: str,
+    to_email: str,
+    otp: str,
+    text_body: str,
+    html_body: str,
+    timeout_seconds: float,
+) -> str:
+    msg = EmailMessage()
+    msg["Subject"] = "Your FacePay verification code"
+    msg["From"] = from_header
+    msg["To"] = to_email
+    msg.set_content(text_body)
+    msg.add_alternative(html_body, subtype="html")
+    msg_id = str(msg.get("Message-ID") or f"gmail-smtp-{_safe_domain(to_email)}")
+
+    tls_context = ssl.create_default_context()
+    try:
+        with smtplib.SMTP(host=host, port=port, timeout=timeout_seconds) as server:
+            server.ehlo()
+            server.starttls(context=tls_context)
+            server.ehlo()
+            server.login(smtp_user, app_password)
+            refused = server.send_message(msg)
+    except smtplib.SMTPAuthenticationError:
+        logger.warning("Gmail SMTP authentication failed host=%s port=%s domain=%s", host, port, _safe_domain(to_email))
+        raise EmailDeliveryError(
+            "Gmail SMTP authentication failed. Check Gmail address and Google App Password.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+        )
+    except (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as exc:
+        logger.warning(
+            "Gmail SMTP rejected message domain=%s exc=%s",
+            _safe_domain(to_email),
+            type(exc).__name__,
+        )
+        raise EmailDeliveryError(
+            "Verification email was rejected by Gmail SMTP.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+        )
+    except (TimeoutError, socket.timeout):
+        logger.warning("Gmail SMTP timeout host=%s port=%s domain=%s", host, port, _safe_domain(to_email))
+        raise EmailDeliveryError(
+            "Email delivery timed out while contacting Gmail SMTP. Please try again.",
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+        )
+    except (smtplib.SMTPException, ssl.SSLError, OSError) as exc:
+        safe_reason = _sanitize_provider_reason(
+            str(exc),
+            secrets_to_strip=(app_password, smtp_user, otp),
+        )
+        logger.warning(
+            "Gmail SMTP delivery error domain=%s exc=%s detail=%s",
+            _safe_domain(to_email),
+            type(exc).__name__,
+            safe_reason or "error",
+        )
+        raise EmailDeliveryError(
+            "Unable to deliver verification email via Gmail SMTP. Please try again shortly.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+        )
+
+    if refused:
+        logger.warning("Gmail SMTP refused recipient domain=%s", _safe_domain(to_email))
+        raise EmailDeliveryError(
+            "Verification email was rejected for the destination address.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+        )
+
+    logger.info("Gmail SMTP OTP email sent host=%s port=%s domain=%s", host, port, _safe_domain(to_email))
+    return msg_id
+
+
+async def send_email_via_gmail_smtp(
+    *,
+    to_email: str,
+    otp: str,
+    recipient_name: Optional[str] = None,
+    expires_minutes: int = 10,
+) -> str:
+    """
+    Send a 6-digit OTP email through Gmail SMTP using STARTTLS on port 587
+    and a Google App Password. Never logs OTPs or SMTP credentials.
+    """
+    host = (settings.GMAIL_SMTP_HOST or "smtp.gmail.com").strip() or "smtp.gmail.com"
+    port = int(settings.GMAIL_SMTP_PORT or 587)
+    smtp_user = (settings.GMAIL_SMTP_USER or "").strip()
+    app_password = (settings.GMAIL_SMTP_APP_PASSWORD or "").strip()
+    raw_from = (settings.GMAIL_SMTP_FROM_EMAIL or smtp_user).strip()
+    from_name = (settings.GMAIL_SMTP_FROM_NAME or "FacePay").strip()
+    timeout_seconds = float(settings.GMAIL_SMTP_TIMEOUT_SECONDS or 10.0)
+
+    if not smtp_user or not app_password:
+        raise EmailDeliveryError(
+            "Gmail SMTP credentials are not configured.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+    if not raw_from or "@" not in raw_from:
+        raise EmailDeliveryError(
+            "Gmail SMTP sender email address is not configured.",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+    clean_to = _validate_recipient_email(to_email)
+    from_header = _format_gmail_from_header(raw_from, from_name)
+    text_body, html_body = _build_otp_email_bodies(otp, recipient_name, expires_minutes)
+
+    return await anyio.to_thread.run_sync(
+        lambda: _send_gmail_smtp_sync(
+            host=host,
+            port=port,
+            smtp_user=smtp_user,
+            app_password=app_password,
+            from_header=from_header,
+            to_email=clean_to,
+            otp=otp,
+            text_body=text_body,
+            html_body=html_body,
+            timeout_seconds=timeout_seconds,
+        )
+    )
+
+
+async def send_email_via_resend(
     *,
     to_email: str,
     otp: str,
@@ -90,22 +264,16 @@ async def send_email_verification_otp(
 
     if not api_key:
         raise EmailDeliveryError(
-            "Email verification delivery is not configured.",
+            "Resend email verification delivery is not configured.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
     if not from_email:
         raise EmailDeliveryError(
-            "Email verification sender address is not configured.",
+            "Resend sender email address is not configured.",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
 
-    clean_to = (to_email or "").strip()
-    if not clean_to or "@" not in clean_to:
-        raise EmailDeliveryError(
-            "Invalid destination email address for OTP delivery.",
-            status_code=status.HTTP_400_BAD_REQUEST,
-        )
-
+    clean_to = _validate_recipient_email(to_email)
     text_body, html_body = _build_otp_email_bodies(otp, recipient_name, expires_minutes)
     payload = {
         "from": from_email,
@@ -180,3 +348,34 @@ async def send_email_verification_otp(
 
     logger.info("Resend OTP email sent domain=%s message_id=%s", _safe_domain(clean_to), message_id)
     return message_id
+
+
+async def send_email_verification_otp(
+    *,
+    to_email: str,
+    otp: str,
+    recipient_name: Optional[str] = None,
+    expires_minutes: int = 10,
+) -> tuple[str, Optional[str]]:
+    """
+    Dispatch email OTP using the resolved EMAIL_PROVIDER.
+    Returns `(provider_used, message_id_or_none)`.
+    """
+    provider = resolve_email_provider()
+    if provider == "gmail_smtp":
+        msg_id = await send_email_via_gmail_smtp(
+            to_email=to_email,
+            otp=otp,
+            recipient_name=recipient_name,
+            expires_minutes=expires_minutes,
+        )
+        return "gmail_smtp", msg_id
+    if provider == "resend":
+        msg_id = await send_email_via_resend(
+            to_email=to_email,
+            otp=otp,
+            recipient_name=recipient_name,
+            expires_minutes=expires_minutes,
+        )
+        return "resend", msg_id
+    return "dev_preview", None

@@ -157,10 +157,53 @@ class Settings(BaseSettings):
     )
     CASHFREE_WEBHOOK_URL: str = os.getenv("CASHFREE_WEBHOOK_URL", "")
 
-    # Resend Transactional Email (OTP verification delivery)
-    RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "").strip()
-    RESEND_FROM_EMAIL: str = os.getenv("RESEND_FROM_EMAIL", "").strip()
-    RESEND_API_BASE_URL: str = os.getenv("RESEND_API_BASE_URL", "https://api.resend.com").strip().rstrip("/")
+    # Email Delivery Provider ("gmail_smtp" | "resend" | "")
+    EMAIL_PROVIDER: str = Field(
+        default_factory=lambda: os.getenv("EMAIL_PROVIDER", "").strip().lower()
+    )
+
+    # Gmail SMTP Transactional Email (TLS port 587 with Google App Password)
+    GMAIL_SMTP_HOST: str = Field(
+        default_factory=lambda: os.getenv("GMAIL_SMTP_HOST", "smtp.gmail.com").strip()
+    )
+    GMAIL_SMTP_PORT: int = Field(
+        default_factory=lambda: int(os.getenv("GMAIL_SMTP_PORT", "587").strip() or "587")
+    )
+    GMAIL_SMTP_USER: str = Field(
+        default_factory=lambda: (
+            os.getenv("GMAIL_SMTP_USER") or os.getenv("SMTP_USER") or ""
+        ).strip()
+    )
+    GMAIL_SMTP_APP_PASSWORD: str = Field(
+        default_factory=lambda: (
+            os.getenv("GMAIL_SMTP_APP_PASSWORD")
+            or os.getenv("SMTP_APP_PASSWORD")
+            or os.getenv("SMTP_PASSWORD")
+            or ""
+        ).strip()
+    )
+    GMAIL_SMTP_FROM_EMAIL: str = Field(
+        default_factory=lambda: (
+            os.getenv("GMAIL_SMTP_FROM_EMAIL") or os.getenv("SMTP_FROM_EMAIL") or ""
+        ).strip()
+    )
+    GMAIL_SMTP_FROM_NAME: str = Field(
+        default_factory=lambda: os.getenv("GMAIL_SMTP_FROM_NAME", "FacePay").strip()
+    )
+    GMAIL_SMTP_TIMEOUT_SECONDS: float = Field(
+        default_factory=lambda: float(os.getenv("GMAIL_SMTP_TIMEOUT_SECONDS", "10").strip() or "10")
+    )
+
+    # Resend Transactional Email (explicitly selected via EMAIL_PROVIDER=resend)
+    RESEND_API_KEY: str = Field(
+        default_factory=lambda: os.getenv("RESEND_API_KEY", "").strip()
+    )
+    RESEND_FROM_EMAIL: str = Field(
+        default_factory=lambda: os.getenv("RESEND_FROM_EMAIL", "").strip()
+    )
+    RESEND_API_BASE_URL: str = Field(
+        default_factory=lambda: os.getenv("RESEND_API_BASE_URL", "https://api.resend.com").strip().rstrip("/")
+    )
 
     model_config = SettingsConfigDict(env_file=(".env", ".env.local"), extra="ignore")
 

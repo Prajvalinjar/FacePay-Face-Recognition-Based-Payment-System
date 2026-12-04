@@ -17,7 +17,7 @@ from backend.app.core.security import (
 from backend.app.core.deps import get_current_user, INTERACTIVE_ROLES
 from backend.app.services.email_service import (
     EmailDeliveryError,
-    is_resend_configured,
+    resolve_email_provider,
     send_email_verification_otp,
 )
 from backend.app.db.models.user import User, UserSession, PasswordResetToken
@@ -313,23 +313,8 @@ async def send_verification_code(
             dev_otp_preview=otp if settings.EXPOSE_DEV_OTP else None,
         )
 
-    if not is_resend_configured():
-        if settings.ENV in {"production", "staging"} or not settings.EXPOSE_DEV_OTP:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Email verification delivery service is not configured.",
-            )
-        await _persist_issued_otp(db, current_user, otp, {"channel": "email", "provider": "dev_preview"})
-        return SendVerificationResponse(
-            sent=True,
-            channel="email",
-            destination_masked=_mask_destination(destination, "email"),
-            expires_in_seconds=600,
-            dev_otp_preview=otp,
-        )
-
     try:
-        message_id = await send_email_verification_otp(
+        provider_used, message_id = await send_email_verification_otp(
             to_email=destination,
             otp=otp,
             recipient_name=current_user.name,
@@ -341,29 +326,29 @@ async def send_verification_code(
             action="verification.otp_delivery_failed",
             resource_type="user",
             resource_id=current_user.id,
-            details={"channel": "email", "email_domain": _safe_email_domain(destination)},
+            details={
+                "channel": "email",
+                "provider": (settings.EMAIL_PROVIDER or "").strip().lower() or "unconfigured",
+                "email_domain": _safe_email_domain(destination),
+            },
         ))
         await db.commit()
         raise HTTPException(status_code=exc.status_code, detail=exc.public_message)
 
-    await _persist_issued_otp(
-        db,
-        current_user,
-        otp,
-        {
-            "channel": "email",
-            "provider": "resend",
-            "email_domain": _safe_email_domain(destination),
-            "message_id": message_id,
-        },
-    )
+    audit_details: dict = {"channel": "email", "provider": provider_used}
+    if provider_used != "dev_preview":
+        audit_details["email_domain"] = _safe_email_domain(destination)
+        if message_id:
+            audit_details["message_id"] = message_id
+
+    await _persist_issued_otp(db, current_user, otp, audit_details)
 
     return SendVerificationResponse(
         sent=True,
         channel="email",
         destination_masked=_mask_destination(destination, "email"),
         expires_in_seconds=600,
-        dev_otp_preview=None,
+        dev_otp_preview=otp if provider_used == "dev_preview" else None,
     )
 
 

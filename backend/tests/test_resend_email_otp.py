@@ -60,6 +60,7 @@ async def test_resend_sends_otp_email_and_verifies_without_leaking_otp_or_api_ke
 
     monkeypatch.setattr(settings, "ENV", "staging")
     monkeypatch.setattr(settings, "EXPOSE_DEV_OTP", False)
+    monkeypatch.setattr(settings, "EMAIL_PROVIDER", "resend")
     monkeypatch.setattr(settings, "RESEND_API_KEY", api_key)
     monkeypatch.setattr(settings, "RESEND_FROM_EMAIL", from_email)
     monkeypatch.setattr(settings, "RESEND_API_BASE_URL", "https://api.resend.com")
@@ -136,6 +137,7 @@ async def test_resend_rejection_returns_delivery_error_without_claiming_sent(mon
 
     monkeypatch.setattr(settings, "ENV", "staging")
     monkeypatch.setattr(settings, "EXPOSE_DEV_OTP", False)
+    monkeypatch.setattr(settings, "EMAIL_PROVIDER", "resend")
     monkeypatch.setattr(settings, "RESEND_API_KEY", api_key)
     monkeypatch.setattr(settings, "RESEND_FROM_EMAIL", "noreply@staging.facepay.in")
 
@@ -173,6 +175,7 @@ async def test_resend_rejection_returns_delivery_error_without_claiming_sent(mon
 async def test_resend_timeout_and_missing_config_fail_closed(monkeypatch):
     monkeypatch.setattr(settings, "ENV", "staging")
     monkeypatch.setattr(settings, "EXPOSE_DEV_OTP", False)
+    monkeypatch.setattr(settings, "EMAIL_PROVIDER", "resend")
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         await _register_and_login(client, "resend.config@facepay.test")
