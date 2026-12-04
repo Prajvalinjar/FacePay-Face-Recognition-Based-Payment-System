@@ -1,6 +1,7 @@
 @import url("https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@400;500;600;700&display=swap");
 @import url("https://fonts.googleapis.com/css2?family=Geist:wght@100..900&family=Geist+Mono:wght@100..900&display=swap");
 @import url("https://fonts.googleapis.com/css2?family=Audiowide&family=DM+Mono:wght@400;500&family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&family=Hedvig+Letters+Serif:opsz@12..24&family=Instrument+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@0;1&family=Inter+Tight:wght@300;400;500;600;700&family=Inter:wght@400;500;600;700&family=Lato:wght@400;700&family=Manrope:wght@400;500;600;700&family=Monda:wght@400;500;600;700&family=Outfit:wght@400;500;600&family=Playfair+Display:ital,wght@0,700;1,700&family=Red+Hat+Display:wght@400;500;600;700&family=Rethink+Sans:wght@400;500;600;700&family=Tillana:wght@400;500;600;700&family=Urbanist:wght@400;500;600;700&display=swap");
+@import url("https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap");
 @import "tailwindcss";
 @import "./originkit-section-theme.css";
 :root {
@@ -54,45 +55,44 @@
 }
 
 /* ==========================================================================
-   FacePay Welcome Page Scoped Theme Tokens (Green & Teal Design System)
+   FacePay Public Welcome Page Scoped Tokens (Unified Purple, Emerald & Navy)
    ========================================================================== */
 .welcome-page,
 [data-welcome-page] {
-  /* Green & Teal Design Tokens */
-  --welcome-primary-green: #0D9488;
-  --welcome-main-teal: #0F9F8F;
-  --welcome-dark-green: #0F766E;
-  --welcome-deep-green: #115E59;
-  --welcome-light-mint: #E6F7F4;
-  --welcome-soft-bg: #F0FAF8;
-  --welcome-green-border: #B7E4DC;
-  --welcome-main-heading: #111827;
-  --welcome-body-text: #526579;
-  --welcome-secondary-text: #64748B;
-  --welcome-white: #FFFFFF;
+  --welcome-navy: #0B1120;
+  --welcome-indigo-surface: #111827;
+  --welcome-purple: #7C3AED;
+  --welcome-purple-hover: #6D28D9;
+  --welcome-emerald: #0D9488;
+  --welcome-emerald-dark: #0F766E;
+  --welcome-surface: #F8FAFC;
+  --welcome-border: #E2E8F0;
+  --welcome-heading: #0F172A;
+  --welcome-body: #475569;
+  --welcome-muted: #64748B;
 
-  /* Scoped brand overrides for Welcome Page (keeps portals untouched) */
-  --brand: #0D9488;
-  --brand-hover: #0F766E;
-  --brand-light: #E6F7F4;
-  --brand-border: #B7E4DC;
-  --accent: #0F9F8F;
-  --soft: #F0FAF8;
-  --ring-rest: #B7E4DC;
-  --line: #B7E4DC;
+  /* Match core app brand tokens cleanly without touching logged-in portals */
+  --brand: #6D28D9;
+  --brand-hover: #5B21B6;
+  --brand-light: #F5F3FF;
+  --brand-border: #DDD6FE;
+  --accent: #0F766E;
+  --soft: #F8FAFC;
+  --ring-rest: #CBD5E1;
+  --line: #E2E8F0;
   color-scheme: light;
+  font-family: "Inter Variable", Inter, system-ui, -apple-system, sans-serif;
 }
 
-.welcome-page a,
-[data-welcome-page] a {
-  color: #0D9488;
-  text-decoration: none;
-  transition: color 0.2s ease, opacity 0.2s ease;
-}
-
-.welcome-page a:hover,
-[data-welcome-page] a:hover {
-  color: #0F766E;
+.welcome-page h1,
+.welcome-page h2,
+.welcome-page h3,
+.welcome-page h4,
+[data-welcome-page] h1,
+[data-welcome-page] h2,
+[data-welcome-page] h3,
+[data-welcome-page] h4 {
+  font-family: "Plus Jakarta Sans", "Inter Variable", Inter, system-ui, -apple-system, sans-serif;
 }
 
 .welcome-page a:focus-visible,
@@ -103,96 +103,99 @@
 [data-welcome-page] button:focus-visible,
 [data-welcome-page] input:focus-visible,
 [data-welcome-page] select:focus-visible {
-  outline: 2px solid #0D9488 !important;
+  outline: 2px solid #6D28D9 !important;
   outline-offset: 2px !important;
 }
 
 .welcome-page ::selection,
 [data-welcome-page] ::selection {
-  background-color: #E6F7F4;
-  color: #0D9488;
+  background-color: #EDE9FE;
+  color: #5B21B6;
 }
 
 body:has(.welcome-page) .skip,
 body:has([data-welcome-page]) .skip {
-  color: #0D9488;
-  border-color: #B7E4DC;
-  outline-color: #0D9488;
+  color: #6D28D9;
+  border-color: #DDD6FE;
+  outline-color: #6D28D9;
 }
-* {
-  box-sizing: border-box;
-}
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--text);
-  font:
-    400 1rem/1.5 "Inter Variable",
-    Inter,
-    system-ui,
-    sans-serif;
-  -webkit-font-smoothing: antialiased;
-}
-a {
-  color: var(--brand);
-  text-decoration: none;
-}
-button,
-select,
-input {
-  font: inherit;
-}
-button,
-a,
-select,
-input {
-  touch-action: manipulation;
-}
-button,
-select {
-  cursor: pointer;
-}
-button:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-button {
-  border: 0;
-  background: none;
-  color: inherit;
-}
-a:focus-visible,
-button:focus-visible,
-input:focus-visible,
-select:focus-visible,
-dialog:focus-visible {
-  outline: 3px solid #31bfa7;
-  outline-offset: 3px;
-}
-h1,
-h2,
-h3,
-p {
-  margin: 0;
-}
-h1 {
-  font-size: clamp(1.9rem, 2.45vw, 2.65rem);
-  letter-spacing: -0.052em;
-  font-weight: 650;
-  line-height: 1.17;
-}
-h2 {
-  font-size: 1.13rem;
-  letter-spacing: -0.035em;
-  font-weight: 640;
-  line-height: 1.35;
-}
-h3 {
-  font-size: 1rem;
-  font-weight: 630;
-}
-p {
-  color: var(--muted);
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font:
+      400 1rem/1.5 "Inter Variable",
+      Inter,
+      system-ui,
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a {
+    color: var(--brand);
+    text-decoration: none;
+  }
+  button,
+  select,
+  input {
+    font: inherit;
+  }
+  button,
+  a,
+  select,
+  input {
+    touch-action: manipulation;
+  }
+  button,
+  select {
+    cursor: pointer;
+  }
+  button:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+  button {
+    border: 0;
+    background: none;
+    color: inherit;
+  }
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  dialog:focus-visible {
+    outline: 3px solid #31bfa7;
+    outline-offset: 3px;
+  }
+  h1,
+  h2,
+  h3,
+  p {
+    margin: 0;
+  }
+  h1 {
+    font-size: clamp(1.9rem, 2.45vw, 2.65rem);
+    letter-spacing: -0.052em;
+    font-weight: 650;
+    line-height: 1.17;
+  }
+  h2 {
+    font-size: 1.13rem;
+    letter-spacing: -0.035em;
+    font-weight: 640;
+    line-height: 1.35;
+  }
+  h3 {
+    font-size: 1rem;
+    font-weight: 630;
+  }
+  p {
+    color: var(--muted);
+  }
 }
 .skip {
   position: fixed;

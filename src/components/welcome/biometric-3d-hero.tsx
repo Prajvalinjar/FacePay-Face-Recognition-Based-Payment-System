@@ -1,543 +1,387 @@
 "use client";
 
-import React, { useState, useRef } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
+import { motion, useMotionValue, useSpring, useTransform } from "motion/react";
 import {
-  UserCheck,
-  Store,
   ArrowRight,
   ArrowDown,
-  ShieldCheck,
-  CreditCard,
-  Lock,
-  Layers,
-  ChevronRight,
-  ScanFace,
+  Camera,
   CheckCircle2,
-  FileSpreadsheet,
-  Info,
+  Lock,
+  ScanFace,
+  ShieldCheck,
+  Wallet,
 } from "lucide-react";
+import { FACEPAY_EASE, useSafeReducedMotion } from "./motion-primitives";
 
-interface JourneyStep {
-  id: string;
-  stepNumber: string;
-  shortLabel: string;
-  tabLabel: string;
-  icon: React.ComponentType<{ size?: number; className?: string }>;
-  panelTitle: string;
-  description: string;
-  ctaText: string;
-  ctaHref: string;
-  specs: { label: string; value: string }[];
-}
-
-const JOURNEY_STEPS: JourneyStep[] = [
+const HERO_STAGES = [
   {
-    id: "step-1",
-    stepNumber: "01",
-    shortLabel: "ENROLL",
-    tabLabel: "Identity Enrollment",
-    icon: UserCheck,
-    panelTitle: "Step 1: Guided Biometric Template Enrollment",
-    description:
-      "A customer registers an account and completes webcam frame capture. High-quality facial crops are normalized into a canonical 512-dimensional vector embedding and stored securely under AES-256 cipher encryption.",
-    ctaText: "Enroll Face as a User",
-    ctaHref: "/register?role=user",
-    specs: [
-      { label: "Vector Dimension", value: "512-Float32 Unit Vector" },
-      { label: "Alignment Engine", value: "5-Point Affine Landmark Mapping" },
-      { label: "Template Protection", value: "AES-256-GCM Storage Cipher" },
-      { label: "Quality Threshold", value: "Laplacian Variance Filtering" },
-    ],
+    id: "scan",
+    label: "1. Camera Scan",
+    badge: "Passive Liveness Check",
+    status: "Checking live browser camera frame",
+    accent: "#10B981",
   },
   {
-    id: "step-2",
-    stepNumber: "02",
-    shortLabel: "VERIFY",
-    tabLabel: "Secure Verification",
-    icon: ShieldCheck,
-    panelTitle: "Step 2: Real-Time Liveness & 1:N Biometric Match",
-    description:
-      "At point-of-sale checkout, the customer looks at the terminal camera. The system validates physical human presence through optical liveness checks and evaluates cosine similarity against enrolled templates.",
-    ctaText: "Explore POS Checkout",
-    ctaHref: "/store/payments",
-    specs: [
-      { label: "Detection Engine", value: "YuNet CNN Bounding Box" },
-      { label: "Liveness Guard", value: "MiniFASNet Optical Defense" },
-      { label: "Decision Threshold", value: "Cosine Similarity >= 0.68" },
-      { label: "Inference Latency", value: "Sub-150ms Total Pipeline" },
-    ],
+    id: "verify",
+    label: "2. Vector Match",
+    badge: "Identity Matched",
+    status: "Matched enrolled customer template",
+    accent: "#A78BFA",
   },
   {
-    id: "step-3",
-    stepNumber: "03",
-    shortLabel: "PAY",
-    tabLabel: "Payment Confirmation",
-    icon: CreditCard,
-    panelTitle: "Step 3: Atomic Double-Entry Ledger Settlement",
-    description:
-      "Once biometric identity is verified, the authorized transaction is committed atomically to the double-entry accounting ledger with debit-and-credit parity and immutable audit logging.",
-    ctaText: "View Security Architecture",
-    ctaHref: "#security",
-    specs: [
-      { label: "Ledger Model", value: "Double-Entry ACID Parity" },
-      { label: "Authorization", value: "1:N Biometric Match Confirmation" },
-      { label: "Settlement Speed", value: "Instant Real-Time Settlement" },
-      { label: "Audit Logging", value: "Timestamped Cryptographic Receipts" },
-    ],
+    id: "paid",
+    label: "3. Paid",
+    badge: "Payment Successful",
+    status: "₹450.00 settled to merchant ledger",
+    accent: "#34D399",
   },
-];
-
-const FEATURE_PILLS = [
-  {
-    name: "Face Recognition",
-    icon: ScanFace,
-    tooltip: "InsightFace SCRFD & ArcFace 512-dimensional Euclidean unit vector matching.",
-  },
-  {
-    name: "Live Liveness Detection",
-    icon: ShieldCheck,
-    tooltip: "MiniFASNet presentation attack defense rejecting photos, masks, and screens.",
-  },
-  {
-    name: "Secure Payment Ledger",
-    icon: FileSpreadsheet,
-    tooltip: "Double-entry accounting ledger ensuring debit/credit parity with zero discrepancy.",
-  },
-];
+] as const;
 
 export function Biometric3DHero() {
-  // CRITICAL SHARED STATE: Syncs Left Process Indicator and Right Payment Journey Panel
-  const [selectedStep, setSelectedStep] = useState(0);
+  const reduced = useSafeReducedMotion();
+  const [stageIndex, setStageIndex] = useState(0);
+  const [isAutoPlaying, setIsAutoPlaying] = useState(true);
 
-  // Identity Card subtle 3D mouse tilt state
-  const [tilt, setTilt] = useState({ x: 0, y: 0 });
-  const [isHoveredPill, setIsHoveredPill] = useState<number | null>(null);
-  const cardRef = useRef<HTMLDivElement>(null);
-  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const mouseX = useMotionValue(0);
+  const mouseY = useMotionValue(0);
+  const smoothX = useSpring(mouseX, { stiffness: 120, damping: 20 });
+  const smoothY = useSpring(mouseY, { stiffness: 120, damping: 20 });
+  const rotateY = useTransform(smoothX, [-0.5, 0.5], [-4, 4]);
+  const rotateX = useTransform(smoothY, [-0.5, 0.5], [4, -4]);
 
-  function handleMouseMove(e: React.MouseEvent<HTMLDivElement>) {
-    if (!cardRef.current) return;
-    const rect = cardRef.current.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    const centerX = rect.width / 2;
-    const centerY = rect.height / 2;
-    // Maximum tilt of ±6 degrees
-    const rotateX = ((y - centerY) / centerY) * -6;
-    const rotateY = ((x - centerX) / centerX) * 6;
-    setTilt({ x: rotateX, y: rotateY });
+  useEffect(() => {
+    if (reduced || !isAutoPlaying) return;
+    const id = window.setInterval(() => {
+      setStageIndex((prev) => (prev + 1) % HERO_STAGES.length);
+    }, 3200);
+    return () => window.clearInterval(id);
+  }, [reduced, isAutoPlaying]);
+
+  function handlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    if (reduced || e.pointerType === "touch") return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    mouseX.set((e.clientX - rect.left) / rect.width - 0.5);
+    mouseY.set((e.clientY - rect.top) / rect.height - 0.5);
   }
 
-  function handleMouseLeave() {
-    setTilt({ x: 0, y: 0 });
+  function handlePointerLeave() {
+    mouseX.set(0);
+    mouseY.set(0);
   }
 
-  function handleKeyDown(e: React.KeyboardEvent, index: number) {
-    if (e.key === "ArrowRight") {
-      e.preventDefault();
-      const nextIndex = (index + 1) % JOURNEY_STEPS.length;
-      setSelectedStep(nextIndex);
-      tabRefs.current[nextIndex]?.focus();
-    } else if (e.key === "ArrowLeft") {
-      e.preventDefault();
-      const prevIndex = (index - 1 + JOURNEY_STEPS.length) % JOURNEY_STEPS.length;
-      setSelectedStep(prevIndex);
-      tabRefs.current[prevIndex]?.focus();
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      setSelectedStep(0);
-      tabRefs.current[0]?.focus();
-    } else if (e.key === "End") {
-      e.preventDefault();
-      const lastIndex = JOURNEY_STEPS.length - 1;
-      setSelectedStep(lastIndex);
-      tabRefs.current[lastIndex]?.focus();
-    }
-  }
-
-  function handleExploreClick(e: React.MouseEvent<HTMLAnchorElement>) {
+  function handleSeeHowItWorks(e: React.MouseEvent<HTMLAnchorElement>) {
     e.preventDefault();
-    const target = document.querySelector("#how-it-works");
-    if (target) {
-      target.scrollIntoView({ behavior: "smooth" });
-    }
+    const el = document.getElementById("how-it-works");
+    if (el) el.scrollIntoView({ behavior: reduced ? "auto" : "smooth" });
   }
 
-  const currentStep = JOURNEY_STEPS[selectedStep];
-  const StepIcon = currentStep.icon;
+  const activeStage = HERO_STAGES[stageIndex];
 
   return (
-    <section className="relative pt-32 pb-20 sm:pt-36 sm:pb-24 lg:pt-40 lg:pb-28 bg-[#F0FAF8] border-b border-[#B7E4DC] overflow-hidden">
-      {/* Soft Ambient Background Glow */}
+    <section
+      className="relative pt-28 pb-20 sm:pt-32 sm:pb-24 lg:pt-36 lg:pb-28 overflow-hidden border-b border-[#E2E8F0]"
+      style={{
+        background: "linear-gradient(180deg, #F5F3FF 0%, #FAF9FF 54%, #FFFFFF 100%)",
+      }}
+      aria-labelledby="hero-headline"
+    >
+      {/* Subtle architectural hairline grid matching light fintech surfaces */}
       <div
         aria-hidden="true"
-        className="absolute top-0 right-1/4 w-[500px] h-[400px] bg-[radial-gradient(circle_at_center,rgba(15,159,143,0.12)_0%,transparent_70%)] pointer-events-none"
+        className="pointer-events-none absolute inset-0 opacity-[0.42]"
+        style={{
+          backgroundImage:
+            "linear-gradient(to right, rgba(124,58,237,0.055) 1px, transparent 1px), linear-gradient(to bottom, rgba(124,58,237,0.055) 1px, transparent 1px)",
+          backgroundSize: "48px 48px",
+        }}
       />
+      {/* Gentle brand wash behind showcase column */}
       <div
         aria-hidden="true"
-        className="absolute bottom-0 left-10 w-[400px] h-[350px] bg-[radial-gradient(circle_at_center,rgba(13,148,136,0.08)_0%,transparent_70%)] pointer-events-none"
+        className="pointer-events-none absolute top-12 right-[6%] h-[360px] w-[480px] rounded-full opacity-45 blur-3xl"
+        style={{
+          background:
+            "radial-gradient(circle, rgba(124,58,237,0.14) 0%, rgba(13,148,136,0.08) 55%, transparent 75%)",
+        }}
       />
 
-      <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8 relative z-10">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-14 items-center">
-          {/* ========================================================= */}
-          {/* LEFT SIDE: Heading, Description, CTAs, Process & Card     */}
-          {/* ========================================================= */}
-          <div className="lg:col-span-6 flex flex-col justify-center text-left">
-            {/* 1. Eyebrow Badge */}
-            <div className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-[#E6F7F4] border border-[#B7E4DC] w-fit mb-6 shadow-sm">
-              <span className="w-2 h-2 rounded-full bg-[#0D9488] shadow-[0_0_8px_#5EEAD4] animate-pulse" />
-              <span className="text-[11px] sm:text-[12px] font-bold uppercase tracking-wider text-[#0F766E]">
-                NEXT-GEN BIOMETRIC PAYMENT INFRASTRUCTURE
-              </span>
-            </div>
-
-            {/* 2. Clamped Heading */}
-            <h1
-              className="font-extrabold text-[#111827] tracking-tight leading-[1.12] mb-6 text-balance"
-              style={{ fontSize: "clamp(2.25rem, 4.5vw, 3.5rem)" }}
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8 relative z-10">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-12 items-center">
+          {/* LEFT COLUMN: Balanced Editorial Typography & High-Contrast CTAs */}
+          <div className="lg:col-span-6 flex flex-col">
+            <motion.div
+              initial={reduced ? false : { opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.35, ease: FACEPAY_EASE }}
+              className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full bg-white border border-[#DDD6FE] shadow-xs w-fit mb-6"
             >
-              Your Face. Your Identity.{" "}
-              <span className="text-[#0D9488]">Your Payment.</span>
-            </h1>
+              <span className="w-2 h-2 rounded-full bg-[#10B981]" />
+              <span className="text-[11px] sm:text-[12px] font-bold uppercase tracking-[0.08em] text-[#5B21B6]">
+                Educational Demo · Simulated Wallet &amp; POS
+              </span>
+            </motion.div>
 
-            {/* 3. Description (Constrained Width) */}
-            <p className="text-[16px] sm:text-[18px] text-[#526579] leading-relaxed mb-8 max-w-[580px]">
-              Experience secure, contactless digital payments powered by facial biometric
-              authentication, liveness detection and double-entry ledger technology. A simpler and
-              smarter way to identify, authorize and pay.
-            </p>
+            <motion.h1
+              id="hero-headline"
+              initial={reduced ? false : { opacity: 0, y: 14 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.42, delay: 0.06, ease: FACEPAY_EASE }}
+              className="font-extrabold text-[#0F172A] tracking-[-0.03em] leading-[1.08] mb-3.5"
+              style={{ fontSize: "clamp(2.4rem, 4.7vw, 3.85rem)" }}
+            >
+              Your Face.{" "}
+              <span className="text-[#6D28D9]">Your Payment.</span>
+            </motion.h1>
 
-            {/* 4. Primary & Secondary Action Buttons */}
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3.5 mb-4">
+            <motion.p
+              initial={reduced ? false : { opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.42, delay: 0.12, ease: FACEPAY_EASE }}
+              className="text-[18px] sm:text-[20px] font-semibold text-[#1E293B] leading-snug mb-3.5"
+            >
+              A new way to experience contactless payments.
+            </motion.p>
+
+            <motion.p
+              initial={reduced ? false : { opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.42, delay: 0.18, ease: FACEPAY_EASE }}
+              className="text-[15.5px] sm:text-[16.5px] text-[#475569] leading-[1.65] mb-8 max-w-[560px]"
+            >
+              Experience a simpler way to pay with facial recognition and a digital wallet.
+              FacePay brings facial recognition, biometric verification, and simulated wallet
+              payments together in one cohesive platform.
+            </motion.p>
+
+            {/* Primary & Secondary Hero CTAs with High WCAG AA Contrast */}
+            <motion.div
+              initial={reduced ? false : { opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.42, delay: 0.24, ease: FACEPAY_EASE }}
+              className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3.5 mb-7"
+            >
               <Link
-                href="/register?role=user"
-                className="group inline-flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-xl font-bold text-[15px] text-white !text-white bg-[#0D9488] hover:bg-[#0F766E] shadow-sm hover:shadow-[0_6px_20px_rgba(13,148,136,0.3)] hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.98] transition-all duration-200"
-              >
-                <UserCheck size={18} className="text-white !text-white" />
-                <span className="text-white !text-white">Enroll Face as a User</span>
-                <ArrowRight
-                  size={16}
-                  className="text-white !text-white transition-transform duration-200 group-hover:translate-x-1"
-                />
-              </Link>
-
-              <Link
-                href="/register?role=store"
-                className="group inline-flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-xl font-bold text-[15px] text-[#0F766E] bg-white border border-[#B7E4DC] hover:bg-[#E6F7F4] hover:text-[#0D9488] hover:border-[#0D9488]/50 shadow-sm hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.98] transition-all duration-200"
-              >
-                <Store size={18} className="text-[#0D9488]" />
-                <span>Register Store POS Terminal</span>
-              </Link>
-            </div>
-
-            {/* Explore FacePay Smooth Scroll Anchor */}
-            <div className="mb-8">
-              <a
-                href="#how-it-works"
-                onClick={handleExploreClick}
-                className="inline-flex items-center gap-2 text-[14px] font-semibold text-[#0F766E] hover:text-[#0D9488] transition-colors group w-fit"
+                href="/register"
+                className="group inline-flex items-center justify-center gap-2.5 px-6 py-3.5 rounded-xl font-semibold text-[15px] text-white bg-[#6D28D9] hover:bg-[#5B21B6] shadow-[0_8px_22px_rgba(109,40,217,0.28)] hover:-translate-y-0.5 active:translate-y-0 transition-all duration-200"
               >
                 <span>Explore FacePay</span>
-                <ArrowDown
-                  size={15}
-                  className="transition-transform duration-200 group-hover:translate-y-0.5 text-[#0D9488]"
-                />
+                <ArrowRight size={16} className="transition-transform duration-200 group-hover:translate-x-0.5" />
+              </Link>
+
+              <a
+                href="#how-it-works"
+                onClick={handleSeeHowItWorks}
+                className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl font-semibold text-[15px] text-[#0F172A] bg-white border border-[#CBD5E1] hover:bg-[#F8FAFC] hover:border-[#6D28D9] hover:text-[#5B21B6] shadow-xs transition-all duration-200"
+              >
+                <span>See How It Works</span>
+                <ArrowDown size={15} className="text-[#0F766E]" />
               </a>
-            </div>
+            </motion.div>
 
-            {/* 5. Compact Horizontal Process Indicator (Synced with selectedStep) */}
-            <div className="p-3 rounded-2xl bg-white border border-[#B7E4DC] shadow-sm max-w-[580px] mb-6">
-              <div className="flex items-center justify-between relative">
-                {JOURNEY_STEPS.map((step, idx) => {
-                  const isActive = selectedStep === idx;
-                  const isPassed = selectedStep > idx;
-                  const Icon = step.icon;
+            {/* Compact Capability Strip */}
+            <motion.div
+              initial={reduced ? false : { opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ duration: 0.4, delay: 0.3 }}
+              className="flex flex-wrap items-center gap-x-5 gap-y-2.5 text-[13px] font-medium text-[#334155]"
+            >
+              <span className="inline-flex items-center gap-2">
+                <Camera size={14} className="text-[#0F766E]" />
+                Standard Browser Camera
+              </span>
+              <span className="inline-flex items-center gap-2">
+                <Lock size={14} className="text-[#6D28D9]" />
+                Encrypted Vector Templates
+              </span>
+              <span className="inline-flex items-center gap-2">
+                <ShieldCheck size={14} className="text-[#0F766E]" />
+                Double-Entry Simulated Ledger
+              </span>
+            </motion.div>
+          </div>
 
-                  return (
-                    <React.Fragment key={step.id}>
-                      {/* Step Button */}
-                      <button
-                        type="button"
-                        onClick={() => setSelectedStep(idx)}
-                        aria-label={`Select stage ${step.shortLabel}`}
-                        className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-left transition-all duration-200 cursor-pointer ${
-                          isActive
-                            ? "bg-[#E6F7F4] text-[#0D9488] border border-[#0D9488]/40 shadow-xs"
-                            : "text-[#526579] hover:text-[#111827] hover:bg-[#F0FAF8]"
-                        }`}
+          {/* RIGHT COLUMN: Native FacePay Product Composition (POS + Digital ID + Wallet) */}
+          <motion.div
+            initial={reduced ? false : { opacity: 0, y: 18 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.5, delay: 0.14, ease: FACEPAY_EASE }}
+            className="lg:col-span-6"
+            onPointerMove={handlePointerMove}
+            onPointerLeave={handlePointerLeave}
+            style={reduced ? undefined : { perspective: 1100 }}
+          >
+            <motion.div
+              style={reduced ? undefined : { rotateX, rotateY }}
+              className="relative mx-auto max-w-[540px]"
+            >
+              {/* Primary Simulated Store Payment Terminal Surface */}
+              <div className="rounded-2xl bg-white text-[#0F172A] border border-[#E2E8F0] shadow-[0_20px_44px_-12px_rgba(15,23,42,0.14)] overflow-hidden">
+                <div className="px-5 py-3.5 bg-[#F0FAF8] border-b border-[#B7E4DC] flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-2.5 h-2.5 rounded-full bg-[#0D9488]" />
+                    <div className="truncate">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-[#0F766E]">
+                        Store Payment Terminal
+                      </div>
+                      <div className="text-[13px] font-bold text-[#0F172A] truncate">
+                        POS Counter #01 · Illustrative Checkout
+                      </div>
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-full bg-white border border-[#B7E4DC] text-[11px] font-bold text-[#0F766E] shrink-0">
+                    Simulated UI
+                  </span>
+                </div>
+
+                {/* Terminal Camera Oval & Payment State */}
+                <div className="p-5 sm:p-6 grid gap-4">
+                  <div className="flex items-center justify-between gap-2 text-[13px]">
+                    <span className="text-[#475569] font-medium">Payment Request</span>
+                    <span className="text-[18px] font-extrabold text-[#0F766E] tabular-nums">
+                      ₹450.00
+                    </span>
+                  </div>
+
+                  {/* Supporting Deep Navy Biometric Scanner Viewport */}
+                  <div className="relative rounded-xl bg-[#0F172A] px-4 py-6 flex flex-col items-center justify-center overflow-hidden border border-[#1E293B]">
+                    <div className="relative w-32 h-40 flex items-center justify-center">
+                      <svg
+                        viewBox="0 0 120 150"
+                        className="w-full h-full"
+                        fill="none"
+                        aria-hidden="true"
                       >
-                        <div
-                          className={`w-6 h-6 rounded-lg flex items-center justify-center text-[11px] font-bold transition-colors ${
-                            isActive
-                              ? "bg-[#0D9488] text-white"
-                              : isPassed
-                              ? "bg-[#E6F7F4] text-[#0D9488]"
-                              : "bg-[#B7E4DC]/50 text-[#64748B]"
-                          }`}
-                        >
-                          <Icon size={13} />
-                        </div>
-                        <span className="text-[12px] font-bold tracking-wider">
-                          {step.stepNumber} {step.shortLabel}
-                        </span>
-                      </button>
+                        <path
+                          d="M12 34V16a8 8 0 0 1 8-8h18M82 8h18a8 8 0 0 1 8 8v18M108 116v18a8 8 0 0 1-8 8H82M38 142H20a8 8 0 0 1-8-8v-18"
+                          stroke={activeStage.accent}
+                          strokeWidth="3"
+                          strokeLinecap="round"
+                        />
+                        <ellipse
+                          cx="60"
+                          cy="75"
+                          rx="34"
+                          ry="45"
+                          stroke="rgba(226,232,240,0.7)"
+                          strokeWidth="1.75"
+                          strokeDasharray="4 4"
+                        />
+                        <circle cx="47" cy="64" r="2.2" fill="#A7F3D0" />
+                        <circle cx="73" cy="64" r="2.2" fill="#A7F3D0" />
+                        <circle cx="60" cy="77" r="2.2" fill="#A7F3D0" />
+                        <circle cx="50" cy="91" r="2" fill="#A7F3D0" />
+                        <circle cx="70" cy="91" r="2" fill="#A7F3D0" />
+                      </svg>
 
-                      {/* Connecting Line between stages */}
-                      {idx < JOURNEY_STEPS.length - 1 && (
-                        <div
+                      {!reduced && activeStage.id !== "paid" && (
+                        <motion.div
                           aria-hidden="true"
-                          className={`flex-1 h-[2px] mx-2 rounded-full transition-colors duration-200 ${
-                            selectedStep > idx ? "bg-[#0D9488]" : "bg-[#B7E4DC]"
-                          }`}
+                          className="absolute left-3 right-3 h-[2px] rounded-full bg-[#34D399] shadow-[0_0_10px_rgba(52,211,153,0.85)]"
+                          animate={{ top: ["20%", "78%", "20%"] }}
+                          transition={{ duration: 2.6, repeat: Infinity, ease: "easeInOut" }}
                         />
                       )}
-                    </React.Fragment>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* 6. Feature Pills with Interactive Hover Reveal */}
-            <div className="flex flex-wrap items-center gap-2.5 max-w-[580px] mb-8">
-              {FEATURE_PILLS.map((pill, pIdx) => {
-                const PillIcon = pill.icon;
-                const isHovered = isHoveredPill === pIdx;
-                return (
-                  <div
-                    key={pIdx}
-                    onMouseEnter={() => setIsHoveredPill(pIdx)}
-                    onMouseLeave={() => setIsHoveredPill(null)}
-                    className="relative group"
-                  >
-                    <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-white border border-[#B7E4DC] text-[12px] font-semibold text-[#111827] shadow-2xs hover:border-[#0D9488]/40 hover:-translate-y-0.5 transition-all duration-200 cursor-pointer">
-                      <PillIcon size={14} className="text-[#0D9488]" />
-                      <span>{pill.name}</span>
                     </div>
 
-                    {/* Hover Detail Tooltip */}
-                    {isHovered && (
-                      <div className="absolute bottom-full left-0 mb-2 w-64 p-2.5 bg-[#111827] text-white text-[11px] leading-relaxed rounded-xl shadow-lg border border-[#0D9488]/30 z-30 animate-in fade-in-50 duration-150 pointer-events-none">
-                        {pill.tooltip}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* 7. Biometric Identity Card (Compact Layered Card with 3D Mouse Tilt) */}
-            <div
-              ref={cardRef}
-              onMouseMove={handleMouseMove}
-              onMouseLeave={handleMouseLeave}
-              style={{
-                transform: `perspective(600px) rotateX(${tilt.x}deg) rotateY(${tilt.y}deg)`,
-                transition: tilt.x === 0 && tilt.y === 0 ? "transform 0.4s ease" : "none",
-              }}
-              className="max-w-[420px] rounded-2xl bg-white border border-[#B7E4DC] p-5 shadow-[0_4px_20px_-2px_rgba(17,24,39,0.06)] cursor-default select-none relative overflow-hidden group hover:border-[#0D9488]/40 transition-colors"
-            >
-              {/* Card Header */}
-              <div className="flex items-center justify-between pb-3 border-b border-[#B7E4DC] mb-3">
-                <div className="flex items-center gap-2">
-                  <div className="w-8 h-8 rounded-lg bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center">
-                    <ScanFace size={18} />
-                  </div>
-                  <div>
-                    <span className="text-[12px] font-extrabold text-[#111827] tracking-tight block leading-none">
-                      FacePay Pass
-                    </span>
-                    <span className="text-[9px] font-mono font-bold uppercase tracking-wider text-[#0D9488]">
-                      SECURE DIGITAL IDENTITY
-                    </span>
-                  </div>
-                </div>
-
-                <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E6F7F4] text-[10px] font-bold text-[#0F766E] border border-[#B7E4DC]">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#0D9488]" />
-                  <span>Demo Card</span>
-                </div>
-              </div>
-
-              {/* Card Meta Content (No face illustration, clean cryptographic details) */}
-              <div className="grid grid-cols-2 gap-2 text-[11px] mb-3">
-                <div className="p-2 rounded-lg bg-[#F0FAF8] border border-[#B7E4DC]/60">
-                  <span className="text-[#64748B] block text-[10px]">Identifier</span>
-                  <span className="font-mono font-bold text-[#111827]">FP-512-VERIFIED</span>
-                </div>
-                <div className="p-2 rounded-lg bg-[#F0FAF8] border border-[#B7E4DC]/60">
-                  <span className="text-[#64748B] block text-[10px]">Encryption</span>
-                  <span className="font-mono font-bold text-[#111827]">AES-256-GCM</span>
-                </div>
-              </div>
-
-              {/* Card Footer Status */}
-              <div className="flex items-center justify-between text-[11px] text-[#526579] pt-2 border-t border-[#B7E4DC]/60">
-                <div className="flex items-center gap-1.5 text-[#0F766E] font-medium">
-                  <Lock size={12} className="text-[#0D9488]" />
-                  <span>Irreversible Mathematical Vector</span>
-                </div>
-                <span className="text-[10px] font-mono text-[#64748B]">v2.4 Active</span>
-              </div>
-            </div>
-          </div>
-
-          {/* ========================================================= */}
-          {/* RIGHT SIDE: Interactive FacePay Payment Journey Panel     */}
-          {/* ========================================================= */}
-          <div className="lg:col-span-6">
-            <div className="bg-white rounded-3xl border border-[#B7E4DC] shadow-[0_8px_30px_rgba(17,24,39,0.06)] p-6 sm:p-8 flex flex-col">
-              {/* Panel Top Header */}
-              <div className="flex items-center justify-between pb-5 border-b border-[#B7E4DC] mb-6">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-9 h-9 rounded-xl bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center border border-[#B7E4DC]">
-                    <Layers size={18} />
-                  </div>
-                  <div>
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#0D9488] block">
-                      Product Architecture
-                    </span>
-                    <h3 className="text-[17px] font-bold text-[#111827] leading-none">
-                      Payment Journey
-                    </h3>
-                  </div>
-                </div>
-
-                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F0FAF8] border border-[#B7E4DC] text-[11px] font-bold text-[#64748B]">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#0D9488]" />
-                  <span>Interactive Demo</span>
-                </div>
-              </div>
-
-              {/* Accessible Tablist for Steps (Synced with selectedStep) */}
-              <div
-                role="tablist"
-                aria-label="Payment Journey Steps"
-                className="grid grid-cols-3 gap-2 p-1.5 rounded-2xl bg-[#F0FAF8] border border-[#B7E4DC] mb-6"
-              >
-                {JOURNEY_STEPS.map((step, idx) => {
-                  const isSelected = selectedStep === idx;
-                  const TabIcon = step.icon;
-                  return (
-                    <button
-                      key={step.id}
-                      ref={(el) => {
-                        tabRefs.current[idx] = el;
+                    <div
+                      className="mt-3 inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11.5px] font-bold"
+                      style={{
+                        backgroundColor: "rgba(255,255,255,0.12)",
+                        color: activeStage.id === "paid" ? "#4ADE80" : "#F8FAFC",
+                        border: "1px solid rgba(255,255,255,0.18)",
                       }}
-                      role="tab"
-                      id={`journey-tab-${idx}`}
-                      aria-selected={isSelected}
-                      aria-controls={`journey-panel-${idx}`}
-                      tabIndex={isSelected ? 0 : -1}
-                      onClick={() => setSelectedStep(idx)}
-                      onKeyDown={(e) => handleKeyDown(e, idx)}
-                      className={`flex flex-col items-center sm:items-start p-2.5 sm:p-3 rounded-xl text-left transition-all duration-200 cursor-pointer ${
-                        isSelected
-                          ? "bg-white text-[#111827] shadow-sm border border-[#B7E4DC]"
-                          : "text-[#526579] hover:text-[#111827] hover:bg-white/60"
-                      }`}
                     >
-                      <div className="flex items-center gap-2 mb-1">
-                        <span
-                          className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded transition-colors ${
-                            isSelected
-                              ? "bg-[#E6F7F4] text-[#0D9488]"
-                              : "bg-[#B7E4DC]/50 text-[#64748B]"
+                      {activeStage.id === "paid" ? (
+                        <CheckCircle2 size={13} className="text-[#4ADE80]" />
+                      ) : (
+                        <ScanFace size={13} className="text-[#34D399]" />
+                      )}
+                      <span>{activeStage.badge}</span>
+                    </div>
+                    <p className="mt-1.5 text-[12px] text-[#CBD5E1] text-center">
+                      {activeStage.status}
+                    </p>
+                  </div>
+
+                  {/* Interactive Stage Toggle Buttons */}
+                  <div className="grid grid-cols-3 gap-2" role="group" aria-label="Hero showcase stages">
+                    {HERO_STAGES.map((stage, idx) => {
+                      const active = idx === stageIndex;
+                      return (
+                        <button
+                          key={stage.id}
+                          type="button"
+                          onClick={() => {
+                            setIsAutoPlaying(false);
+                            setStageIndex(idx);
+                          }}
+                          aria-pressed={active}
+                          className={`py-2 px-2 rounded-lg text-[11.5px] font-semibold border transition-colors ${
+                            active
+                              ? "bg-[#6D28D9] border-[#6D28D9] text-white shadow-xs"
+                              : "bg-[#F8FAFC] border-[#CBD5E1] text-[#0F172A] hover:bg-[#F1F5F9]"
                           }`}
                         >
-                          {step.stepNumber}
-                        </span>
-                        <TabIcon
-                          size={15}
-                          className={isSelected ? "text-[#0D9488]" : "text-[#64748B]"}
-                        />
-                      </div>
-                      <span className="text-[12px] sm:text-[13px] font-bold line-clamp-1">
-                        {step.tabLabel}
-                      </span>
-                    </button>
-                  );
-                })}
+                          {stage.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
 
-              {/* Selected Step Tab Panel */}
-              <div
-                role="tabpanel"
-                id={`journey-panel-${selectedStep}`}
-                aria-labelledby={`journey-tab-${selectedStep}`}
-                className="flex flex-col animate-in fade-in-50 duration-200"
-              >
-                {/* Step Title Header */}
-                <div className="flex items-start gap-4 mb-4">
-                  <div className="w-12 h-12 rounded-2xl bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center shrink-0 border border-[#B7E4DC] shadow-xs">
-                    <StepIcon size={24} />
-                  </div>
-                  <div>
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-[#0F766E] block mb-1">
-                      Step {currentStep.stepNumber} of 03
+              {/* Layered Digital Biometric ID (supporting navy contrast) & Customer Wallet */}
+              <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div
+                  className="rounded-xl p-4 text-white border border-[#312E81] shadow-md"
+                  style={{
+                    background: "linear-gradient(135deg, #0b1120 0%, #1e1b4b 50%, #4c1d95 100%)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <span className="text-[10.5px] font-bold uppercase tracking-wider text-[#C4B5FD]">
+                      Digital Biometric ID
                     </span>
-                    <h4 className="text-[18px] sm:text-[20px] font-bold text-[#111827] leading-snug">
-                      {currentStep.panelTitle}
-                    </h4>
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#10B981]/20 text-[#34D399] border border-[#10B981]/30">
+                      Encrypted
+                    </span>
+                  </div>
+                  <div className="font-mono text-[13px] font-bold tracking-wide text-white">
+                    FP-BIO-••••-8F2A
+                  </div>
+                  <div className="text-[11.5px] text-[#CBD5E1] mt-1">
+                    512-d AES-256-GCM vector credential
                   </div>
                 </div>
 
-                {/* Description */}
-                <p className="text-[14px] text-[#526579] leading-relaxed mb-6">
-                  {currentStep.description}
-                </p>
-
-                {/* Verified Technical Process Specifications Grid */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-6 p-4 rounded-2xl bg-[#F0FAF8] border border-[#B7E4DC]">
-                  {currentStep.specs.map((spec, sIdx) => (
-                    <div key={sIdx} className="flex flex-col">
-                      <span className="text-[11px] font-semibold text-[#64748B] mb-0.5">
-                        {spec.label}
-                      </span>
-                      <span className="text-[13px] font-bold text-[#111827] font-mono">
-                        {spec.value}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Interactive Footer Navigation with Sync */}
-                <div className="flex items-center justify-between pt-4 border-t border-[#B7E4DC]">
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={selectedStep === 0}
-                      onClick={() => setSelectedStep((prev) => Math.max(0, prev - 1))}
-                      className="px-3 py-1.5 rounded-lg text-[13px] font-semibold border border-[#B7E4DC] text-[#111827] disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[#F0FAF8] transition-colors"
-                    >
-                      Previous
-                    </button>
-                    <button
-                      type="button"
-                      disabled={selectedStep === JOURNEY_STEPS.length - 1}
-                      onClick={() =>
-                        setSelectedStep((prev) =>
-                          Math.min(JOURNEY_STEPS.length - 1, prev + 1)
-                        )
-                      }
-                      className="px-3 py-1.5 rounded-lg text-[13px] font-semibold bg-[#0D9488] text-white disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[#0F766E] transition-colors shadow-xs"
-                    >
-                      Next Step
-                    </button>
+                <div
+                  className="rounded-xl p-4 text-white border border-[#7C3AED] shadow-md"
+                  style={{
+                    background: "linear-gradient(135deg, #4c1d95 0%, #6d28d9 55%, #7c3aed 100%)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="text-[10.5px] font-bold uppercase tracking-wider text-[#EDE9FE] inline-flex items-center gap-1.5">
+                      <Wallet size={12} />
+                      Illustrative Wallet
+                    </span>
                   </div>
-
-                  <Link
-                    href={currentStep.ctaHref}
-                    className="inline-flex items-center gap-1.5 text-[13px] font-bold text-[#0D9488] hover:text-[#0F766E] transition-colors"
-                  >
-                    <span>{currentStep.ctaText}</span>
-                    <ChevronRight size={14} />
-                  </Link>
+                  <div className="text-[20px] font-extrabold text-white tabular-nums leading-tight">
+                    ₹2,500.00
+                  </div>
+                  <div className="text-[11.5px] text-[#EDE9FE] mt-1">
+                    Sample simulated ledger balance
+                  </div>
                 </div>
               </div>
-            </div>
-          </div>
+
+              <p className="mt-3 text-center text-[11.5px] text-[#475569]">
+                Illustrative interface showcase · Browser camera permission is never requested on this page
+              </p>
+            </motion.div>
+          </motion.div>
         </div>
       </div>
     </section>

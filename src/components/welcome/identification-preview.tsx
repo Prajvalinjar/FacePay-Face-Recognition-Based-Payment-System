@@ -1,170 +1,245 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { Store, ChevronRight, Zap, Lock } from "lucide-react";
+import { motion } from "motion/react";
+import { CheckCircle2, ChevronRight, Lock, ScanFace, ShieldAlert, Store } from "lucide-react";
+import { Reveal, useSafeReducedMotion } from "./motion-primitives";
+
+const PROCESSING_LABELS = [
+  "Aligning face guide…",
+  "Running passive liveness check…",
+  "Comparing encrypted vector…",
+] as const;
 
 export function IdentificationPreview() {
-  const [simulatedScore, setSimulatedScore] = useState(0.84);
-  const threshold = 0.68;
+  const reduced = useSafeReducedMotion();
+  const [simulatedScore, setSimulatedScore] = useState(0.72);
+  const [phaseIdx, setPhaseIdx] = useState(0);
+
+  // Reflects FacePay's calibrated baseline cutoff in config (`BIOMETRIC_MATCH_THRESHOLD = 0.38`)
+  const threshold = 0.38;
   const isMatch = simulatedScore >= threshold;
 
-  return (
-    <section id="identification" className="py-24 bg-[#F0FAF8] relative overflow-hidden border-b border-[#B7E4DC]">
-      <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8">
-        {/* Section Header */}
-        <div className="text-center max-w-[740px] mx-auto mb-16">
-          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F4] border border-[#B7E4DC] px-4 py-1.5 rounded-full mb-4">
-            Point-of-Sale Checkout
-          </span>
-          <h2 className="text-[32px] sm:text-[40px] font-extrabold text-[#111827] tracking-tight leading-tight mb-4">
-            1:N Biometric Identification Pipeline
-          </h2>
-          <p className="text-[16px] sm:text-[18px] text-[#526579] leading-relaxed">
-            When a customer approaches a merchant terminal, FacePay isolates the face, extracts a normalized probe embedding, and performs high-speed cosine vector comparison.
-          </p>
-        </div>
+  useEffect(() => {
+    if (reduced) return;
+    const timer = window.setInterval(() => {
+      setPhaseIdx((prev) => (prev + 1) % PROCESSING_LABELS.length);
+    }, 2400);
+    return () => window.clearInterval(timer);
+  }, [reduced]);
 
-        {/* Interactive Simulation Dashboard */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
-          {/* Left Column: Visual Pipeline Explanation */}
-          <div className="lg:col-span-6 flex flex-col gap-5">
-            <div className="flex items-start gap-4 p-5 rounded-2xl bg-white border border-[#B7E4DC] shadow-sm">
-              <div className="w-10 h-10 rounded-xl bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center shrink-0 font-bold font-mono text-[14px]">
+  return (
+    <section id="identification" className="py-20 sm:py-24 bg-white border-b border-[#E2E8F0]">
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8">
+        <Reveal>
+          <div className="text-center max-w-[740px] mx-auto mb-14">
+            <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#5B21B6] bg-[#F5F3FF] border border-[#DDD6FE] px-3.5 py-1 rounded-full mb-3.5">
+              Biometric Identification
+            </span>
+            <h2 className="text-[30px] sm:text-[38px] font-extrabold text-[#0F172A] tracking-[-0.025em] leading-[1.15] mb-3.5">
+              Real-Time Verification &amp; Matching Logic
+            </h2>
+            <p className="text-[15.5px] sm:text-[17px] text-[#475569] leading-[1.65]">
+              At checkout, FacePay isolates the customer’s face, evaluates passive presentation attack cues, and compares a probe embedding against stored encrypted templates.
+            </p>
+          </div>
+        </Reveal>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+          {/* Left Column: Pipeline Stages */}
+          <div className="lg:col-span-6 flex flex-col gap-4">
+            <div className="rounded-2xl bg-white border border-[#E2E8F0] p-5 shadow-xs flex items-start gap-4">
+              <div className="w-10 h-10 rounded-xl bg-[#F0FAF8] border border-[#B7E4DC] text-[#0D9488] flex items-center justify-center shrink-0 font-mono font-bold text-[14px]">
                 01
               </div>
               <div>
-                <h3 className="text-[16px] font-bold text-[#111827] mb-1">
-                  YuNet Face Isolation & Liveness Verification
+                <h3 className="text-[16px] font-bold text-[#0F172A] mb-1">
+                  SCRFD Detection &amp; Passive Liveness Screening
                 </h3>
-                <p className="text-[14px] text-[#526579] leading-relaxed">
-                  Single-camera input verifies optical focus and motion heuristics, rejecting static paper prints, tablet screens, and replay presentations in under 40ms.
+                <p className="text-[13.5px] text-[#475569] leading-relaxed">
+                  Single-face crops from the browser camera pass through MiniFASNet passive anti-spoofing and quality filters before biometric comparison runs.
                 </p>
               </div>
             </div>
 
-            <div className="flex items-start gap-4 p-5 rounded-2xl bg-white border border-[#B7E4DC] shadow-sm">
-              <div className="w-10 h-10 rounded-xl bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center shrink-0 font-bold font-mono text-[14px]">
+            <div className="rounded-2xl bg-white border border-[#E2E8F0] p-5 shadow-xs flex items-start gap-4">
+              <div className="w-10 h-10 rounded-xl bg-[#F5F3FF] border border-[#DDD6FE] text-[#7C3AED] flex items-center justify-center shrink-0 font-mono font-bold text-[14px]">
                 02
               </div>
               <div>
-                <h3 className="text-[16px] font-bold text-[#111827] mb-1">
-                  ArcFace Deep Inference Vectorization
+                <h3 className="text-[16px] font-bold text-[#0F172A] mb-1">
+                  ArcFace 512-Dimensional Vector Extraction
                 </h3>
-                <p className="text-[14px] text-[#526579] leading-relaxed">
-                  The deep neural backbone computes a 512-dimensional L2-normalized unit vector representing the unique hyperspherical manifold of the face.
+                <p className="text-[13.5px] text-[#475569] leading-relaxed">
+                  An aligned face is mapped into an L2-normalized embedding vector and compared via cosine similarity—without keeping raw video frames on disk.
                 </p>
               </div>
             </div>
 
-            <div className="flex items-start gap-4 p-5 rounded-2xl bg-white border border-[#B7E4DC] shadow-sm">
-              <div className="w-10 h-10 rounded-xl bg-[#E6F7F4] text-[#0F766E] flex items-center justify-center shrink-0 font-bold font-mono text-[14px]">
+            <div className="rounded-2xl bg-white border border-[#E2E8F0] p-5 shadow-xs flex items-start gap-4">
+              <div className="w-10 h-10 rounded-xl bg-[#F1F5F9] border border-[#CBD5E1] text-[#0F172A] flex items-center justify-center shrink-0 font-mono font-bold text-[14px]">
                 03
               </div>
               <div>
-                <h3 className="text-[16px] font-bold text-[#111827] mb-1">
-                  Calibrated Cosine Similarity Matching
+                <h3 className="text-[16px] font-bold text-[#0F172A] mb-1">
+                  Fail-Closed Decision &amp; Explicit Confirmation
                 </h3>
-                <p className="text-[14px] text-[#526579] leading-relaxed">
-                  Computes dot products against encrypted database templates. Scores at or above the 0.68 threshold trigger instant settlement. Anything below fails closed.
+                <p className="text-[13.5px] text-[#475569] leading-relaxed">
+                  Unknown faces or ambiguous matches fail closed with zero wallet debit. Recognized customers enter an explicit confirmation step before funds move.
                 </p>
               </div>
             </div>
 
-            {/* Link to POS Terminal Workspace */}
-            <div className="pt-2">
+            <div className="pt-1">
               <Link
                 href="/store/payments"
-                className="inline-flex items-center gap-2.5 px-6 py-3.5 rounded-xl font-bold text-[14px] text-[#0F766E] border border-[#B7E4DC] bg-white hover:bg-[#E6F7F4] hover:border-[#0D9488] hover:text-[#0D9488] shadow-sm transition-all"
+                className="inline-flex items-center gap-2 px-5 py-3 rounded-xl font-semibold text-[14px] text-[#0F766E] bg-white border border-[#0F766E]/35 hover:bg-[#F0FAF8] hover:border-[#0F766E] shadow-xs transition-colors"
               >
-                <Store size={18} className="text-[#0D9488]" />
-                <span>Experience POS Terminal Workspace</span>
-                <ChevronRight size={16} />
+                <Store size={17} className="text-[#0F766E]" />
+                <span>Open Store POS Workspace</span>
+                <ChevronRight size={15} />
               </Link>
             </div>
           </div>
 
-          {/* Right Column: Interactive Matching Metric Simulator */}
+          {/* Right Column: Interactive Verification Simulation Card */}
           <div className="lg:col-span-6">
-            <div className="rounded-3xl bg-white border border-[#B7E4DC] p-7 shadow-sm flex flex-col gap-6">
-              <div className="flex items-center justify-between border-b border-[#B7E4DC] pb-4">
+            <div className="rounded-2xl bg-white border border-[#E2E8F0] p-6 sm:p-7 shadow-sm grid gap-5">
+              {/* Top Header */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#E2E8F0]">
                 <div>
-                  <span className="text-[11px] font-bold text-[#0D9488] uppercase tracking-wider block">
-                    Interactive Inference Demo
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#6D28D9] block">
+                    Illustrative Simulation · Not Live Recognition
                   </span>
-                  <h4 className="text-[18px] font-bold text-[#111827]">
-                    Vector Similarity Score
-                  </h4>
+                  <h3 className="text-[18px] font-bold text-[#0F172A]">
+                    Explore Matching Threshold Behavior
+                  </h3>
                 </div>
-                <div
-                  className={`px-3 py-1 rounded-full text-[12px] font-bold flex items-center gap-1.5 ${
+                <span
+                  data-testid="identification-sim-status"
+                  className={`px-3 py-1 rounded-full text-[11.5px] font-bold inline-flex items-center gap-1.5 border ${
                     isMatch
-                      ? "bg-[#E6F7F4] text-[#0F766E] border border-[#B7E4DC]"
-                      : "bg-[#FEF2F2] text-[#DC2626] border border-[#EF4444]/30"
+                      ? "bg-[#ECFDF5] text-[#047857] border-[#A7F3D0]"
+                      : "bg-[#FEF2F2] text-[#B91C1C] border-[#FECACA]"
                   }`}
                 >
-                  <span className="w-2 h-2 rounded-full bg-current" />
-                  <span>{isMatch ? "USER IDENTIFIED (MATCH)" : "UNKNOWN (FAILED CLOSED)"}</span>
+                  {isMatch ? <CheckCircle2 size={13} /> : <ShieldAlert size={13} />}
+                  <span>{isMatch ? "MATCHED (ELIGIBLE FOR CONFIRM)" : "UNKNOWN_USER (FAILED CLOSED)"}</span>
+                </span>
+              </div>
+
+              {/* Animated Face Verification Graphic */}
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center rounded-xl bg-[#0B1120] p-4 border border-[#1E293B]">
+                <div className="sm:col-span-5 relative flex items-center justify-center h-36 rounded-lg bg-[#0F172A] border border-white/10 overflow-hidden">
+                  <svg viewBox="0 0 110 130" className="w-24 h-28" fill="none" aria-hidden="true">
+                    <path
+                      d="M10 30V14a6 6 0 0 1 6-6h16M78 8h16a6 6 0 0 1 6 6v16M100 100v16a6 6 0 0 1-6 6H78M32 122H16a6 6 0 0 1-6-6v-16"
+                      stroke={isMatch ? "#10B981" : "#F87171"}
+                      strokeWidth="2.6"
+                      strokeLinecap="round"
+                    />
+                    <ellipse
+                      cx="55"
+                      cy="65"
+                      rx="28"
+                      ry="38"
+                      stroke="rgba(226,232,240,0.65)"
+                      strokeWidth="1.6"
+                    />
+                    <circle cx="44" cy="56" r="2" fill="#A78BFA" />
+                    <circle cx="66" cy="56" r="2" fill="#A78BFA" />
+                    <circle cx="55" cy="68" r="2" fill="#34D399" />
+                    <circle cx="47" cy="80" r="1.8" fill="#A78BFA" />
+                    <circle cx="63" cy="80" r="1.8" fill="#A78BFA" />
+                  </svg>
+                  {!reduced && (
+                    <motion.div
+                      aria-hidden="true"
+                      className="absolute left-3 right-3 h-[2px] rounded-full bg-[#34D399]"
+                      animate={{ top: ["22%", "76%", "22%"] }}
+                      transition={{ duration: 2.8, repeat: Infinity, ease: "easeInOut" }}
+                    />
+                  )}
+                </div>
+
+                <div className="sm:col-span-7 text-white grid gap-2.5">
+                  <div className="inline-flex items-center gap-2 text-[12px] font-semibold text-[#CBD5E1]">
+                    <ScanFace size={15} className="text-[#34D399]" />
+                    <span>{PROCESSING_LABELS[phaseIdx]}</span>
+                  </div>
+                  <div className="rounded-lg bg-white/6 border border-white/10 p-3 grid gap-1.5 text-[12px]">
+                    <div className="flex justify-between">
+                      <span className="text-[#94A3B8]">Illustrative Cosine Score</span>
+                      <span className="font-mono font-bold text-white">{simulatedScore.toFixed(2)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[#94A3B8]">Configured Baseline Cutoff</span>
+                      <span className="font-mono font-semibold text-[#A78BFA]">{threshold.toFixed(2)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-[#94A3B8]">Wallet Debit Guard</span>
+                      <span className="font-semibold text-[#34D399]">
+                        {isMatch ? "Requires User Confirm" : "Blocked (0 Debit)"}
+                      </span>
+                    </div>
+                  </div>
                 </div>
               </div>
 
-              {/* Similarity Meter Progress Bar */}
-              <div>
-                <div className="flex items-center justify-between text-[13px] font-semibold mb-2">
-                  <span className="text-[#526579]">Cosine Similarity Score:</span>
-                  <span className="font-mono font-bold text-[16px] text-[#111827]">
-                    {(simulatedScore * 100).toFixed(1)}% ({simulatedScore.toFixed(3)})
+              {/* Similarity Slider Bar */}
+              <div className="grid gap-2">
+                <div className="flex items-center justify-between text-[13px] font-semibold">
+                  <span className="text-[#475569]">Illustrative Similarity Score:</span>
+                  <span className="font-mono font-bold text-[#0F172A]">
+                    {(simulatedScore * 100).toFixed(0)}% ({simulatedScore.toFixed(2)})
                   </span>
                 </div>
-                <div className="w-full h-3 bg-[#B7E4DC]/30 rounded-full overflow-hidden relative">
-                  {/* Calibrated threshold marker at 68% */}
+
+                <div className="w-full h-3 bg-[#E2E8F0] rounded-full overflow-hidden relative">
                   <div
-                    className="absolute top-0 bottom-0 w-[2px] bg-[#111827] z-10"
+                    className="absolute top-0 bottom-0 w-[2px] bg-[#0F172A] z-10"
                     style={{ left: `${threshold * 100}%` }}
-                    title="Decision Threshold: 0.68"
+                    title={`Threshold ${threshold}`}
                   />
                   <div
-                    className={`h-full rounded-full transition-all duration-200 ${
-                      isMatch
-                        ? "bg-[#0D9488]"
-                        : "bg-[#DC2626]"
+                    className={`h-full rounded-full transition-all duration-150 ${
+                      isMatch ? "bg-[#0D9488]" : "bg-[#DC2626]"
                     }`}
                     style={{ width: `${Math.min(100, simulatedScore * 100)}%` }}
                   />
                 </div>
-                <div className="flex justify-between text-[11px] text-[#64748B] mt-1.5 font-mono">
-                  <span>0.00 (Orthogonal)</span>
-                  <span className="font-bold text-[#111827]">Threshold: 0.68</span>
-                  <span>1.00 (Collinear)</span>
+
+                <div className="flex justify-between text-[11px] text-[#64748B] font-mono">
+                  <span>0.10 (Different Face)</span>
+                  <span className="font-bold text-[#0F172A]">Cutoff: 0.38</span>
+                  <span>0.95 (Strong Match)</span>
                 </div>
               </div>
 
-              {/* Interactive Test Slider */}
-              <div className="bg-[#F0FAF8] rounded-2xl p-4 border border-[#B7E4DC]">
-                <label className="text-[12px] font-bold text-[#111827] block mb-2">
-                  Test Scoring Sensitivity (Drag to test fail-closed behavior):
+              <div className="rounded-xl bg-[#F8FAFC] border border-[#E2E8F0] p-4">
+                <label
+                  htmlFor="explore-matching-slider"
+                  className="text-[12.5px] font-bold text-[#0F172A] block mb-2"
+                >
+                  Explore Matching: adjust illustrative score to preview decision threshold
                 </label>
                 <input
+                  id="explore-matching-slider"
                   type="range"
-                  min="0.30"
-                  max="0.98"
+                  min="0.10"
+                  max="0.95"
                   step="0.01"
                   value={simulatedScore}
                   onChange={(e) => setSimulatedScore(parseFloat(e.target.value))}
-                  className="w-full accent-[#0D9488] cursor-pointer"
-                  aria-label="Simulated cosine similarity score"
+                  aria-label="Illustrative biometric similarity score slider"
+                  className="w-full accent-[#7C3AED] cursor-pointer"
                 />
-              </div>
-
-              {/* Performance & Safety Proof Points */}
-              <div className="grid grid-cols-2 gap-3 text-[12px]">
-                <div className="p-3 rounded-xl bg-[#F0FAF8] border border-[#B7E4DC] flex items-center gap-2 text-[#111827]">
-                  <Zap size={16} className="text-[#0D9488]" />
-                  <span>Sub-150ms Total Pipeline</span>
-                </div>
-                <div className="p-3 rounded-xl bg-[#F0FAF8] border border-[#B7E4DC] flex items-center gap-2 text-[#111827]">
-                  <Lock size={16} className="text-[#0F766E]" />
-                  <span>Zero Balance Debit on Unknown</span>
+                <div className="mt-2.5 flex items-center gap-2 text-[11.5px] text-[#64748B]">
+                  <Lock size={13} className="text-[#7C3AED] shrink-0" />
+                  <span>
+                    Educational simulation only—actual recognition and margin checks execute server-side in FastAPI.
+                  </span>
                 </div>
               </div>
             </div>

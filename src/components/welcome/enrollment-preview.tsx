@@ -2,183 +2,194 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { Camera, ScanFace, Lock, ChevronRight, ShieldCheck, CheckCircle2, ArrowRight } from "lucide-react";
+import { motion } from "motion/react";
+import { ArrowRight, Camera, CheckCircle2, Lock, ScanFace } from "lucide-react";
+import { FACEPAY_EASE, Reveal, useSafeReducedMotion } from "./motion-primitives";
 
 const ENROLLMENT_STAGES = [
   {
-    id: "detection",
+    id: "capture",
     stageNumber: "01",
-    title: "Camera Detection & Alignment",
+    title: "Browser Camera & Quality Checks",
+    headline: "Single-Face Capture Verification",
+    summary:
+      "Using a standard browser RGB webcam, FacePay verifies that a single face is cleanly framed with balanced lighting and sufficient image clarity before accepting enrollment frames.",
     icon: Camera,
-    headline: "Fast Single-Face Alignment & Validation",
-    summary:
-      "OpenCV YuNet lightweight CNN isolates the facial bounding box, verifying that exactly one face is present with optimal lighting, sharp focus, and neutral pitch.",
-    specs: [
-      { label: "Bounding Box", value: "320×320 Focus Guide" },
-      { label: "Sharpness Filter", value: "Laplacian Variance > 65" },
-      { label: "Lighting Tolerance", value: "Adaptive Histogram Equalization" },
-      { label: "Face Isolation", value: "Single-Subject Validation" },
+    highlights: [
+      { label: "Camera Input", value: "Standard Browser RGB" },
+      { label: "Subject Check", value: "Single Face Isolation" },
+      { label: "Quality Checks", value: "Focus & Lighting Validation" },
+      { label: "Raw Frame Policy", value: "Never Saved to Storage" },
     ],
   },
   {
-    id: "mapping",
+    id: "alignment",
     stageNumber: "02",
-    title: "5-Point Landmark Normalization",
-    icon: ScanFace,
-    headline: "Geometric Landmark Normalization",
+    title: "Landmark Alignment & Liveness",
+    headline: "Consistent Spatial Alignment",
     summary:
-      "Extracts 5 facial landmark anchors (left eye, right eye, nose tip, left mouth, right mouth) to warp the face into canonical 112×112 Euclidean coordinate space.",
-    specs: [
-      { label: "Alignment Transform", value: "Affine Similarity Matrix" },
-      { label: "Target Resolution", value: "112 × 112 RGB Normalized" },
-      { label: "Pose Variation", value: "Yaw ± 25°, Pitch ± 20°" },
-      { label: "Processing Latency", value: "< 25ms Local Pipeline" },
+      "Detected facial landmarks normalize eye and mouth positions into a uniform crop while passive liveness analysis evaluates frames for natural human presentation.",
+    icon: ScanFace,
+    highlights: [
+      { label: "Face Detection", value: "SCRFD Bounding Box" },
+      { label: "Pose Normalization", value: "Landmark Alignment" },
+      { label: "Liveness Screening", value: "Passive Optical PAD" },
+      { label: "Candidate Gate", value: "Duplicate Check Applied" },
     ],
   },
   {
-    id: "template",
+    id: "encryption",
     stageNumber: "03",
-    title: "ArcFace Embedding Generation",
-    icon: Lock,
-    headline: "512-D Hyperspherical Unit Vector Fusion",
+    title: "Encrypted Biometric Template",
+    headline: "AES-256-GCM Vector Protection",
     summary:
-      "Deep convolutional backbone computes a 512-dimensional unit vector. Quality frames are synthesized via medoid centroid and encrypted with AES-256 for secure storage.",
-    specs: [
-      { label: "Vector Dimension", value: "512 Float32 Unit Vector" },
-      { label: "Cipher Protection", value: "AES-256-GCM Storage" },
-      { label: "Sample Fusion", value: "Medoid Centroid Aggregation" },
-      { label: "Reversibility", value: "Mathematically Irreversible" },
+      "Accepted frames are transformed into a 512-dimensional ArcFace vector embedding, encrypted with AES-256-GCM at rest, and retained strictly until deleted by the user.",
+    icon: Lock,
+    highlights: [
+      { label: "Representation", value: "512-d Unit Vector" },
+      { label: "Encryption Cipher", value: "AES-256-GCM Vault" },
+      { label: "Reversibility", value: "Non-Reversible Embedding" },
+      { label: "User Control", value: "Self-Service Deletion" },
     ],
   },
 ];
 
 export function EnrollmentPreview() {
+  const reduced = useSafeReducedMotion();
   const [activeStage, setActiveStage] = useState(0);
   const current = ENROLLMENT_STAGES[activeStage];
+  const CurrentIcon = current.icon;
 
   return (
-    <section id="face-enrollment" className="py-24 bg-white relative overflow-hidden border-b border-[#B7E4DC]">
-      <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8">
-        {/* Section Header */}
-        <div className="text-center max-w-[740px] mx-auto mb-16">
-          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F4] border border-[#B7E4DC] px-4 py-1.5 rounded-full mb-4">
-            Customer Journey
-          </span>
-          <h2 className="text-[32px] sm:text-[40px] font-extrabold text-[#111827] tracking-tight leading-tight mb-4">
-            Biometric Face Enrollment Process
-          </h2>
-          <p className="text-[16px] sm:text-[18px] text-[#526579] leading-relaxed">
-            A structured, privacy-preserving enrollment flow that takes under 30 seconds to build your secure mathematical template.
-          </p>
-        </div>
+    <section id="face-enrollment" className="py-20 sm:py-24 bg-[#F8FAFC] border-b border-[#E2E8F0]">
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8">
+        <Reveal>
+          <div className="text-center max-w-[720px] mx-auto mb-14">
+            <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-white border border-[#B7E4DC] px-3.5 py-1 rounded-full mb-3.5">
+              Face Enrollment
+            </span>
+            <h2 className="text-[30px] sm:text-[38px] font-extrabold text-[#0F172A] tracking-[-0.025em] leading-[1.15] mb-3.5">
+              Privacy-First Browser Biometric Enrollment
+            </h2>
+            <p className="text-[15.5px] sm:text-[17px] text-[#475569] leading-[1.65]">
+              No dedicated infrared scanners required. Customers enroll directly using their laptop or mobile webcam, with raw camera images discarded immediately.
+            </p>
+          </div>
+        </Reveal>
 
-        {/* 2-Column Balanced Layout */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
-          {/* Left Column: Stage Selector Tabs */}
-          <div className="lg:col-span-7 flex flex-col gap-4">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+          {/* Left: Interactive Stage List */}
+          <div className="lg:col-span-6 flex flex-col gap-3.5">
             {ENROLLMENT_STAGES.map((stage, idx) => {
               const Icon = stage.icon;
               const isSelected = activeStage === idx;
               return (
-                <div
+                <button
                   key={stage.id}
+                  type="button"
                   onClick={() => setActiveStage(idx)}
-                  className={`cursor-pointer rounded-2xl p-6 transition-all duration-200 border text-left ${
+                  aria-pressed={isSelected}
+                  className={`text-left w-full rounded-2xl p-5 sm:p-6 border transition-all duration-200 flex items-start gap-4 ${
                     isSelected
-                      ? "bg-[#F0FAF8] border-[#0D9488] shadow-sm -translate-y-0.5"
-                      : "bg-white border-[#B7E4DC] hover:border-[#0D9488]/40 hover:bg-[#F0FAF8]/50"
+                      ? "bg-white border-[#6D28D9] shadow-[0_6px_18px_rgba(109,40,217,0.1)]"
+                      : "bg-white/75 border-[#E2E8F0] hover:bg-white hover:border-[#CBD5E1]"
                   }`}
                 >
-                  <div className="flex items-start gap-4">
-                    <div
-                      className={`w-12 h-12 rounded-xl flex items-center justify-center shrink-0 transition-colors ${
-                        isSelected
-                          ? "bg-[#0D9488] text-white"
-                          : "bg-[#E6F7F4] text-[#0D9488]"
+                  <div
+                    className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 transition-colors ${
+                      isSelected
+                        ? "bg-[#6D28D9] text-white"
+                        : "bg-[#F8FAFC] border border-[#E2E8F0] text-[#475569]"
+                    }`}
+                  >
+                    <Icon size={20} />
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <span
+                      className={`text-[11px] font-mono font-bold uppercase tracking-wider block mb-0.5 ${
+                        isSelected ? "text-[#6D28D9]" : "text-[#64748B]"
                       }`}
                     >
-                      <Icon size={22} />
-                    </div>
-                    <div className="flex-1">
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="text-[11px] font-bold uppercase tracking-wider text-[#0F766E]">
-                          Stage {stage.stageNumber}
-                        </span>
-                        {isSelected && (
-                          <span className="text-[11px] font-bold text-[#0D9488] bg-[#E6F7F4] border border-[#B7E4DC] px-2.5 py-0.5 rounded-full">
-                            Active Specification
-                          </span>
-                        )}
-                      </div>
-                      <h3 className="text-[17px] font-bold text-[#111827] mb-1.5">
-                        {stage.title}
-                      </h3>
-                      <p className="text-[13px] text-[#526579] leading-relaxed">
-                        {stage.summary}
-                      </p>
-                    </div>
+                      Stage {stage.stageNumber}
+                    </span>
+                    <h3 className="text-[16.5px] font-bold text-[#0F172A] mb-1">
+                      {stage.title}
+                    </h3>
+                    <p className="text-[13.5px] text-[#475569] leading-relaxed">
+                      {stage.summary}
+                    </p>
                   </div>
-                </div>
+                </button>
               );
             })}
-
-            {/* Direct CTA */}
-            <div className="pt-2">
-              <Link
-                href="/register?role=user"
-                className="inline-flex items-center gap-2 px-6 py-3.5 rounded-xl font-bold text-[14px] text-white bg-[#0D9488] hover:bg-[#0F766E] shadow-sm transition-all"
-              >
-                <span>Launch Guided Enrollment</span>
-                <ArrowRight size={16} />
-              </Link>
-            </div>
           </div>
 
-          {/* Right Column: Active Specification Panel */}
-          <div className="lg:col-span-5 flex flex-col justify-between bg-[#F0FAF8] rounded-3xl border border-[#B7E4DC] p-7 shadow-sm">
-            <div>
-              <div className="flex items-center justify-between pb-4 border-b border-[#B7E4DC] mb-6">
-                <div>
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#0D9488] block">
-                    Technical Specifications
-                  </span>
-                  <h4 className="text-[18px] font-bold text-[#111827]">
-                    {current.headline}
-                  </h4>
-                </div>
-                <div className="w-10 h-10 rounded-xl bg-[#E6F7F4] text-[#0D9488] flex items-center justify-center font-mono font-bold text-[14px]">
-                  {current.stageNumber}
-                </div>
-              </div>
+          {/* Right: Structured Dark Navy Stage Card matching Digital Biometric ID UI */}
+          <div className="lg:col-span-6 flex">
+            <motion.div
+              key={current.id}
+              initial={reduced ? false : { opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.22, ease: FACEPAY_EASE }}
+              className="w-full rounded-2xl p-6 sm:p-8 text-white border border-[#1E293B] shadow-lg flex flex-col justify-between gap-6"
+              style={{
+                background: "linear-gradient(145deg, #0b1120 0%, #1e1b4b 55%, #312e81 100%)",
+              }}
+            >
+                <div className="grid gap-5">
+                  <div className="flex items-center justify-between gap-3 pb-4 border-b border-white/12">
+                    <div className="flex items-center gap-3">
+                      <div className="w-11 h-11 rounded-xl bg-white/10 border border-white/15 flex items-center justify-center text-[#34D399]">
+                        <CurrentIcon size={21} />
+                      </div>
+                      <div>
+                        <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-[#A78BFA] block">
+                          Stage {current.stageNumber} Architecture
+                        </span>
+                        <h3 className="text-[19px] font-bold text-white">
+                          {current.headline}
+                        </h3>
+                      </div>
+                    </div>
+                  </div>
 
-              {/* Specs Grid */}
-              <div className="space-y-4 mb-6">
-                {current.specs.map((item, sIdx) => (
-                  <div
-                    key={sIdx}
-                    className="p-3.5 rounded-xl bg-white border border-[#B7E4DC] flex items-center justify-between"
-                  >
-                    <span className="text-[13px] font-medium text-[#64748B]">
-                      {item.label}
-                    </span>
-                    <span className="text-[13px] font-bold text-[#111827] font-mono">
-                      {item.value}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {current.highlights.map((item) => (
+                      <div
+                        key={item.label}
+                        className="rounded-xl bg-white/6 border border-white/10 p-3.5"
+                      >
+                        <div className="text-[11px] font-semibold uppercase tracking-wider text-[#94A3B8]">
+                          {item.label}
+                        </div>
+                        <div className="text-[13.5px] font-bold text-white mt-1">
+                          {item.value}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="rounded-xl bg-[#10B981]/12 border border-[#10B981]/25 px-4 py-3 flex items-start gap-2.5 text-[12.5px] text-[#ECFDF5]">
+                    <CheckCircle2 size={16} className="text-[#34D399] shrink-0 mt-0.5" />
+                    <span>
+                      Enrollment activates only after contact verification, explicit consent, and server-side checks complete.
                     </span>
                   </div>
-                ))}
-              </div>
-            </div>
+                </div>
 
-            {/* Privacy Guarantee Callout */}
-            <div className="p-4 rounded-2xl bg-white border border-[#B7E4DC] flex items-start gap-3">
-              <ShieldCheck size={20} className="text-[#0D9488] shrink-0 mt-0.5" />
-              <div className="text-[12px] leading-relaxed text-[#526579]">
-                <strong className="text-[#111827] block font-semibold mb-0.5">
-                  Privacy-First Architecture
-                </strong>
-                Camera frames are processed in-memory and immediately destroyed. Only irreversible mathematical embeddings are retained.
-              </div>
-            </div>
+                <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-[12px] text-[#CBD5E1]">
+                    Works on standard desktop &amp; mobile webcams
+                  </span>
+                  <Link
+                    href="/register?role=user"
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-[13.5px] font-semibold shadow-sm transition-colors"
+                  >
+                    <span>Start Customer Enrollment</span>
+                    <ArrowRight size={15} />
+                  </Link>
+                </div>
+              </motion.div>
           </div>
         </div>
       </div>

@@ -3,172 +3,180 @@
 import React from "react";
 import Link from "next/link";
 import {
+  ArrowUpRight,
+  CreditCard,
+  History,
+  Lock,
   ScanFace,
   ShieldCheck,
-  Lock,
-  FileSpreadsheet,
-  CreditCard,
-  Wallet,
   Store,
-  History,
-  ArrowRight,
+  UserCheck,
+  Wallet,
 } from "lucide-react";
+import { Reveal } from "./motion-primitives";
 
-interface FeatureItem {
+interface FeatureCardSpec {
   title: string;
+  eyebrow: string;
   description: string;
   icon: React.ComponentType<{ size?: number; className?: string }>;
-  href?: string;
-  isExternalRoute?: boolean;
+  href: string;
+  accent: "purple" | "emerald" | "navy";
+  wide?: boolean;
 }
 
-const FEATURES: FeatureItem[] = [
+const FEATURES: FeatureCardSpec[] = [
   {
-    title: "Face Recognition",
+    title: "Facial Identity Verification",
+    eyebrow: "Biometric Recognition",
     description:
-      "High-speed 1:N Euclidean cosine similarity matching against enrolled customer templates at POS terminals.",
+      "Detects single faces from standard browser cameras, runs passive presentation checks, and matches embeddings against encrypted customer templates.",
     icon: ScanFace,
     href: "#identification",
+    accent: "purple",
+    wide: true,
   },
   {
-    title: "Live Liveness Detection",
+    title: "Contactless Checkout",
+    eyebrow: "Store POS Flow",
     description:
-      "Real-time optical frequency and specular highlight analysis rejecting printed photos, masks, and video replays.",
+      "Merchants initiate payment requests and verify the customer right at the counter without physical cards, PIN pads, or QR scanning.",
+    icon: CreditCard,
+    href: "#demo-checkout",
+    accent: "emerald",
+    wide: true,
+  },
+  {
+    title: "Digital Wallet",
+    eyebrow: "Customer Funds",
+    description:
+      "Manage simulated wallet balances, top ups via test gateways, peer-to-peer transfers, and daily spending limits.",
+    icon: Wallet,
+    href: "/register?role=user",
+    accent: "purple",
+  },
+  {
+    title: "Merchant POS Experience",
+    eyebrow: "Retail Counter",
+    description:
+      "Register browser-camera POS terminals, dispatch payment requests, play soundbox alerts, and print isolated thermal or A4 receipts.",
+    icon: Store,
+    href: "/register?role=store",
+    accent: "emerald",
+  },
+  {
+    title: "Customer Portal",
+    eyebrow: "Self-Service Workspace",
+    description:
+      "Dedicated overview, Digital Biometric ID credential inspection, guided enrollment, and balance controls.",
+    icon: UserCheck,
+    href: "/login",
+    accent: "navy",
+  },
+  {
+    title: "Payment Activity & Receipts",
+    eyebrow: "Ledger & Search",
+    description:
+      "Separate accounting ledger statement and searchable Transaction History feed with CSV export and official receipt printing.",
+    icon: History,
+    href: "#showcase",
+    accent: "emerald",
+  },
+  {
+    title: "Encrypted Biometric Templates",
+    eyebrow: "AES-256-GCM",
+    description:
+      "Mathematical facial vectors are encrypted at rest with zero raw camera image retention and user-triggered deletion.",
+    icon: Lock,
+    href: "#security",
+    accent: "purple",
+  },
+  {
+    title: "Role-Based Access",
+    eyebrow: "Platform Governance",
+    description:
+      "Separate scoped portals and server-enforced authorization for Customers, Store Owners, Enrollment Agents, and Administrators.",
     icon: ShieldCheck,
     href: "#security",
-  },
-  {
-    title: "Secure Biometric Identity",
-    description:
-      "Irreversible 512-dimensional ArcFace unit vectors stored with AES-256 encryption. Raw face images are never kept.",
-    icon: Lock,
-    href: "#face-enrollment",
-  },
-  {
-    title: "Double-Entry Ledger",
-    description:
-      "Strict ACID financial accounting guaranteeing debit-and-credit parity with zero discrepancy across accounts.",
-    icon: FileSpreadsheet,
-    href: "#security",
-  },
-  {
-    title: "Contactless Payments",
-    description:
-      "100% hands-free point-of-sale checkout without requiring physical cards, plastic keyfobs, PIN pads, or phones.",
-    icon: CreditCard,
-    href: "#how-it-works",
-  },
-  {
-    title: "Customer Wallet",
-    description:
-      "Real-time wallet balance management, fund transfers, and biometric payment authorization settings.",
-    icon: Wallet,
-    href: "/user/dashboard",
-    isExternalRoute: true,
-  },
-  {
-    title: "Merchant Dashboard",
-    description:
-      "Dedicated terminal configuration, live customer identification, instant settlement chimes, and transaction monitoring.",
-    icon: Store,
-    href: "/store/payments",
-    isExternalRoute: true,
-  },
-  {
-    title: "Transaction History",
-    description:
-      "Comprehensive timestamped financial ledger audit logs with downloadable receipts for every confirmed transaction.",
-    icon: History,
-    href: "/user/dashboard",
-    isExternalRoute: true,
+    accent: "navy",
   },
 ];
 
 export function FeaturesSection() {
-  function handleAnchorClick(e: React.MouseEvent<HTMLAnchorElement>, href: string) {
-    if (href.startsWith("#")) {
-      e.preventDefault();
-      const target = document.querySelector(href);
-      if (target) {
-        target.scrollIntoView({ behavior: "smooth" });
-      }
-    }
-  }
-
   return (
-    <section id="features" className="py-24 bg-[#F0FAF8] relative overflow-hidden border-b border-[#B7E4DC]">
-      <div className="max-w-[1360px] mx-auto px-4 sm:px-6 lg:px-8">
-        {/* Section Header */}
-        <div className="text-center max-w-[760px] mx-auto mb-16">
-          <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#0F766E] bg-[#E6F7F4] border border-[#B7E4DC] px-4 py-1.5 rounded-full mb-4">
-            Platform Capabilities
-          </span>
-          <h2 className="text-[32px] sm:text-[40px] font-extrabold text-[#111827] tracking-tight leading-tight mb-4">
-            Everything You Need for Smarter Payments
-          </h2>
-          <p className="text-[16px] sm:text-[18px] text-[#526579] leading-relaxed">
-            From browser-based facial enrollment to instant point-of-sale settlement, FacePay delivers a complete biometric financial ecosystem.
-          </p>
-        </div>
+    <section id="features" className="py-20 sm:py-24 bg-[#F8FAFC] border-b border-[#E2E8F0]">
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6 lg:px-8">
+        <Reveal>
+          <div className="max-w-[740px] mb-14">
+            <span className="inline-block text-[12px] font-bold uppercase tracking-wider text-[#5B21B6] bg-white border border-[#DDD6FE] px-3.5 py-1 rounded-full mb-3.5">
+              Capabilities
+            </span>
+            <h2 className="text-[30px] sm:text-[38px] font-extrabold text-[#0F172A] tracking-[-0.025em] leading-[1.15] mb-3.5">
+              Built End-to-End Around Real FacePay Workflows
+            </h2>
+            <p className="text-[15.5px] sm:text-[17px] text-[#475569] leading-[1.65]">
+              Every capability listed reflects active modules inside the FacePay application—from encrypted enrollment and POS recognition to simulated double-entry accounting.
+            </p>
+          </div>
+        </Reveal>
 
-        {/* 8 Feature Cards Grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-          {FEATURES.map((feature, idx) => {
-            const Icon = feature.icon;
-            const CardContent = (
-              <div className="h-full flex flex-col justify-between">
+        {/* Varied Bento Grid: 2 Featured Wide Cards + 6 Focused Capability Cards */}
+        <div className="grid grid-cols-1 md:grid-cols-6 gap-5">
+          {FEATURES.map((feat, idx) => {
+            const Icon = feat.icon;
+            const spanClass = feat.wide ? "md:col-span-3" : "md:col-span-2";
+            const badgeStyle =
+              feat.accent === "purple"
+                ? "bg-[#F5F3FF] text-[#6D28D9] border-[#DDD6FE]"
+                : feat.accent === "emerald"
+                  ? "bg-[#F0FAF8] text-[#0F766E] border-[#B7E4DC]"
+                  : "bg-[#F1F5F9] text-[#0F172A] border-[#CBD5E1]";
+            const iconBoxStyle =
+              feat.accent === "purple"
+                ? "bg-[#6D28D9] text-white"
+                : feat.accent === "emerald"
+                  ? "bg-[#0F766E] text-white"
+                  : "bg-[#0F172A] text-white";
+
+            const isAnchor = feat.href.startsWith("#");
+            const inner = (
+              <div className="h-full rounded-2xl bg-white border border-[#E2E8F0] p-6 hover:border-[#6D28D9]/55 hover:shadow-[0_10px_28px_rgba(15,23,42,0.06)] hover:-translate-y-0.5 transition-all duration-200 flex flex-col justify-between gap-5">
                 <div>
-                  <div className="w-12 h-12 rounded-xl bg-[#E6F7F4] text-[#0D9488] border border-[#B7E4DC] flex items-center justify-center mb-5 shadow-sm group-hover:scale-105 transition-transform duration-200">
-                    <Icon size={22} />
+                  <div className="flex items-center justify-between gap-3 mb-4">
+                    <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${iconBoxStyle}`}>
+                      <Icon size={19} />
+                    </div>
+                    <span className={`text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full border ${badgeStyle}`}>
+                      {feat.eyebrow}
+                    </span>
                   </div>
-                  <h3 className="text-[17px] font-bold text-[#111827] mb-2 leading-snug group-hover:text-[#0D9488] transition-colors">
-                    {feature.title}
+                  <h3 className="text-[17.5px] font-bold text-[#0F172A] mb-2">
+                    {feat.title}
                   </h3>
-                  <p className="text-[13px] text-[#526579] leading-relaxed">
-                    {feature.description}
+                  <p className="text-[13.5px] text-[#475569] leading-relaxed">
+                    {feat.description}
                   </p>
                 </div>
 
-                {feature.href && (
-                  <div className="pt-4 mt-4 border-t border-[#B7E4DC] flex items-center gap-1.5 text-[12px] font-bold text-[#0D9488] group-hover:text-[#0F766E] transition-colors">
-                    <span>{feature.isExternalRoute ? "Open portal" : "Learn more"}</span>
-                    <ArrowRight size={13} className="transition-transform group-hover:translate-x-1" />
-                  </div>
-                )}
+                <div className="pt-3 border-t border-[#F1F5F9] flex items-center justify-between text-[13px] font-semibold text-[#5B21B6]">
+                  <span>{isAnchor ? "Inspect section" : "Open FacePay flow"}</span>
+                  <ArrowUpRight size={15} />
+                </div>
               </div>
             );
 
-            if (feature.href) {
-              if (feature.isExternalRoute) {
-                return (
-                  <Link
-                    key={idx}
-                    href={feature.href}
-                    className="bg-white rounded-2xl p-6 border border-[#B7E4DC] shadow-sm hover:shadow-md hover:border-[#0D9488] hover:-translate-y-1 transition-all duration-200 group flex flex-col justify-between"
-                  >
-                    {CardContent}
-                  </Link>
-                );
-              }
-              return (
-                <a
-                  key={idx}
-                  href={feature.href}
-                  onClick={(e) => handleAnchorClick(e, feature.href!)}
-                  className="bg-white rounded-2xl p-6 border border-[#B7E4DC] shadow-sm hover:shadow-md hover:border-[#0D9488] hover:-translate-y-1 transition-all duration-200 group flex flex-col justify-between"
-                >
-                  {CardContent}
-                </a>
-              );
-            }
-
             return (
-              <div
-                key={idx}
-                className="bg-white rounded-2xl p-6 border border-[#B7E4DC] shadow-sm flex flex-col justify-between"
-              >
-                {CardContent}
-              </div>
+              <Reveal key={feat.title} delay={Math.min(idx * 0.04, 0.24)} className={spanClass}>
+                {isAnchor ? (
+                  <a href={feat.href} className="block h-full">
+                    {inner}
+                  </a>
+                ) : (
+                  <Link href={feat.href} className="block h-full">
+                    {inner}
+                  </Link>
+                )}
+              </Reveal>
             );
           })}
         </div>
