@@ -16,7 +16,7 @@ from ml_engine.face.face_detector import FaceDetector, DetectedFace, FaceDetecti
 from ml_engine.face.face_aligner import FaceAligner
 from ml_engine.face.face_validator import FaceValidator, FaceValidityStatus
 from ml_engine.face.face_recognizer import FaceRecognizer
-from ml_engine.face.face_matcher import FaceMatcher
+from ml_engine.face.face_matcher import FaceMatcher, build_vectorized_face_index
 from ml_engine.face.presentation_attack_detector import PresentationAttackDetector, LivenessResult
 from backend.app.core.security import encrypt_biometric_template, decrypt_biometric_template
 
@@ -50,6 +50,7 @@ class MLBiometricAdapter:
         self.validation_status: str = "VALIDATED_INSIGHTFACE_BUFFALO_S"
         self._cache_timestamp: float = 0.0
         self._cache_ttl_seconds: float = 60.0
+        self._cache_signature: Optional[Tuple[str, ...]] = None
         self._cached_templates: List[Dict[str, Any]] = []
         self._cached_matrix: Optional[np.ndarray] = None
         self._cached_meta: List[Dict[str, Any]] = []
@@ -75,6 +76,7 @@ class MLBiometricAdapter:
     def invalidate_template_cache(self) -> None:
         """Invalidate the in-memory decrypted enrolled templates cache."""
         self._cache_timestamp = 0.0
+        self._cache_signature = None
         self._cached_templates = []
         self._cached_matrix = None
         self._cached_meta = []
@@ -86,18 +88,34 @@ class MLBiometricAdapter:
     ) -> Tuple[List[Dict[str, Any]], Optional[np.ndarray], List[Dict[str, Any]]]:
         """
         Return cached decrypted templates and normalized BLAS vector matrix.
-        Reloads from database and decrypts with AES-GCM only when cache is expired or invalidated.
+        Reloads from database and decrypts with AES-GCM only when cache is expired,
+        invalidated, or DB active-template signature changed.
         """
         import time
-        from sqlalchemy import select
+        from sqlalchemy import select, func, case
         from backend.app.db.models.user import User
         from backend.app.db.models.biometric import BiometricTemplate
 
         now = time.time()
+        sig_stmt = (
+            select(
+                func.count(BiometricTemplate.id),
+                func.max(BiometricTemplate.created_at),
+                func.max(BiometricTemplate.updated_at),
+                func.max(BiometricTemplate.reviewed_at),
+                func.sum(case((BiometricTemplate.status == "Active", 1), else_=0)),
+            )
+            .join(User, BiometricTemplate.user_id == User.id)
+            .where(BiometricTemplate.status.in_(["Active", "ReviewRequired"]), User.status == "active")
+        )
+        sig_row = (await db.execute(sig_stmt)).one()
+        current_sig = tuple(str(v) if v is not None else "" for v in sig_row)
+
         if (
             not force_refresh
+            and self._cache_signature is not None
             and (now - self._cache_timestamp < self._cache_ttl_seconds)
-            and self._cached_matrix is not None
+            and current_sig == self._cache_signature
         ):
             return self._cached_templates, self._cached_matrix, self._cached_meta
 
@@ -110,16 +128,10 @@ class MLBiometricAdapter:
         rows = res.all()
 
         templates = []
-        vectors = []
-        meta = []
 
         for tmpl, u in rows:
             vec = self.decrypt_template_to_vector(tmpl.template_data)
             if vec is not None:
-                v_arr = np.array(vec, dtype=np.float32)
-                v_norm = float(np.linalg.norm(v_arr)) + 1e-8
-                unit_v = v_arr / v_norm
-                vectors.append(unit_v)
                 m = {
                     "template_id": tmpl.id,
                     "user_id": tmpl.user_id,
@@ -128,16 +140,16 @@ class MLBiometricAdapter:
                     "model_version": getattr(tmpl, "model_version", self.model_version),
                     "preprocessing_version": getattr(tmpl, "preprocessing_version", self.preprocessing_version),
                 }
-                meta.append(m)
                 templates.append({
                     **m,
                     "vector": vec,
                     "encrypted_template": tmpl.template_data,
                 })
 
-        matrix = np.vstack(vectors) if vectors else None
+        matrix, meta = build_vectorized_face_index(templates)
 
         self._cache_timestamp = now
+        self._cache_signature = current_sig
         self._cached_templates = templates
         self._cached_matrix = matrix
         self._cached_meta = meta
@@ -409,9 +421,12 @@ class MLBiometricAdapter:
         encrypted_b64 = encrypt_biometric_template(rep_matrix.tobytes())
         return encrypted_b64, count
 
-    def decrypt_template_to_vector(self, encrypted_b64: str) -> np.ndarray:
+    def decrypt_template_to_vector(self, encrypted_b64: str) -> Optional[np.ndarray]:
         """Decrypt AES-256 template to numpy array (512-dim or 128-dim or stacked (K, D))."""
-        vec_bytes = decrypt_biometric_template(encrypted_b64)
+        try:
+            vec_bytes = decrypt_biometric_template(encrypted_b64)
+        except Exception:
+            return None
         arr = np.frombuffer(vec_bytes, dtype=np.float32)
         if arr.size % 512 == 0 and arr.size > 512:
             return arr.reshape(-1, 512)
@@ -527,28 +542,25 @@ class MLBiometricAdapter:
                 "metrics": diag.get("metrics", {}),
             }
 
-        # Step 4: Decrypt active templates (skip AES-GCM loop if pre-vectorized matrix provided)
-        if enrolled_matrix is not None and enrolled_meta is not None:
-            decrypted_enrolled = []
-            candidate_count = len(enrolled_meta)
-        else:
-            decrypted_enrolled = []
-            for item in enrolled_templates:
-                try:
-                    vec = item.get("vector")
-                    if vec is None and "encrypted_template" in item:
-                        vec = self.decrypt_template_to_vector(item["encrypted_template"])
-                    if vec is not None:
-                        decrypted_enrolled.append({
-                            "user_id": item["user_id"],
-                            "username": item.get("username", "Customer"),
-                            "template_id": item.get("template_id"),
-                            "template_status": item.get("template_status", "Active"),
-                            "vector": vec,
-                        })
-                except Exception as e:
-                    print(f"[!] Error decrypting template {item.get('template_id')}: {e}")
-            candidate_count = len(decrypted_enrolled)
+        # Step 4: Prepare per-template references (reusing cached vectors without re-decrypting)
+        # so FaceMatcher always has safe per-template fallback even when a cached matrix exists.
+        decrypted_enrolled = []
+        for item in enrolled_templates:
+            try:
+                vec = item.get("vector")
+                if vec is None and "encrypted_template" in item:
+                    vec = self.decrypt_template_to_vector(item["encrypted_template"])
+                if vec is not None:
+                    decrypted_enrolled.append({
+                        "user_id": item["user_id"],
+                        "username": item.get("username", "Customer"),
+                        "template_id": item.get("template_id"),
+                        "template_status": item.get("template_status", "Active"),
+                        "vector": vec,
+                    })
+            except Exception as e:
+                print(f"[!] Error decrypting template {item.get('template_id')}: {e}")
+        candidate_count = len(decrypted_enrolled)
 
         # Step 5: Calibrated open-set 1:N matching (vectorized BLAS if matrix provided)
         match_res = self.matcher.match(
@@ -567,16 +579,23 @@ class MLBiometricAdapter:
         match_res["attack_type"] = diag.get("attack_type", "NONE")
 
         top_cand = match_res["candidates"][0] if match_res.get("candidates") else None
-        second_cand = match_res["candidates"][1] if len(match_res.get("candidates", [])) > 1 else None
+        second_cand = (
+            next(
+                (c for c in match_res.get("candidates", [])[1:] if c.get("user_id") != (top_cand or {}).get("user_id")),
+                None,
+            )
+            if top_cand
+            else None
+        )
+        matrix_rows = int(enrolled_matrix.shape[0]) if enrolled_matrix is not None and enrolled_matrix.ndim == 2 else 0
         print(
-            f"[FACEPAY-DIAG] model={self.model_version} candidates={candidate_count} "
+            f"[FACEPAY-DIAG] model={self.model_version} candidates={candidate_count} matrix_rows={matrix_rows} "
             f"query_norm={float(np.linalg.norm(query_vec)):.4f} decision={match_res.get('status')} "
             f"top_score={match_res.get('similarity_score', 0):.4f} "
             f"separation={match_res.get('candidate_separation', 0):.4f} "
             f"top_candidate={top_cand.get('user_id') if top_cand else None} "
             f"second_candidate={second_cand.get('user_id') if second_cand else None}"
         )
-        return match_res
         return match_res
 
 
