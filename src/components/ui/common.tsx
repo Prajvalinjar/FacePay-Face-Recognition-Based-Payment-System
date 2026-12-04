@@ -28,11 +28,17 @@ export function Brand() {
   );
 }
 export function Badge({ value }: { value: string }) {
-  const tone = ["Active", "Completed", "Matched", "Ready", "Recorded"].includes(
-    value,
-  )
+  const norm = value.trim().toUpperCase();
+  const tone = [
+    "ACTIVE",
+    "COMPLETED",
+    "MATCHED",
+    "READY",
+    "RECORDED",
+    "SUCCEEDED",
+  ].includes(norm)
     ? "good"
-    : ["Failed", "Rejected", "Timeout"].includes(value)
+    : ["FAILED", "REJECTED", "TIMEOUT", "CANCELLED", "EXPIRED"].includes(norm)
       ? "bad"
       : "neutral";
   return (

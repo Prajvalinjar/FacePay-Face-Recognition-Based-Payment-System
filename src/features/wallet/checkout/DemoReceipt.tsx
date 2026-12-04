@@ -3,29 +3,11 @@ import { CheckCircle2, History, Printer } from "lucide-react";
 import type { GatewayReceipt } from "@/types";
 import { Button } from "@/components/ui/button";
 import { formatInr } from "./PaymentSummary";
-
-function cleanMethodLabel(
-  method?: string | null,
-  instrument?: string | null,
-  providerMode?: string | null,
-): string {
-  if (providerMode === "cashfree_sandbox" || (instrument && instrument.toLowerCase().includes("cashfree"))) {
-    const cleanMethod = method && !method.startsWith("demo_") ? method.toUpperCase() : "";
-    return cleanMethod ? `Cashfree Sandbox · ${cleanMethod}` : "Cashfree Sandbox";
-  }
-  const base =
-    method === "demo_card" || method === "Demo Debit / Credit Card"
-      ? "Debit / Credit Card"
-      : method === "demo_netbanking" || method === "Demo Net Banking"
-        ? "Net Banking"
-        : method === "demo_wallet" || method === "Demo External Wallet"
-          ? "Wallet"
-          : "UPI";
-  if (instrument && !instrument.toLowerCase().startsWith("demo ")) {
-    return `${base} · ${instrument}`;
-  }
-  return base;
-}
+import {
+  PrintableWalletReceipt,
+  canPrintWalletReceipt,
+  cleanWalletMethodLabel,
+} from "./PrintableWalletReceipt";
 
 export function DemoReceipt({
   receipt,
@@ -36,6 +18,25 @@ export function DemoReceipt({
   onDone: () => void;
   onViewHistory: () => void;
 }) {
+  const canPrint = canPrintWalletReceipt(receipt);
+
+  function handlePrintReceipt() {
+    if (!canPrintWalletReceipt(receipt) || typeof document === "undefined" || typeof window === "undefined") {
+      return;
+    }
+    document.body.classList.add("facepay-printing-receipt");
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      document.body.classList.remove("facepay-printing-receipt");
+      window.removeEventListener("afterprint", cleanup);
+    };
+    window.addEventListener("afterprint", cleanup);
+    window.setTimeout(cleanup, 1500);
+    window.print();
+  }
+
   return (
     <div data-testid="demo-receipt-screen" style={{ display: "grid", gap: "1rem" }}>
       <div style={{ textAlign: "center", padding: "0.25rem 0", display: "grid", gap: "0.35rem" }}>
@@ -89,7 +90,7 @@ export function DemoReceipt({
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem" }}>
           <span style={{ color: "#64748b" }}>Payment Method</span>
-          <strong>{cleanMethodLabel(receipt.payment_method, receipt.dummy_instrument, receipt.provider_mode)}</strong>
+          <strong>{cleanWalletMethodLabel(receipt.payment_method, receipt.dummy_instrument, receipt.provider_mode)}</strong>
         </div>
         {receipt.customer_name && (
           <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem" }}>
@@ -141,7 +142,13 @@ export function DemoReceipt({
           <Button
             type="button"
             variant="outline"
-            onClick={() => typeof window !== "undefined" && window.print()}
+            disabled={!canPrint}
+            onClick={handlePrintReceipt}
+            title={
+              canPrint
+                ? "Print official FacePay wallet top-up receipt"
+                : "Receipt details are incomplete"
+            }
             style={{ minHeight: "42px" }}
           >
             <Printer size={15} />
@@ -149,6 +156,8 @@ export function DemoReceipt({
           </Button>
         </div>
       </div>
+
+      <PrintableWalletReceipt receipt={receipt} />
     </div>
   );
 }

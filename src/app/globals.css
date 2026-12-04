@@ -4397,3 +4397,170 @@ body {
     order: -1 !important;
   }
 }
+
+/* Dedicated print-only FacePay receipt (hidden during normal screen rendering) */
+.facepay-print-receipt-root {
+  display: none;
+}
+
+@page {
+  size: auto;
+  margin: 10mm;
+}
+
+@media print {
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    height: auto !important;
+    min-height: 0 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  body.facepay-printing-receipt > *:not(.facepay-print-receipt-root),
+  body:has(> .facepay-print-receipt-root) > *:not(.facepay-print-receipt-root) {
+    display: none !important;
+  }
+
+  body.facepay-printing-receipt .facepay-print-receipt-root,
+  body:has(> .facepay-print-receipt-root) .facepay-print-receipt-root {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 auto !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .facepay-print-receipt-card {
+    box-sizing: border-box;
+    width: 100%;
+    max-width: 78mm;
+    margin: 0 auto;
+    padding: 5mm 4.5mm;
+    border: 1px solid #111827;
+    border-radius: 4px;
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 9.5pt;
+    line-height: 1.4;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .facepay-print-receipt-header {
+    text-align: center;
+    padding-bottom: 3mm;
+    border-bottom: 1px dashed #4b5563;
+  }
+
+  .facepay-print-receipt-brand {
+    font-size: 11pt;
+    font-weight: 800;
+    letter-spacing: 0.14em;
+    color: #000000;
+  }
+
+  .facepay-print-receipt-title {
+    margin: 1mm 0 1.5mm;
+    font-size: 10pt;
+    font-weight: 700;
+    color: #111827;
+  }
+
+  .facepay-print-receipt-status {
+    display: inline-block;
+    margin: 0;
+    padding: 0.8mm 2.8mm;
+    border: 1px solid #047857;
+    border-radius: 999px;
+    font-size: 8.5pt;
+    font-weight: 700;
+    color: #047857;
+    background: #ecfdf5;
+  }
+
+  .facepay-print-receipt-amount-block {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 3.2mm 0;
+    border-bottom: 1px dashed #4b5563;
+  }
+
+  .facepay-print-receipt-amount-label {
+    font-size: 8pt;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #374151;
+  }
+
+  .facepay-print-receipt-amount-value {
+    margin-top: 0.6mm;
+    font-size: 16pt;
+    font-weight: 800;
+    color: #000000;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .facepay-print-receipt-rows {
+    margin: 3mm 0;
+    padding: 0;
+    display: grid;
+    gap: 1.6mm;
+  }
+
+  .facepay-print-receipt-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 3mm;
+  }
+
+  .facepay-print-receipt-row dt {
+    margin: 0;
+    font-size: 8.5pt;
+    color: #374151;
+    flex-shrink: 0;
+  }
+
+  .facepay-print-receipt-row dd {
+    margin: 0;
+    font-size: 8.5pt;
+    font-weight: 600;
+    color: #000000;
+    text-align: right;
+    word-break: break-word;
+  }
+
+  .facepay-print-receipt-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 8pt !important;
+  }
+
+  .facepay-print-receipt-footer {
+    margin-top: 3mm;
+    padding-top: 2.8mm;
+    border-top: 1px dashed #4b5563;
+    text-align: center;
+    font-size: 8pt;
+    color: #374151;
+  }
+
+  .facepay-print-receipt-footer p {
+    margin: 0.5mm 0;
+  }
+
+  .facepay-print-receipt-demo-notice {
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: #111827;
+  }
+}

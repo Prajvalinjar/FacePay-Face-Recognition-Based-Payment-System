@@ -98,7 +98,7 @@ export const AppHeader = React.forwardRef<HTMLButtonElement, AppHeaderProps>(
                     display: "inline-block",
                   }}
                 />
-                TERMINAL #001 ACTIVE • POS CHECKOUT READY
+                STORE POS PORTAL • WEB BIOMETRIC CHECKOUT
               </span>
             )}
             {role === "user" && (

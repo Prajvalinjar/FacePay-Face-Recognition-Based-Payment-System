@@ -1,20 +1,12 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
-import Link from "next/link";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
-  Wallet,
-  ShieldCheck,
-  PlusCircle,
-  Download,
   CheckCircle2,
   X,
-  ScanFace,
-  Search,
   Info,
   AlertTriangle,
-  RefreshCw,
 } from "lucide-react";
 import { api } from "@/lib/api/client";
 import type {
@@ -37,6 +29,14 @@ import {
   PaymentResult,
   DemoReceipt,
 } from "./checkout";
+import {
+  computeTransactionActivityStats,
+  computeWalletAccountStats,
+  enrichWalletTransactions,
+  resolveTransactionDirection,
+} from "./wallet-analytics";
+import { WalletLedgerView, type LedgerDirectionFilter } from "./wallet-ledger-view";
+import { TransactionsExplorerView } from "./transactions-explorer-view";
 
 const QUICK_AMOUNTS = [100, 250, 500, 1000, 2000, 5000];
 const CF_PENDING_KEY = "facepay_pending_cashfree_order";
@@ -137,8 +137,7 @@ export function WalletFeature({
   const [processingStep, setProcessingStep] = useState<number>(0);
   const [outcomeNote, setOutcomeNote] = useState<string | null>(null);
 
-  const [filter, setFilter] = useState<"all" | "credit" | "debit" | "payment" | "topup" | "transfer">("all");
-  const [searchQuery, setSearchQuery] = useState("");
+  const [ledgerFilter, setLedgerFilter] = useState<LedgerDirectionFilter>("all");
   const [selectedTx, setSelectedTx] = useState<Transaction | null>(null);
   const [isTopUpOpen, setIsTopUpOpen] = useState(defaultOpenTopUp || Boolean(cashfreeOrderId));
   const [gatewayBusy, setGatewayBusy] = useState(false);
@@ -584,13 +583,6 @@ export function WalletFeature({
     }
   }
 
-  function resolveDirection(tx: Transaction): "credit" | "debit" {
-    if (tx.direction === "credit" || tx.direction === "debit") return tx.direction;
-    if (tx.entries?.[0]?.entry_type === "credit") return "credit";
-    if (tx.entries?.[0]?.entry_type === "debit") return "debit";
-    return tx.transaction_type === "topup" ? "credit" : "debit";
-  }
-
   function handleExportLedger() {
     const txs = historyQuery.data?.transactions || [];
     if (!txs.length) return;
@@ -607,7 +599,7 @@ export function WalletFeature({
       "Status",
     ];
     const rows = txs.map((tx) => {
-      const dir = resolveDirection(tx);
+      const dir = resolveTransactionDirection(tx);
       const signedAmt = dir === "credit" ? tx.amount_rupees : -tx.amount_rupees;
       const balAfter = tx.entries?.[0]?.balance_after_rupees;
       return [
@@ -637,37 +629,15 @@ export function WalletFeature({
   const history = historyQuery.data?.transactions || [];
   const gatewayOrders = gwOrdersQuery.data || [];
 
-  const enrichedList = history.map((tx) => {
-    const dir = resolveDirection(tx);
-    const isCredit = dir === "credit";
-    const balanceAfter = tx.entries?.[0]?.balance_after_rupees;
-    const reference = tx.reference || tx.receipt_number || tx.payment_session_id || `TXN-${tx.id.slice(0, 8).toUpperCase()}`;
-    const displayDesc = tx.display_description || tx.description;
-    const counterparty = tx.counterparty || (tx.transaction_type === "topup" ? "FacePay Demo Gateway" : "FacePay Counterparty");
-    return {
-      ...tx,
-      dir,
-      isCredit,
-      balanceAfter,
-      reference,
-      displayDesc,
-      counterparty,
-    };
-  });
-
-  const qLower = searchQuery.trim().toLowerCase();
-  const displayedList = enrichedList.filter((tx) => {
-    if (filter === "credit" && !tx.isCredit) return false;
-    if (filter === "debit" && tx.isCredit) return false;
-    if (filter === "payment" && tx.transaction_type !== "payment") return false;
-    if (filter === "topup" && tx.transaction_type !== "topup") return false;
-    if (filter === "transfer" && tx.transaction_type !== "transfer") return false;
-    if (qLower) {
-      const hay = `${tx.id} ${tx.displayDesc} ${tx.counterparty} ${tx.reference} ${tx.transaction_type}`.toLowerCase();
-      if (!hay.includes(qLower)) return false;
-    }
-    return true;
-  });
+  const enrichedList = useMemo(() => enrichWalletTransactions(history), [history]);
+  const walletStats = useMemo(
+    () => computeWalletAccountStats(wallet, enrichedList),
+    [wallet, enrichedList],
+  );
+  const activityStats = useMemo(
+    () => computeTransactionActivityStats(enrichedList),
+    [enrichedList],
+  );
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "1.75rem" }}>
@@ -735,449 +705,40 @@ export function WalletFeature({
         </div>
       )}
 
-      {/* Top Banner */}
-      <div
-        className="hero-banner"
-        style={{
-          background: "linear-gradient(135deg, #4c1d95 0%, #6d28d9 50%, #7c3aed 100%)",
-          borderRadius: "1.25rem",
-          padding: "1.75rem 2rem",
-          color: "#ffffff",
-          boxShadow: "0 10px 25px -5px rgba(109, 40, 217, 0.3)",
-          position: "relative",
-          overflow: "hidden",
-          display: "block",
-        }}
-      >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: "1rem", marginBottom: "1.25rem" }}>
-          <div>
-            <span style={{ fontSize: "0.75rem", fontWeight: 700, letterSpacing: "0.08em", opacity: 0.9, textTransform: "uppercase" }}>
-              {mode === "transactions" ? "FACEPAY TRANSACTION HISTORY" : "FACEPAY DIGITAL WALLET & LEDGER"}
-            </span>
-            <div style={{ fontSize: "0.95rem", opacity: 0.85, marginTop: "0.5rem" }}>Available Wallet Balance (Simulated Ledger)</div>
-            <div data-testid="wallet-page-balance" style={{ fontSize: "clamp(1.85rem, 5vw, 3rem)", fontWeight: 800, letterSpacing: "-0.02em", marginTop: "0.15rem", lineHeight: 1.1 }}>
-              {walletQuery.isLoading ? (
-                <Loading label="Loading balance…" />
-              ) : walletQuery.isError ? (
-                <div style={{ fontSize: "1rem", fontWeight: 600 }}>Unable to load wallet balance</div>
-              ) : (
-                `₹${wallet!.balance_rupees.toLocaleString("en-IN", {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2,
-                })}`
-              )}
-            </div>
-          </div>
-
-          <div
-            style={{
-              padding: "0.5rem 0.9rem",
-              background: "rgba(255, 255, 255, 0.15)",
-              backdropFilter: "blur(8px)",
-              borderRadius: "2rem",
-              border: "1px solid rgba(255, 255, 255, 0.25)",
-              display: "flex",
-              alignItems: "center",
-              gap: "0.4rem",
-              fontSize: "0.78rem",
-              fontWeight: 600,
-            }}
-          >
-            <ShieldCheck size={16} />
-            <span>Double-Entry ACID Verified</span>
-          </div>
-        </div>
-
-        {walletQuery.isError && (
-          <div style={{ marginBottom: "1rem" }}>
-            <Failure error={walletQuery.error} retry={() => walletQuery.refetch()} />
-          </div>
-        )}
-
-        {/* Action Buttons */}
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.75rem", paddingTop: "0.5rem" }}>
-          <div style={{ display: "flex", gap: "0.65rem", flexWrap: "wrap" }}>
-            <button
-              type="button"
-              onClick={openAddMoneyModal}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "0.5rem",
-                padding: "0.65rem 1.15rem",
-                borderRadius: "0.6rem",
-                background: "#ffffff",
-                color: "#5b21b6",
-                fontWeight: 700,
-                fontSize: "0.875rem",
-                border: "none",
-                cursor: "pointer",
-                boxShadow: "0 4px 6px -1px rgba(0,0,0,0.1)",
-              }}
-            >
-              <PlusCircle size={16} />
-              Add Money
-            </button>
-
-            <Link
-              href="/user/enroll"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "0.5rem",
-                padding: "0.65rem 1.15rem",
-                borderRadius: "0.6rem",
-                background: "rgba(255, 255, 255, 0.15)",
-                color: "#ffffff",
-                fontWeight: 600,
-                fontSize: "0.875rem",
-                textDecoration: "none",
-                border: "1px solid rgba(255, 255, 255, 0.25)",
-                backdropFilter: "blur(4px)",
-              }}
-            >
-              <ScanFace size={16} />
-              Face Enrollment
-            </Link>
-          </div>
-
-          <button
-            type="button"
-            onClick={handleExportLedger}
-            disabled={!history.length}
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "0.4rem",
-              padding: "0.65rem 1.1rem",
-              borderRadius: "0.6rem",
-              background: "rgba(255, 255, 255, 0.1)",
-              color: "#ffffff",
-              fontWeight: 500,
-              fontSize: "0.875rem",
-              border: "1px solid rgba(255, 255, 255, 0.2)",
-              cursor: history.length ? "pointer" : "not-allowed",
-              opacity: history.length ? 1 : 0.55,
-            }}
-          >
-            <Download size={15} />
-            Export CSV
-          </button>
-        </div>
-      </div>
-
-      {/* Ledger Table Section */}
-      <div className="card" style={{ padding: "1.25rem" }}>
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.85rem", marginBottom: "1rem" }}>
-          <div>
-            <h2 style={{ fontSize: "1.25rem", fontWeight: 700, margin: "0 0 0.25rem" }}>
-              {mode === "transactions" ? "Complete Transaction History" : "Wallet Transaction Ledger"}
-            </h2>
-            <p style={{ fontSize: "0.875rem", color: "var(--muted)", margin: 0 }}>
-              Every credit and debit reflects authoritative double-entry PostgreSQL/SQL ledger rows
-            </p>
-          </div>
-
-          <div style={{ display: "flex", gap: "0.65rem", flexWrap: "wrap", alignItems: "center" }}>
-            {mode === "transactions" && (
-              <div style={{ position: "relative", minWidth: "220px" }}>
-                <Search size={15} style={{ position: "absolute", left: "0.7rem", top: "50%", transform: "translateY(-50%)", color: "var(--muted)" }} />
-                <input
-                  type="search"
-                  placeholder="Search merchant, ref, ID..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  style={{
-                    width: "100%",
-                    padding: "0.45rem 0.75rem 0.45rem 2.1rem",
-                    borderRadius: "0.5rem",
-                    border: "1px solid var(--line, #e2e8f0)",
-                    fontSize: "0.85rem",
-                    background: "var(--panel)",
-                    color: "var(--text)",
-                  }}
-                />
-              </div>
-            )}
-
-            <div style={{ display: "flex", gap: "0.3rem", flexWrap: "wrap", background: "var(--panel-subtle, #f1f5f9)", padding: "0.25rem", borderRadius: "0.5rem" }}>
-              {(
-                [
-                  ["all", "All Activity"],
-                  ["credit", "Credits Only"],
-                  ["debit", "Debits Only"],
-                  ...(mode === "transactions"
-                    ? ([
-                        ["payment", "Payments"],
-                        ["topup", "Top-Ups"],
-                        ["transfer", "Transfers"],
-                      ] as const)
-                    : []),
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setFilter(key)}
-                  style={{
-                    padding: "0.4rem 0.85rem",
-                    fontSize: "0.8rem",
-                    fontWeight: 600,
-                    borderRadius: "0.35rem",
-                    border: "none",
-                    cursor: "pointer",
-                    background: filter === key ? "#ffffff" : "transparent",
-                    color:
-                      filter === key
-                        ? key === "credit"
-                          ? "#16a34a"
-                          : key === "debit"
-                            ? "#dc2626"
-                            : "#7c3aed"
-                        : "var(--muted)",
-                    boxShadow: filter === key ? "0 1px 3px rgba(0,0,0,0.1)" : "none",
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Full Ledger Table */}
-        {historyQuery.isLoading ? (
-          <div style={{ padding: "3rem", textAlign: "center" }}><Loading label="Loading ledger history…" /></div>
-        ) : historyQuery.isError ? (
-          <Failure error={historyQuery.error} retry={() => historyQuery.refetch()} />
-        ) : displayedList.length === 0 ? (
-          <div style={{ textAlign: "center", padding: "4rem 1rem", color: "var(--muted)" }}>
-            <Wallet size={40} style={{ margin: "0 auto 0.75rem", opacity: 0.4 }} />
-            <p style={{ fontWeight: 600 }}>No ledger transactions match this filter.</p>
-            <p style={{ fontSize: "0.85rem" }}>Click Add Money to complete a simulated gateway top-up into your test wallet.</p>
-          </div>
-        ) : (
-          <div className="table-scroll">
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.875rem" }}>
-              <thead>
-                <tr style={{ borderBottom: "1px solid var(--line, #e2e8f0)", textAlign: "left", color: "var(--muted)", fontSize: "0.75rem", textTransform: "uppercase", letterSpacing: "0.05em" }}>
-                  <th style={{ padding: "0.75rem 1rem", fontWeight: 600 }}>ENTRY ID &amp; DATE</th>
-                  <th style={{ padding: "0.75rem 1rem", fontWeight: 600 }}>TYPE</th>
-                  <th style={{ padding: "0.75rem 1rem", fontWeight: 600 }}>DESCRIPTION</th>
-                  <th style={{ padding: "0.75rem 1rem", fontWeight: 600 }}>REFERENCE</th>
-                  <th style={{ padding: "0.75rem 1rem", fontWeight: 600, textAlign: "right" }}>AMOUNT</th>
-                  <th style={{ padding: "0.75rem 1rem", fontWeight: 600, textAlign: "right" }}>BALANCE AFTER</th>
-                </tr>
-              </thead>
-              <tbody>
-                {displayedList.map((tx) => (
-                  <tr
-                    key={tx.id}
-                    onClick={() => setSelectedTx(tx)}
-                    style={{
-                      borderBottom: "1px solid var(--line, #f1f5f9)",
-                      transition: "background 0.15s ease",
-                      cursor: "pointer",
-                    }}
-                  >
-                    <td style={{ padding: "1rem", whiteSpace: "nowrap" }}>
-                      <div style={{ fontFamily: "monospace", fontSize: "0.8rem", color: "var(--muted)" }}>
-                        {tx.id}
-                      </div>
-                      <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginTop: "0.2rem" }}>
-                        {new Date(tx.created_at).toLocaleDateString("en-GB", {
-                          day: "2-digit",
-                          month: "short",
-                          year: "numeric",
-                        }) +
-                          ", " +
-                          new Date(tx.created_at).toLocaleTimeString("en-US", {
-                            hour: "2-digit",
-                            minute: "2-digit",
-                            hour12: true,
-                          }).toLowerCase()}
-                      </div>
-                    </td>
-                    <td style={{ padding: "1rem" }}>
-                      {tx.isCredit ? (
-                        <span
-                          style={{
-                            display: "inline-block",
-                            padding: "0.25rem 0.55rem",
-                            borderRadius: "0.35rem",
-                            background: "rgba(22, 163, 74, 0.12)",
-                            color: "#16a34a",
-                            fontWeight: 700,
-                            fontSize: "0.75rem",
-                          }}
-                        >
-                          + CREDIT
-                        </span>
-                      ) : (
-                        <span
-                          style={{
-                            display: "inline-block",
-                            padding: "0.25rem 0.55rem",
-                            borderRadius: "0.35rem",
-                            background: "rgba(220, 38, 38, 0.12)",
-                            color: "#dc2626",
-                            fontWeight: 700,
-                            fontSize: "0.75rem",
-                          }}
-                        >
-                          - DEBIT
-                        </span>
-                      )}
-                    </td>
-                    <td style={{ padding: "1rem", maxWidth: "340px" }}>
-                      <div style={{ fontWeight: 600, color: "var(--text)" }}>{tx.displayDesc}</div>
-                      <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginTop: "0.15rem" }}>
-                        {tx.counterparty}
-                        {tx.biometric_verified ? " • Biometric Verified" : ""}
-                      </div>
-                    </td>
-                    <td style={{ padding: "1rem", fontFamily: "monospace", fontSize: "0.8rem", color: "var(--muted)" }}>
-                      {tx.reference}
-                    </td>
-                    <td
-                      style={{
-                        padding: "1rem",
-                        textAlign: "right",
-                        fontWeight: 700,
-                        fontSize: "0.95rem",
-                        color: tx.isCredit ? "#16a34a" : "#dc2626",
-                      }}
-                    >
-                      {tx.isCredit ? "+" : "-"}₹{tx.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                    </td>
-                    <td
-                      style={{
-                        padding: "1rem",
-                        textAlign: "right",
-                        fontWeight: 600,
-                        color: "var(--muted)",
-                        fontSize: "0.9rem",
-                      }}
-                    >
-                      {tx.balanceAfter !== undefined
-                        ? `₹${tx.balanceAfter.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                        : "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
-      {/* Top-Up Gateway Orders Audit Table */}
-      {mode === "wallet" && gatewayOrders.length > 0 && (
-        <div className="card" style={{ padding: "1.25rem" }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "0.5rem", marginBottom: "0.85rem" }}>
-            <div>
-              <h3 style={{ fontSize: "1.05rem", fontWeight: 700, margin: "0 0 0.15rem" }}>
-                Top-Up Gateway Orders &amp; Receipts
-              </h3>
-              <p style={{ fontSize: "0.78rem", color: "var(--muted)", fontWeight: 500, margin: 0 }}>
-                Simulation Mode · No real money transferred
-              </p>
-            </div>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => void gwOrdersQuery.refetch()}
-              disabled={gwOrdersQuery.isFetching}
-            >
-              <RefreshCw size={14} />
-              Refresh Orders
-            </Button>
-          </div>
-          <div className="table-scroll">
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "0.82rem" }}>
-              <thead>
-                <tr style={{ borderBottom: "1px solid var(--line)", textAlign: "left", color: "var(--muted)", fontSize: "0.72rem", textTransform: "uppercase" }}>
-                  <th style={{ padding: "0.6rem 0.75rem" }}>Order ID</th>
-                  <th style={{ padding: "0.6rem 0.75rem" }}>Provider &amp; Method</th>
-                  <th style={{ padding: "0.6rem 0.75rem" }}>Status</th>
-                  <th style={{ padding: "0.6rem 0.75rem" }}>Receipt / Ref</th>
-                  <th style={{ padding: "0.6rem 0.75rem", textAlign: "right" }}>Amount</th>
-                  <th style={{ padding: "0.6rem 0.75rem", textAlign: "right" }}>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {gatewayOrders.map((o) => {
-                  const isSuccess = o.credited || o.order_status === "SUCCESS" || o.order_status === "PAID";
-                  const isPending =
-                    !o.credited &&
-                    ["CREATED", "AWAITING_AUTHORIZATION", "PROCESSING", "PENDING", "ACTIVE"].includes(o.order_status);
-                  return (
-                    <tr key={o.id} style={{ borderBottom: "1px solid var(--line)" }}>
-                      <td style={{ padding: "0.65rem 0.75rem", fontFamily: "monospace", fontWeight: 600 }}>
-                        {o.order_id}
-                        <div style={{ fontSize: "0.72rem", color: "var(--muted)", fontWeight: 400 }}>
-                          {new Date(o.created_at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}
-                        </div>
-                      </td>
-                      <td style={{ padding: "0.65rem 0.75rem" }}>
-                        <div style={{ fontWeight: 600 }}>
-                          {o.provider_mode === "cashfree_sandbox" ? "Cashfree Sandbox" : "FacePay Checkout"}
-                        </div>
-                        <div style={{ fontSize: "0.72rem", color: "var(--muted)" }}>
-                          {o.dummy_instrument || (o.payment_method === "demo_upi" ? "UPI" : o.payment_method) || "UPI"}
-                        </div>
-                      </td>
-                      <td style={{ padding: "0.65rem 0.75rem" }}>
-                        <span
-                          style={{
-                            padding: "0.2rem 0.5rem",
-                            borderRadius: "0.35rem",
-                            fontWeight: 700,
-                            fontSize: "0.72rem",
-                            background: isSuccess
-                              ? "rgba(22, 163, 74, 0.12)"
-                              : isPending
-                                ? "rgba(245, 158, 11, 0.14)"
-                                : "rgba(220, 38, 38, 0.12)",
-                            color: isSuccess ? "#16a34a" : isPending ? "#d97706" : "#dc2626",
-                          }}
-                        >
-                          {o.order_status}
-                        </span>
-                      </td>
-                      <td style={{ padding: "0.65rem 0.75rem", fontFamily: "monospace", color: "var(--muted)" }}>
-                        {o.receipt_number || o.cf_payment_id || "—"}
-                      </td>
-                      <td style={{ padding: "0.65rem 0.75rem", textAlign: "right", fontWeight: 700 }}>
-                        ₹{o.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
-                      </td>
-                      <td style={{ padding: "0.65rem 0.75rem", textAlign: "right" }}>
-                        {isPending && o.provider_mode !== "cashfree_sandbox" ? (
-                          <Button size="sm" variant="outline" onClick={() => resumePendingOrder(o)}>
-                            Open Checkout
-                          </Button>
-                        ) : isPending && o.provider_mode === "cashfree_sandbox" ? (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={verifyOrderMutation.isPending}
-                            onClick={() => verifyOrderMutation.mutate(o.order_id)}
-                          >
-                            Verify Status
-                          </Button>
-                        ) : isSuccess ? (
-                          <span style={{ fontSize: "0.75rem", color: "#16a34a", fontWeight: 600 }}>Credited</span>
-                        ) : (
-                          <span style={{ fontSize: "0.75rem", color: "var(--muted)" }}>No Debit/Credit</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </div>
+      {mode === "transactions" ? (
+        <TransactionsExplorerView
+          wallet={wallet}
+          historyLoading={historyQuery.isLoading}
+          historyError={historyQuery.error}
+          onRetryHistory={() => void historyQuery.refetch()}
+          stats={activityStats}
+          enrichedList={enrichedList}
+          onExportLedger={handleExportLedger}
+          onSelectTx={setSelectedTx}
+        />
+      ) : (
+        <WalletLedgerView
+          wallet={wallet}
+          walletLoading={walletQuery.isLoading}
+          walletError={walletQuery.error}
+          onRetryWallet={() => void walletQuery.refetch()}
+          historyLoading={historyQuery.isLoading}
+          historyError={historyQuery.error}
+          onRetryHistory={() => void historyQuery.refetch()}
+          stats={walletStats}
+          enrichedList={enrichedList}
+          ledgerFilter={ledgerFilter}
+          onChangeLedgerFilter={setLedgerFilter}
+          gatewayOrders={gatewayOrders}
+          gatewayFetching={gwOrdersQuery.isFetching}
+          onRefreshGatewayOrders={() => void gwOrdersQuery.refetch()}
+          onResumePendingOrder={resumePendingOrder}
+          onVerifyCashfreeOrder={(orderId) => verifyOrderMutation.mutate(orderId)}
+          verifyOrderPending={verifyOrderMutation.isPending}
+          onOpenAddMoney={openAddMoneyModal}
+          onExportLedger={handleExportLedger}
+          onSelectTx={setSelectedTx}
+        />
       )}
 
       {/* Modal: Transaction Detail / Receipt Inspector */}

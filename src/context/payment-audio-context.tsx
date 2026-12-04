@@ -43,6 +43,7 @@ interface PaymentAudioContextType {
   nameStyle: NameStyle;
   volume: number;
   audioUnlocked: boolean;
+  needsActivation: boolean;
   speechState: SpeechState;
   availableVoices: SpeechSynthesisVoice[];
   selectedVoiceUri: string | undefined;
@@ -51,6 +52,7 @@ interface PaymentAudioContextType {
 
   enableSound: () => Promise<boolean>;
   disableSound: () => void;
+  toggleSound: () => Promise<void>;
   setVolume: (v: number) => void;
   setVoiceEnabled: (on: boolean) => void;
   setRecognitionVoiceEnabled: (on: boolean) => void;
@@ -88,8 +90,12 @@ export function PaymentAudioProvider({ children }: { children: React.ReactNode }
 
   const notificationTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
+  const speechSupported = checkSpeechSupport();
+  const needsActivation =
+    soundEnabled && (!audioUnlocked || (voiceEnabled && speechSupported && !speechUnlocked));
+
   // Compute honest speech status
-  const speechState: SpeechState = !checkSpeechSupport()
+  const speechState: SpeechState = !speechSupported
     ? "unavailable"
     : !soundEnabled || !voiceEnabled
       ? "off"
@@ -142,7 +148,7 @@ export function PaymentAudioProvider({ children }: { children: React.ReactNode }
   // Enable payment sound (Single user interaction unlock for both AudioContext and Speech)
   const enableSound = useCallback(async (): Promise<boolean> => {
     const audioOk = await unlockAudioContext();
-    const speechOk = await unlockSpeechSynthesis();
+    const speechOk = checkSpeechSupport() ? await unlockSpeechSynthesis() : false;
 
     setAudioUnlocked(audioOk);
     setSpeechUnlocked(speechOk);
@@ -152,13 +158,15 @@ export function PaymentAudioProvider({ children }: { children: React.ReactNode }
       localStorage.setItem(LS_SOUND_ENABLED, "true");
     } catch {}
 
-    // Play immediate test confirmation chime to demonstrate laptop speaker output
-    try {
-      await playTestChime(volume);
-    } catch {}
+    // Only play test confirmation chime when browser unlocked AudioContext
+    if (audioOk) {
+      try {
+        await playTestChime(volume);
+      } catch {}
+    }
 
-    return audioOk && speechOk;
-  }, [volume]);
+    return audioOk && (!voiceEnabled || !checkSpeechSupport() || speechOk);
+  }, [volume, voiceEnabled]);
 
   // Disable sound
   const disableSound = useCallback(() => {
@@ -167,6 +175,14 @@ export function PaymentAudioProvider({ children }: { children: React.ReactNode }
       localStorage.setItem(LS_SOUND_ENABLED, "false");
     } catch {}
   }, []);
+
+  const toggleSound = useCallback(async () => {
+    if (soundEnabled && !needsActivation) {
+      disableSound();
+    } else {
+      await enableSound();
+    }
+  }, [soundEnabled, needsActivation, disableSound, enableSound]);
 
   // Volume setter
   const setVolume = useCallback((v: number) => {
@@ -340,6 +356,7 @@ export function PaymentAudioProvider({ children }: { children: React.ReactNode }
         nameStyle,
         volume,
         audioUnlocked,
+        needsActivation,
         speechState,
         availableVoices,
         selectedVoiceUri,
@@ -347,6 +364,7 @@ export function PaymentAudioProvider({ children }: { children: React.ReactNode }
         activeNotification,
         enableSound,
         disableSound,
+        toggleSound,
         setVolume,
         setVoiceEnabled,
         setRecognitionVoiceEnabled,

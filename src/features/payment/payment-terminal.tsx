@@ -21,7 +21,6 @@ import {
   Download,
   Check,
   Cpu,
-  Volume2,
   AlertCircle,
 } from "lucide-react";
 import { api } from "@/lib/api/client";
@@ -29,17 +28,22 @@ import type { PaymentSession, Capture } from "@/types";
 import { BiometricCameraScanner } from "@/components/camera/biometric-camera-scanner";
 import { Button } from "@/components/ui/button";
 import { usePaymentAudio } from "@/context/payment-audio-context";
+import { formatCustomerDisplayName, generateOrderReference } from "@/features/merchant/store-helpers";
+import {
+  PrintablePaymentReceipt,
+  canPrintPaymentReceipt,
+} from "@/features/payment/printable-payment-receipt";
 
 const PRESET_AMOUNTS = [250, 500, 1500, 5000];
 const MAX_ALLOWED_AMOUNT = 5000;
 
 export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   const queryClient = useQueryClient();
-  const { soundEnabled, audioUnlocked, enableSound, setSettingsOpen, handleCustomerRecognizedEvent } = usePaymentAudio();
+  const { handleCustomerRecognizedEvent } = usePaymentAudio();
   const [amountRupees, setAmountRupees] = useState<number>(500);
   const [customAmount, setCustomAmount] = useState<string>("500");
   const [useCustom, setUseCustom] = useState(false);
-  const [orderId, setOrderId] = useState<string>("FP-2026-00128");
+  const [orderId, setOrderId] = useState<string>(() => generateOrderReference());
   const [itemNote, setItemNote] = useState<string>("FacePay Retail Purchase");
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(mock ? "DEV-101" : "");
   const [showRegisterTerminal, setShowRegisterTerminal] = useState<boolean>(false);
@@ -139,6 +143,8 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
       setSession(data);
       setClientError(null);
       setLiveHint(null);
+      // Refresh transactions/analytics cleanly (only SUCCEEDED rows show as completed)
+      void queryClient.invalidateQueries({ queryKey: ["merchantTransactions"] });
       // Initialize real countdown from backend session expiration
       if (data.expires_at) {
         const secs = Math.max(
@@ -274,6 +280,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   });
 
   function handleCreate() {
+    if (isButtonDisabled) return;
     if (!selectedDeviceId) {
       setClientError("Select or register an active POS terminal before creating a payment request.");
       return;
@@ -293,6 +300,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
   function handleReset() {
     scanGenTokenRef.current += 1;
     setSession(null);
+    setOrderId(generateOrderReference());
     setCountdown(120);
     setLiveHint(null);
     setClientError(null);
@@ -330,6 +338,25 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     [scanMutation, session],
   );
 
+  const canPrintReceipt = canPrintPaymentReceipt(session);
+
+  function handlePrintReceipt() {
+    if (!canPrintPaymentReceipt(session) || typeof document === "undefined" || typeof window === "undefined") {
+      return;
+    }
+    document.body.classList.add("facepay-printing-receipt");
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      document.body.classList.remove("facepay-printing-receipt");
+      window.removeEventListener("afterprint", cleanup);
+    };
+    window.addEventListener("afterprint", cleanup);
+    window.setTimeout(cleanup, 1500);
+    window.print();
+  }
+
   function handleDownloadReceipt() {
     if (!session) return;
     const rc = session.receipt;
@@ -338,10 +365,11 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
        FACEPAY OFFICIAL PAYMENT RECEIPT
 ========================================
 Receipt Number: ${rc?.receipt_number || "RCP-" + session.id.slice(0, 8).toUpperCase()}
-Order ID:       ${orderId}
+Session ID:     ${session.id}
+Order Ref:      ${orderId}
 Store:          ${rc?.merchant_name || selectedDevice?.store_name || "FacePay Merchant"}
 Terminal ID:    ${session.device_id || selectedDeviceId}
-Customer:       ${session.customer_name || "Enrolled Customer"}
+Customer:       ${formatCustomerDisplayName(session.customer_name)}
 Date & Time:    ${rc ? new Date(rc.timestamp).toLocaleString("en-IN") : new Date().toLocaleString("en-IN")}
 ----------------------------------------
 AMOUNT PAID:    INR ${session.amount_rupees.toFixed(2)}
@@ -399,7 +427,7 @@ Thank you for using FacePay contactless payments!
           </p>
         </div>
 
-        {/* Live Terminal & Soundbox Connection Status Badges */}
+        {/* Live Terminal Status Badge (Soundbox control lives in top header to avoid duplicates) */}
         <div className="payment-head-badges">
           <div
             className="payment-status-pill"
@@ -450,39 +478,6 @@ Thank you for using FacePay contactless payments!
                   : "No Active Terminal"}
             </span>
           </div>
-
-          {/* Laptop Soundbox Status Pill */}
-          <button
-            type="button"
-            className="payment-soundbox-pill"
-            onClick={() => {
-              if (!audioUnlocked) void enableSound();
-              else setSettingsOpen(true);
-            }}
-            title={
-              soundEnabled && audioUnlocked
-                ? "Laptop built-in speaker soundbox active. Click to test sound or configure."
-                : "Click to enable automatic payment confirmation sound through laptop speakers."
-            }
-            style={{
-              background:
-                soundEnabled && audioUnlocked
-                  ? "rgba(13, 148, 136, 0.12)"
-                  : "rgba(245, 158, 11, 0.12)",
-              border:
-                soundEnabled && audioUnlocked
-                  ? "1px solid rgba(13, 148, 136, 0.35)"
-                  : "1px solid rgba(245, 158, 11, 0.35)",
-              color: soundEnabled && audioUnlocked ? "#0F766E" : "#B45309",
-            }}
-          >
-            <Volume2 size={13} />
-            <span>
-              {soundEnabled && audioUnlocked
-                ? "Laptop Soundbox Active"
-                : "🔊 Enable Payment Sound"}
-            </span>
-          </button>
         </div>
       </div>
 
@@ -584,32 +579,38 @@ Thank you for using FacePay contactless payments!
             </div>
           </div>
 
-          {/* Section B: Order ID with Regenerate Action */}
+          {/* Section B: Local POS Order Reference with Regenerate Action */}
           <div className="payment-field-group">
             <div className="payment-field-label">
-              <span style={{ color: "#111827" }}>Order ID</span>
-              <button
-                type="button"
-                onClick={() => setOrderId("DMART-2026-" + Math.floor(10000 + Math.random() * 90000))}
-                style={{
-                  background: "none",
-                  border: "none",
-                  color: "#0D9488",
-                  fontSize: "0.74rem",
-                  fontWeight: 700,
-                  cursor: "pointer",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "3px",
-                  padding: "0 2px",
-                }}
-              >
-                <RefreshCw size={11} /> Regenerate
-              </button>
+              <label htmlFor="pos-order-ref" style={{ color: "#111827" }}>
+                Order Reference (POS Desk)
+              </label>
+              {!session && (
+                <button
+                  type="button"
+                  onClick={() => setOrderId(generateOrderReference())}
+                  style={{
+                    background: "none",
+                    border: "none",
+                    color: "#0D9488",
+                    fontSize: "0.74rem",
+                    fontWeight: 700,
+                    cursor: "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "3px",
+                    padding: "0 2px",
+                  }}
+                >
+                  <RefreshCw size={11} /> Regenerate
+                </button>
+              )}
             </div>
             <input
+              id="pos-order-ref"
               type="text"
               value={orderId}
+              disabled={Boolean(session)}
               onChange={(e) => setOrderId(e.target.value)}
               className="payment-text-input payment-order-id-input"
               style={{ borderColor: "#B7E4DC", color: "#111827" }}
@@ -757,7 +758,7 @@ Thank you for using FacePay contactless payments!
             </label>
             <input
               type="text"
-              placeholder="e.g. D-Mart Retail Purchase"
+              placeholder="e.g. Store Retail Purchase"
               value={itemNote}
               onChange={(e) => setItemNote(e.target.value)}
               className="payment-text-input"
@@ -971,7 +972,9 @@ Thank you for using FacePay contactless payments!
               <div className="payment-details-table" style={{ background: "#F0FAF8", borderColor: "#B7E4DC" }}>
                 <div className="payment-details-row">
                   <span style={{ color: "#526579" }}>Assigned Terminal</span>
-                  <span style={{ fontWeight: 600, color: "#111827" }}>FACEPAY TERMINAL #001</span>
+                  <span style={{ fontWeight: 600, color: "#111827" }}>
+                    {selectedDevice ? `${selectedDevice.name} (${selectedDevice.id})` : "No active terminal"}
+                  </span>
                 </div>
                 <div className="payment-details-row">
                   <span style={{ color: "#526579" }}>Requested Amount</span>
@@ -1007,7 +1010,9 @@ Thank you for using FacePay contactless payments!
                 }}
               >
                 <div>
-                  <span style={{ fontSize: "0.72rem", color: "#526579" }}>Order Reference: {orderId}</span>
+                  <span style={{ fontSize: "0.72rem", color: "#526579", display: "block" }}>
+                    Session: <strong style={{ fontFamily: "monospace" }}>{session.id}</strong> • Order Ref: {orderId}
+                  </span>
                   <div style={{ fontSize: "1.35rem", fontWeight: 800, color: "#0F766E", letterSpacing: "-0.01em" }}>
                     ₹{session.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
                   </div>
@@ -1095,7 +1100,7 @@ Thank you for using FacePay contactless payments!
                   Biometric Face Matched &amp; Liveness Verified ✓
                 </span>
                 <h3 style={{ fontSize: "1.3rem", fontWeight: 800, margin: "6px 0 2px", color: "#111827" }}>
-                  {session.customer_name || "Enrolled Customer"}
+                  {formatCustomerDisplayName(session.customer_name)}
                 </h3>
                 <div style={{ fontSize: "1.65rem", fontWeight: 800, color: "#0D9488" }}>
                   ₹{session.amount_rupees.toFixed(2)}
@@ -1120,7 +1125,11 @@ Thank you for using FacePay contactless payments!
                   <span style={{ fontWeight: 600, color: "#111827" }}>{session.device_id || selectedDeviceId}</span>
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
-                  <span style={{ color: "#526579" }}>Order ID:</span>
+                  <span style={{ color: "#526579" }}>Session ID:</span>
+                  <span style={{ fontFamily: "ui-monospace, monospace", fontWeight: 600, color: "#111827" }}>{session.id}</span>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between" }}>
+                  <span style={{ color: "#526579" }}>Order Ref:</span>
                   <span style={{ fontFamily: "ui-monospace, monospace", fontWeight: 600, color: "#111827" }}>{orderId}</span>
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between" }}>
@@ -1237,11 +1246,15 @@ Thank you for using FacePay contactless payments!
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <span style={{ color: "#526579" }}>Store:</span>
-                    <span style={{ fontWeight: 600, color: "#111827" }}>{session.receipt?.merchant_name || "D-Mart - Store 001"}</span>
+                    <span style={{ fontWeight: 600, color: "#111827" }}>{session.receipt?.merchant_name || selectedDevice?.store_name || "FacePay Merchant"}</span>
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <span style={{ color: "#526579" }}>Customer:</span>
-                    <span style={{ fontWeight: 600, color: "#111827" }}>{session.customer_name || "Enrolled Customer"}</span>
+                    <span style={{ fontWeight: 600, color: "#111827" }}>{formatCustomerDisplayName(session.customer_name)}</span>
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span style={{ color: "#526579" }}>Session ID:</span>
+                    <span style={{ color: "#111827", fontFamily: "monospace" }}>{session.id}</span>
                   </div>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <span style={{ color: "#526579" }}>Order Ref:</span>
@@ -1279,7 +1292,13 @@ Thank you for using FacePay contactless payments!
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
                 <Button
                   variant="outline"
-                  onClick={() => window.print()}
+                  disabled={!canPrintReceipt}
+                  onClick={handlePrintReceipt}
+                  title={
+                    canPrintReceipt
+                      ? "Print official FacePay receipt"
+                      : "Receipt can only be printed after payment succeeds"
+                  }
                   style={{ height: "36px", borderColor: "#B7E4DC", color: "#111827", fontSize: "0.82rem" }}
                 >
                   <Printer size={14} />
@@ -1315,6 +1334,13 @@ Thank you for using FacePay contactless payments!
           )}
         </div>
       </div>
+
+      <PrintablePaymentReceipt
+        session={session}
+        orderRef={orderId}
+        terminalId={session?.device_id || selectedDeviceId}
+        storeName={selectedDevice?.store_name}
+      />
     </div>
   );
 }
