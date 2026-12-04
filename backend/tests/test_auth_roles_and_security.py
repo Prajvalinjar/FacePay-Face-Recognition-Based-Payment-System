@@ -460,7 +460,7 @@ async def test_scanners_fallback_and_fail_closed_biometric_payment(seeded_role_a
 
             monkeypatch.setattr(
                 ml_adapter,
-                "verify_active_challenge_and_identify",
+                "identify",
                 lambda **_kwargs: {
                     "status": "MATCH",
                     "matched_user_id": "ROLE-INELIG-01",
@@ -469,21 +469,12 @@ async def test_scanners_fallback_and_fail_closed_biometric_payment(seeded_role_a
                     "liveness_status": "LIVE",
                     "liveness_score": 0.96,
                     "attack_type": "NONE",
-                    "active_liveness": {"passed": True, "action": scan_session["challenge_action"]},
                 },
             )
-            import base64 as _b64, cv2 as _cv2, numpy as _np
-            distinct_frames = []
-            for idx in range(6):
-                arr = _np.full((32, 32, 3), 120 + idx * 5, dtype=_np.uint8)
-                ok_enc, buf = _cv2.imencode(".png", arr)
-                assert ok_enc
-                distinct_frames.append("data:image/png;base64," + _b64.b64encode(buf.tobytes()).decode("ascii"))
             scan_res = await client.post(
                 f"/merchant/payments/{scan_session['id']}/scan",
                 json={
                     "capture": {"source": "browser-rgb", "image": tiny_png_data_url, "sampleId": "SMP-INELIG-01"},
-                    "frames": distinct_frames,
                     "challenge_nonce": scan_session["challenge_nonce"],
                 },
             )

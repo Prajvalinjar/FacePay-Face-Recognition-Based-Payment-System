@@ -223,37 +223,25 @@ class PresentationAttackDetector:
         return sat_std, val_std, specular_clip_ratio, print_suspected, screen_suspected
 
     def _detect_bezel_edges(self, scale_crop: Optional[np.ndarray]) -> bool:
-        """Detect rectangular smartphone/tablet frame or paper border inside expanded context."""
-        if scale_crop is None or scale_crop.size < 4000:
+        """Detect rectangular smartphone/tablet frame or paper border in expanded context."""
+        if scale_crop is None or scale_crop.size < 1000:
             return False
 
-        h, w = scale_crop.shape[:2]
         gray = cv2.cvtColor(scale_crop, cv2.COLOR_BGR2GRAY) if scale_crop.ndim == 3 else scale_crop
         edges = cv2.Canny(gray, 80, 180)
-        min_len = max(40, int(min(h, w) * 0.28))
-        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=max(70, min_len), minLineLength=min_len, maxLineGap=10)
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=90, minLineLength=50, maxLineGap=10)
         if lines is None:
             return False
 
-        # Ignore lines flush against the outer camera border (natural camera crop edges)
-        margin_x = max(4, int(w * 0.02))
-        margin_y = max(4, int(h * 0.02))
         h_lines = 0
         v_lines = 0
         for line in lines:
             x1, y1, x2, y2 = line[0]
-            if (
-                min(x1, x2) <= margin_x
-                or max(x1, x2) >= (w - 1 - margin_x)
-                or min(y1, y2) <= margin_y
-                or max(y1, y2) >= (h - 1 - margin_y)
-            ):
-                continue
             dx = abs(x2 - x1)
             dy = abs(y2 - y1)
-            if dy <= 4 and dx >= min_len:
+            if dy <= 4 and dx >= 45:
                 h_lines += 1
-            elif dx <= 4 and dy >= min_len:
+            elif dx <= 4 and dy >= 45:
                 v_lines += 1
 
         return (h_lines >= 2 and v_lines >= 1) or (h_lines >= 1 and v_lines >= 2)
@@ -299,35 +287,23 @@ class PresentationAttackDetector:
             crop_v1se = self.cropper.crop(image, face_box, scale=4.0, out_w=80, out_h=80)
 
             predictions = []
-            model_live_scores: List[float] = []
-            spoof_votes: List[Tuple[float, np.ndarray]] = []
             if self.model_v2 is not None:
                 probs_v2 = self._predict_minifasnet(self.model_v2, crop_v2)
                 predictions.append(probs_v2)
-                v2_live = float(probs_v2[1])
-                model_live_scores.append(v2_live)
                 metrics["minifasnet_v2_probs"] = [round(float(p), 4) for p in probs_v2]
-                metrics["minifasnet_v2_live_score"] = round(v2_live, 4)
-                if int(np.argmax(probs_v2)) != 1 and (v2_live < self.spoof_threshold or v2_live < 0.35):
-                    spoof_votes.append((v2_live, probs_v2))
+                metrics["minifasnet_v2_live_score"] = round(float(probs_v2[1]), 4)
 
             if self.model_v1se is not None:
                 probs_v1se = self._predict_minifasnet(self.model_v1se, crop_v1se)
                 predictions.append(probs_v1se)
-                v1se_live = float(probs_v1se[1])
-                model_live_scores.append(v1se_live)
                 metrics["minifasnet_v1se_probs"] = [round(float(p), 4) for p in probs_v1se]
-                metrics["minifasnet_v1se_live_score"] = round(v1se_live, 4)
-                if int(np.argmax(probs_v1se)) != 1 and (v1se_live < self.spoof_threshold or v1se_live < 0.35):
-                    spoof_votes.append((v1se_live, probs_v1se))
+                metrics["minifasnet_v1se_live_score"] = round(float(probs_v1se[1]), 4)
 
-            # Ensemble softmax probabilities + non-compensating minimum model floor
+            # Ensemble softmax probabilities
             ensemble_probs = np.mean(predictions, axis=0)
             live_prob = float(ensemble_probs[1])
-            min_model_live = min(model_live_scores) if model_live_scores else 0.0
             predicted_class = int(np.argmax(ensemble_probs))  # 1=Live, 0 or 2=Spoof
             metrics["ensemble_live_prob"] = round(live_prob, 4)
-            metrics["min_model_live_score"] = round(min_model_live, 4)
             metrics["combined_liveness_score"] = round(live_prob, 4)
             metrics["predicted_class"] = predicted_class
 
@@ -352,9 +328,7 @@ class PresentationAttackDetector:
             metrics["sat_std"] = round(sat_std, 3)
             metrics["specular_clip_ratio"] = round(spec_clip_ratio, 4)
 
-            bx1, by1, bx2, by2 = self.cropper.get_new_box(image.shape[1], image.shape[0], face_box, scale=2.7)
-            full_res_context = image[by1:by2 + 1, bx1:bx2 + 1]
-            bezel_detected = self._detect_bezel_edges(full_res_context)
+            bezel_detected = self._detect_bezel_edges(crop_v2)
             metrics["bezel_detected"] = bezel_detected
 
             # 4. Attack Classification & Decision Synthesis
@@ -376,27 +350,22 @@ class PresentationAttackDetector:
                 attack_type = AttackType.PRINT
                 reasons.append("Flat paper reflectance and color saturation compression detected.")
 
-            # Non-compensating Neural PAD Decision:
-            # Never allow one MiniFASNet scale to mask a strong spoof prediction on the other scale.
-            if spoof_votes or predicted_class != 1 or live_prob < self.spoof_threshold:
+            # Neural PAD Decision
+            if predicted_class != 1 or live_prob < self.spoof_threshold:
                 if attack_type == AttackType.NONE:
-                    ref_probs = spoof_votes[0][1] if spoof_votes else ensemble_probs
-                    attack_type = AttackType.SCREEN if ref_probs[2] > ref_probs[0] else AttackType.PRINT
-                reasons.append(
-                    f"Pretrained MiniFASNet identified presentation attack (ensemble: {live_prob:.2f}, min_scale: {min_model_live:.2f})."
-                )
+                    # Class 2 in MiniFASNet corresponds predominantly to screen/digital attacks, 0 to prints
+                    attack_type = AttackType.SCREEN if ensemble_probs[2] > ensemble_probs[0] else AttackType.PRINT
+                reasons.append(f"Pretrained MiniFASNet identified presentation attack (confidence: {live_prob:.2f}).")
 
             # Final Decision
             if attack_type != AttackType.NONE:
                 status = LivenessStatus.SPOOF
                 is_live = False
-            elif live_prob < self.liveness_threshold or min_model_live < 0.50:
+            elif live_prob < self.liveness_threshold:
                 status = LivenessStatus.INCONCLUSIVE
                 attack_type = AttackType.INCONCLUSIVE
                 is_live = False
-                reasons.append(
-                    f"Liveness confidence (ensemble: {live_prob:.2f}, min_scale: {min_model_live:.2f}) inconclusive. Please face camera directly in clear lighting."
-                )
+                reasons.append(f"Liveness confidence ({live_prob:.2f}) inconclusive. Please face camera directly in clear lighting.")
             else:
                 status = LivenessStatus.LIVE
                 attack_type = AttackType.NONE

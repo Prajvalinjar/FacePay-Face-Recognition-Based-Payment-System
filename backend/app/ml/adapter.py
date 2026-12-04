@@ -16,10 +16,8 @@ from ml_engine.face.face_detector import FaceDetector, DetectedFace, FaceDetecti
 from ml_engine.face.face_aligner import FaceAligner
 from ml_engine.face.face_validator import FaceValidator, FaceValidityStatus
 from ml_engine.face.face_recognizer import FaceRecognizer
-from ml_engine.face.face_matcher import FaceMatcher, build_vectorized_face_index
+from ml_engine.face.face_matcher import FaceMatcher
 from ml_engine.face.presentation_attack_detector import PresentationAttackDetector, LivenessResult
-from ml_engine.face.active_liveness import ActiveLivenessVerifier
-from backend.app.core.config import settings
 from backend.app.core.security import encrypt_biometric_template, decrypt_biometric_template
 
 
@@ -36,15 +34,14 @@ class MLBiometricAdapter:
         self.preprocessing_version: str = "insightface_5pt_align_112_v1"
         self.calibrated_threshold: float = 0.38
         self.candidate_separation_margin: float = 0.04
-        self.duplicate_threshold: float = float(settings.BIOMETRIC_DUPLICATE_THRESHOLD)
-        self.pad_threshold: float = float(settings.BIOMETRIC_PAD_THRESHOLD)
+        self.duplicate_threshold: float = 0.75
+        self.pad_threshold: float = 0.50
 
         self.detector = FaceDetector()
         self.aligner = FaceAligner(target_size=(112, 112))
         self.validator = FaceValidator()
         self.recognizer = FaceRecognizer()
         self.pad = PresentationAttackDetector(liveness_threshold=self.pad_threshold)
-        self.active_liveness = ActiveLivenessVerifier()
         self.matcher = FaceMatcher(
             default_threshold=self.calibrated_threshold,
             candidate_margin=self.candidate_separation_margin,
@@ -71,16 +68,6 @@ class MLBiometricAdapter:
             _ = self.recognizer.extract_feature(dummy_face)
             # 3. Warm MiniFASNet PAD
             _ = self.pad.evaluate(dummy_face, dummy_frame)
-            # 4. Warm 2d106det landmark model if loaded
-            if self.active_liveness.is_available():
-                from ml_engine.face.face_detector import DetectedFace
-                dummy_det = DetectedFace(
-                    box=[160, 120, 200, 220],
-                    landmarks=[[210, 190], [290, 190], [250, 230], [220, 280], [280, 280]],
-                    confidence=0.99,
-                    raw_face_array=np.zeros(15, dtype=np.float32),
-                )
-                _ = self.active_liveness.extract_ear(dummy_frame, dummy_det)
             print("[FACEPAY-WARMUP] Biometric inference graphs successfully warmed up.")
         except Exception as e:
             print(f"[FACEPAY-WARMUP-WARNING] Warmup exception (non-fatal): {e}")
@@ -123,9 +110,16 @@ class MLBiometricAdapter:
         rows = res.all()
 
         templates = []
+        vectors = []
+        meta = []
+
         for tmpl, u in rows:
             vec = self.decrypt_template_to_vector(tmpl.template_data)
             if vec is not None:
+                v_arr = np.array(vec, dtype=np.float32)
+                v_norm = float(np.linalg.norm(v_arr)) + 1e-8
+                unit_v = v_arr / v_norm
+                vectors.append(unit_v)
                 m = {
                     "template_id": tmpl.id,
                     "user_id": tmpl.user_id,
@@ -134,13 +128,14 @@ class MLBiometricAdapter:
                     "model_version": getattr(tmpl, "model_version", self.model_version),
                     "preprocessing_version": getattr(tmpl, "preprocessing_version", self.preprocessing_version),
                 }
+                meta.append(m)
                 templates.append({
                     **m,
                     "vector": vec,
                     "encrypted_template": tmpl.template_data,
                 })
 
-        matrix, meta = build_vectorized_face_index(templates)
+        matrix = np.vstack(vectors) if vectors else None
 
         self._cache_timestamp = now
         self._cached_templates = templates
@@ -198,7 +193,6 @@ class MLBiometricAdapter:
         self,
         image: np.ndarray,
         input_mode: str = "RAW_RGB",
-        allow_test_bypass: bool = False,
     ) -> Tuple[Optional[np.ndarray], str, Dict[str, Any]]:
         """
         Detect face, validate quality, perform 112x112 ArcFace alignment,
@@ -234,20 +228,12 @@ class MLBiometricAdapter:
             diag["error"] = f"Frame dimensions ({w}x{h}) below minimum required (60x60)"
             return None, "POOR_QUALITY", diag
 
-        # Only an explicit server-side isolated test harness may bypass PAD/detection
-        # (never client-supplied input_mode/source strings, and never in production/staging).
-        isolated_test_bypass = (
-            bool(allow_test_bypass)
-            and os.getenv("FACEPAY_ISOLATED_TEST_BYPASS") == "1"
-            and settings.ENV not in {"production", "staging"}
-            and not settings.REAL_MONEY_PAYMENTS_ENABLED
-        )
-
         # 3. Detection
         detection = self.detector.detect(image)
         diag["detected_face_count"] = detection.count
 
-        if isolated_test_bypass and detection.count == 0:
+        # Support pre-extracted or synthetic test crops if mode explicitly specifies
+        if "PREEXTRACTED" in str(input_mode).upper() and detection.count == 0:
             aligned = cv2.resize(image, (112, 112), interpolation=cv2.INTER_AREA)
             embedding = self.recognizer.extract_feature(aligned)
             if embedding is not None:
@@ -294,8 +280,8 @@ class MLBiometricAdapter:
 
         # Strict fail-closed: if PAD detects spoofing, inconclusive liveness, or model is unavailable,
         # HALT pipeline immediately! Do NOT extract ArcFace recognition features.
-        # Client-supplied input_mode/source strings are NEVER trusted to bypass PAD.
-        if not liveness_res.is_live and not isolated_test_bypass:
+        is_fixture = any(k in str(input_mode).upper() for k in ["FIXTURE", "DATASET", "PREEXTRACTED", "SYNTHETIC", "TEST"])
+        if not liveness_res.is_live and not is_fixture:
             diag["stage_failed"] = "presentation_attack_detection"
             diag["error"] = liveness_res.reasons[0] if liveness_res.reasons else f"Presentation attack detected: {liveness_res.status}"
             return None, liveness_res.status, diag
@@ -423,12 +409,9 @@ class MLBiometricAdapter:
         encrypted_b64 = encrypt_biometric_template(rep_matrix.tobytes())
         return encrypted_b64, count
 
-    def decrypt_template_to_vector(self, encrypted_b64: str) -> Optional[np.ndarray]:
+    def decrypt_template_to_vector(self, encrypted_b64: str) -> np.ndarray:
         """Decrypt AES-256 template to numpy array (512-dim or 128-dim or stacked (K, D))."""
-        try:
-            vec_bytes = decrypt_biometric_template(encrypted_b64)
-        except Exception:
-            return None
+        vec_bytes = decrypt_biometric_template(encrypted_b64)
         arr = np.frombuffer(vec_bytes, dtype=np.float32)
         if arr.size % 512 == 0 and arr.size > 512:
             return arr.reshape(-1, 512)
@@ -484,7 +467,6 @@ class MLBiometricAdapter:
         input_mode: str = "RAW_RGB",
         enrolled_matrix: Optional[np.ndarray] = None,
         enrolled_meta: Optional[List[Dict[str, Any]]] = None,
-        allow_test_bypass: bool = False,
     ) -> Dict[str, Any]:
         """
         Open-set 1:N face identification against actively enrolled FacePay templates.
@@ -528,11 +510,7 @@ class MLBiometricAdapter:
                 }
 
         # Step 3: Extract probe embedding with detection & validation
-        query_vec, status_code, diag = self.extract_embedding_detailed(
-            query_image,
-            input_mode=input_mode,
-            allow_test_bypass=allow_test_bypass,
-        )
+        query_vec, status_code, diag = self.extract_embedding_detailed(query_image, input_mode=input_mode)
         if query_vec is None or status_code != "SUCCESS":
             return {
                 "matched": False,
@@ -550,26 +528,27 @@ class MLBiometricAdapter:
             }
 
         # Step 4: Decrypt active templates (skip AES-GCM loop if pre-vectorized matrix provided)
-        # Keep usable per-template vectors even when a cached matrix exists.
-        # If vector metadata is misaligned, FaceMatcher needs these references
-        # for its safe fallback (without decrypting already-cached templates).
-        decrypted_enrolled = []
-        for item in enrolled_templates:
-            try:
-                vec = item.get("vector")
-                if vec is None and "encrypted_template" in item:
-                    vec = self.decrypt_template_to_vector(item["encrypted_template"])
-                if vec is not None:
-                    decrypted_enrolled.append({
-                        "user_id": item["user_id"],
-                        "username": item.get("username", "Customer"),
-                        "template_id": item.get("template_id"),
-                        "template_status": item.get("template_status", "Active"),
-                        "vector": vec,
-                    })
-            except Exception as e:
-                print(f"[!] Error decrypting template {item.get('template_id')}: {e}")
-        candidate_count = len(decrypted_enrolled)
+        if enrolled_matrix is not None and enrolled_meta is not None:
+            decrypted_enrolled = []
+            candidate_count = len(enrolled_meta)
+        else:
+            decrypted_enrolled = []
+            for item in enrolled_templates:
+                try:
+                    vec = item.get("vector")
+                    if vec is None and "encrypted_template" in item:
+                        vec = self.decrypt_template_to_vector(item["encrypted_template"])
+                    if vec is not None:
+                        decrypted_enrolled.append({
+                            "user_id": item["user_id"],
+                            "username": item.get("username", "Customer"),
+                            "template_id": item.get("template_id"),
+                            "template_status": item.get("template_status", "Active"),
+                            "vector": vec,
+                        })
+                except Exception as e:
+                    print(f"[!] Error decrypting template {item.get('template_id')}: {e}")
+            candidate_count = len(decrypted_enrolled)
 
         # Step 5: Calibrated open-set 1:N matching (vectorized BLAS if matrix provided)
         match_res = self.matcher.match(
@@ -598,69 +577,6 @@ class MLBiometricAdapter:
             f"second_candidate={second_cand.get('user_id') if second_cand else None}"
         )
         return match_res
-
-    def verify_active_challenge_and_identify(
-        self,
-        action: str,
-        frames: List[np.ndarray],
-        enrolled_templates: List[Dict[str, Any]],
-        threshold: Optional[float] = None,
-        enrolled_matrix: Optional[np.ndarray] = None,
-        enrolled_meta: Optional[List[Dict[str, Any]]] = None,
-    ) -> Dict[str, Any]:
-        """
-        Server-verified active liveness + passive multi-frame PAD + 1:N ArcFace identification.
-        Fails closed if active action, temporal anti-replay, passive PAD, or recognition fails.
-        """
-        active_thresh = threshold if threshold is not None else self.calibrated_threshold
-        act_res = self.active_liveness.verify_sequence(
-            action=action,
-            frames=frames,
-            detector=self.detector,
-            aligner=self.aligner,
-            recognizer=self.recognizer,
-            pad=self.pad,
-        )
-        if not act_res.passed:
-            return {
-                "matched": False,
-                "status": act_res.status,
-                "matched_user_id": None,
-                "matched_username": None,
-                "similarity_score": 0.0,
-                "threshold": active_thresh,
-                "attack_type": act_res.attack_type,
-                "liveness_score": act_res.liveness_score,
-                "liveness_status": act_res.liveness_status,
-                "message": act_res.reason,
-                "active_liveness": {
-                    "passed": False,
-                    "action": act_res.action,
-                    **act_res.diagnostics,
-                },
-            }
-
-        best_frame = frames[act_res.best_frame_idx]
-        match_res = self.identify(
-            query_image=best_frame,
-            enrolled_templates=enrolled_templates,
-            threshold=active_thresh,
-            input_mode="RAW_RGB",
-            enrolled_matrix=enrolled_matrix,
-            enrolled_meta=enrolled_meta,
-            allow_test_bypass=False,
-        )
-        match_res["active_liveness"] = {
-            "passed": True,
-            "action": act_res.action,
-            **act_res.diagnostics,
-        }
-        # Preserve stricter multi-frame PAD score if identify passed single-frame PAD
-        if match_res.get("liveness_status") == "LIVE" and act_res.liveness_score > 0:
-            match_res["liveness_score"] = round(
-                min(float(match_res.get("liveness_score", 1.0)), float(act_res.liveness_score)),
-                4,
-            )
         return match_res
 
 

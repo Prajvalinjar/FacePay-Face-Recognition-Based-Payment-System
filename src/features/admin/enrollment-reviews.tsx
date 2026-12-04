@@ -34,7 +34,8 @@ export function EnrollmentReviewQueue() {
   const reviewsQuery = useQuery({
     queryKey: ["adminReviews", statusFilter],
     queryFn: () => api.adminReviews(statusFilter),
-    staleTime: 15_000,
+    refetchInterval: 10000,
+    staleTime: 0,
   });
 
   const decideMutation = useMutation({

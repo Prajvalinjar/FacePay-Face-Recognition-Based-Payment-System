@@ -510,11 +510,7 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
   );
 
   // Capture current video frame to JPEG data URL
-  const captureCurrentFrame = useCallback((opts?: {
-    maxWidth?: number;
-    quality?: number;
-    skipQualityEval?: boolean;
-  }): {
+  const captureCurrentFrame = useCallback((): {
     imageDataUrl: string | null;
     quality: FrameQuality | null;
   } => {
@@ -530,12 +526,8 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
     const vW = video.videoWidth;
     const vH = video.videoHeight;
 
-    const maxWidth = opts?.maxWidth ?? 640;
-    const jpegQuality = opts?.quality ?? 0.92;
-    const skipQualityEval = opts?.skipQualityEval ?? false;
-
-    // Standardize to maxWidth (default 640px for single-frame PAD & ArcFace, 480px for timed liveness bursts)
-    const targetScale = Math.min(1, maxWidth / vW);
+    // Standardize to max 640px wide for optimal ArcFace inference performance
+    const targetScale = Math.min(1, 640 / vW);
     const cW = Math.round(vW * targetScale);
     const cH = Math.round(vH * targetScale);
 
@@ -544,19 +536,16 @@ export function useBiometricCamera(options: UseBiometricCameraOptions = {}) {
       canvas.height = cH;
     }
 
-    const ctx = canvas.getContext("2d", { willReadFrequently: !skipQualityEval });
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) return { imageDataUrl: null, quality: null };
 
     ctx.drawImage(video, 0, 0, cW, cH);
-    let quality: FrameQuality | null = null;
-    if (!skipQualityEval) {
-      const imgData = ctx.getImageData(0, 0, cW, cH);
-      quality = evaluateFrameQuality(imgData.data, cW, cH);
-      onFrameQuality?.(quality);
-    }
+    const imgData = ctx.getImageData(0, 0, cW, cH);
 
-    // Use higher JPEG quality (0.92) for keyframe PAD; slightly leaner (0.86) for multi-frame temporal bursts
-    const imageDataUrl = canvas.toDataURL("image/jpeg", jpegQuality);
+    const quality = evaluateFrameQuality(imgData.data, cW, cH);
+    onFrameQuality?.(quality);
+
+    const imageDataUrl = canvas.toDataURL("image/jpeg", 0.85);
     return { imageDataUrl, quality };
   }, [onFrameQuality]);
 

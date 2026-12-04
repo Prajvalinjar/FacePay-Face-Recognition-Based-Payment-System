@@ -246,30 +246,16 @@ export const api = {
       "POST",
       {},
     ),
-  merchantDevices: () =>
-    request<import("@/types").MerchantDevicesPayload>("merchant/devices"),
-  registerMerchantDevice: (body: { name: string; store_id?: string; device_type?: string }) =>
-    request<import("@/types").MerchantDevice>("merchant/devices", "POST", body),
   createPayment: (amount_paise: number, device_id: string) =>
     request<import("@/types").PaymentSession>("merchant/payments", "POST", {
       amount_paise,
       device_id,
     }),
-  scanPayment: (session_id: string, capture: Capture, challenge_nonce?: string, frames?: string[]) =>
+  scanPayment: (session_id: string, capture: Capture, challenge_nonce?: string) =>
     request<import("@/types").PaymentSession>(
       `merchant/payments/${encodeURIComponent(session_id)}/scan`,
       "POST",
-      {
-        capture,
-        challenge_nonce,
-        ...(frames && frames.length >= 2 ? { frames } : {}),
-      },
-    ),
-  refreshPaymentChallenge: (session_id: string) =>
-    request<import("@/types").PaymentSession>(
-      `merchant/payments/${encodeURIComponent(session_id)}/challenge`,
-      "POST",
-      {},
+      { capture, challenge_nonce },
     ),
   authorizePayment: (session_id: string, confirmed: boolean, pin?: string, capture_auth_token?: string) =>
     request<import("@/types").PaymentSession>(
@@ -308,14 +294,8 @@ export const api = {
     request<import("@/types").RegistrationAppointment[]>("agent/assignments"),
   updateAssignment: (id: string, body: { status: string; notes?: string }) =>
     request<import("@/types").RegistrationAppointment>(`agent/assignments/${encodeURIComponent(id)}`, "PATCH", body),
-  adminOverview: (date?: string) =>
-    request<import("@/types").AdminOverview>(
-      date ? `admin/overview?date=${encodeURIComponent(date)}` : "admin/overview",
-    ),
-  adminBiometricDiagnostics: () =>
-    request<import("@/types").AdminBiometricDiagnostics>("admin/biometrics/diagnostics"),
-  adminSystemInfo: () =>
-    request<import("@/types").AdminSystemInfo>("admin/system-info"),
+  adminOverview: () =>
+    request<import("@/types").AdminOverview>("admin/overview"),
   adminTransactions: () =>
     request<import("@/types").MerchantTransactionRecord[]>("admin/transactions"),
   sendVerification: (channel: "email" | "phone") =>
@@ -354,18 +334,4 @@ export const api = {
       decision,
       notes,
     }),
-  pendingStores: () =>
-    request<import("@/types").PendingStoreRegistration[]>("admin/stores/pending"),
-  approveStore: (userId: string) =>
-    request<import("@/types").StoreApprovalDecisionResult>(
-      `admin/stores/${encodeURIComponent(userId)}/approve`,
-      "POST",
-      {},
-    ),
-  rejectStore: (userId: string, reason: string) =>
-    request<import("@/types").StoreApprovalDecisionResult>(
-      `admin/stores/${encodeURIComponent(userId)}/reject`,
-      "POST",
-      { reason },
-    ),
 };
