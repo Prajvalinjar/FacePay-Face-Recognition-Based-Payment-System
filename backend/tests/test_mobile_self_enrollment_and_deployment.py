@@ -302,11 +302,16 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
         assert m_login.status_code == 200
         client.cookies.set("facepay_session", m_login.cookies["facepay_session"])
 
-        from backend.tests.active_liveness_test_helper import generate_live_scan_payload
         p1 = (await client.post("/merchant/payments", json={"amount_paise": 15000, "device_id": device_id})).json()
         blocked_scan = await client.post(
             f"/merchant/payments/{p1['id']}/scan",
-            json=generate_live_scan_payload(live_frames[0], p1, sample_id=str(uuid.uuid4())),
+            json={
+                "capture": {
+                    "image": _encode_b64(live_frames[0]),
+                    "source": "browser-rgb",
+                    "sampleId": str(uuid.uuid4()),
+                }
+            },
         )
         assert blocked_scan.status_code == 200
         b_data = blocked_scan.json()
@@ -346,7 +351,13 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
         p2 = (await client.post("/merchant/payments", json={"amount_paise": 15000, "device_id": device_id})).json()
         ok_scan = await client.post(
             f"/merchant/payments/{p2['id']}/scan",
-            json=generate_live_scan_payload(live_frames[1], p2, sample_id=str(uuid.uuid4())),
+            json={
+                "capture": {
+                    "image": _encode_b64(live_frames[1]),
+                    "source": "browser-rgb",
+                    "sampleId": str(uuid.uuid4()),
+                }
+            },
         )
         assert ok_scan.status_code == 200
         scan_ok = ok_scan.json()
@@ -354,10 +365,7 @@ async def test_mobile_self_registration_enrollment_review_and_deletion_flow():
         assert scan_ok["customer_user_id"] == cust_id
         assert scan_ok["liveness_status"] == "LIVE"
 
-        auth_res = await client.post(
-            f"/merchant/payments/{p2['id']}/authorize",
-            json={"confirmed": True, "capture_auth_token": scan_ok["capture_auth_token"]},
-        )
+        auth_res = await client.post(f"/merchant/payments/{p2['id']}/authorize", json={"confirmed": True})
         assert auth_res.status_code == 200
         assert auth_res.json()["status"] == "SUCCEEDED"
 

@@ -27,8 +27,6 @@ import {
 } from "@/components/ui/common";
 import { Field } from "@/components/ui/field";
 import { Button } from "@/components/ui/button";
-import { PendingStoreApprovals } from "@/features/admin/pending-store-approvals";
-import { MerchantTerminalsSection } from "@/features/admin/merchant-terminals";
 import type { Role, Resource, Item } from "@/types";
 const singular: Record<Resource, string> = {
   users: "user",
@@ -62,21 +60,13 @@ export function Directory({
   const [sort, setSort] = useState("newest");
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState<Item | "new" | null>(null);
-  const settingsQuery = useQuery({
-    queryKey: ["settings"],
-    queryFn: () => api.settings(),
-    staleTime: 60_000,
-    retry: false,
-  });
-  const pageSize = settingsQuery.data?.pageSize;
-
   const data = useQuery({
-    queryKey: ["records", role, resource, q, status, sort, page, pageSize ?? "default"],
-    queryFn: () => {
-      const params = new URLSearchParams({ q, status, sort, page: String(page) });
-      if (pageSize) params.set("size", String(pageSize));
-      return api.records(resource, params);
-    },
+    queryKey: ["records", role, resource, q, status, sort, page],
+    queryFn: () =>
+      api.records(
+        resource,
+        new URLSearchParams({ q, status, sort, page: String(page) }),
+      ),
   });
   const canEdit =
     (role === "admin" &&
@@ -107,12 +97,6 @@ export function Directory({
           </Button>
         )}
       </PageTitle>
-      {role === "admin" && resource === "stores" && (
-        <>
-          <PendingStoreApprovals />
-          <MerchantTerminalsSection />
-        </>
-      )}
       <section className="card directory">
         <div className="filterbar">
           <label className="search">

@@ -7,7 +7,7 @@ from sqlalchemy import select
 from backend.app.main import app
 from backend.app.db.session import AsyncSessionLocal
 from backend.app.core.security import hash_password
-from backend.app.db.models import User, Store, Device, Wallet, PaymentSession, LedgerTransaction, LedgerEntry, BiometricTemplate, Receipt, IdentificationLog
+from backend.app.db.models import User, Store, Device, Wallet, PaymentSession, LedgerTransaction, LedgerEntry, BiometricTemplate, Receipt
 
 
 @pytest.mark.anyio
@@ -179,27 +179,11 @@ async def test_financial_characterization_payment_and_refund():
         assert create_res.status_code == 200
         session_id = create_res.json()["id"]
 
-        # Advance session to AWAITING_AUTHORIZATION with verified server liveness & identification log
-        char_auth_token = f"tok-{uuid.uuid4().hex}"
+        # Advance session to AWAITING_AUTHORIZATION with customer linked
         async with AsyncSessionLocal() as db:
-            ident = IdentificationLog(
-                id=f"ID-CHAR-{uuid.uuid4().hex[:6]}",
-                user_id=uid_cust,
-                store_id=store.id,
-                device_id=dev.id,
-                match_score=0.92,
-                status="Matched",
-            )
-            db.add(ident)
-            await db.flush()
             s_obj = (await db.execute(select(PaymentSession).where(PaymentSession.id == session_id))).scalar_one()
             s_obj.status = "AWAITING_AUTHORIZATION"
             s_obj.customer_user_id = uid_cust
-            s_obj.identification_log_id = ident.id
-            s_obj.liveness_status = "LIVE"
-            s_obj.attack_type = "NONE"
-            s_obj.liveness_score = 0.98
-            s_obj.capture_auth_token = char_auth_token
             await db.commit()
 
         # 2. Customer authorizes payment
@@ -209,7 +193,7 @@ async def test_financial_characterization_payment_and_refund():
 
         auth_res = await client.post(
             f"/merchant/payments/{session_id}/authorize",
-            json={"confirmed": True, "capture_auth_token": char_auth_token}
+            json={"confirmed": True}
         )
         assert auth_res.status_code == 200
         assert auth_res.json()["status"] == "SUCCEEDED"

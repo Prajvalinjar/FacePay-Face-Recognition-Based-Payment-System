@@ -48,16 +48,18 @@ export const nav: Record<Role, NavGroup[]> = {
       items: [
         overview,
         { slug: "enrollment-reviews", label: "Enrollment Review", icon: ShieldCheck, badge: "REVIEW" },
+        { slug: "biometric-training", label: "Biometric Models & Audit", icon: Cpu },
         { slug: "users", label: "User Management", icon: Users },
         { slug: "stores", label: "Merchant Network", icon: Store },
         { slug: "transactions", label: "Transactions Monitor", icon: History },
+        { slug: "devices", label: "Device Fleet & Optical", icon: ScanLine },
+        { slug: "fraud-radar", label: "Fraud & Risk Radar", icon: ShieldAlert, badge: "RADAR" },
       ],
     },
     {
-      title: "Security & System",
+      title: "System & Audit",
       items: [
-        { slug: "biometric-training", label: "Biometric Models & Audit", icon: Cpu },
-        { slug: "audit", label: "Audit Logs", icon: ScrollText },
+        { slug: "audit", label: "Cryptographic Audit", icon: ScrollText },
         { slug: "settings", label: "System Settings", icon: Settings },
       ],
     },

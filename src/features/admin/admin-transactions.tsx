@@ -1,9 +1,9 @@
 "use client";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { History, Search, RefreshCw } from "lucide-react";
+import { History, ShieldCheck, Download, Search, CheckCircle2 } from "lucide-react";
 import { api } from "@/lib/api/client";
-import { PageTitle, Loading, Failure, Badge } from "@/components/ui/common";
+import { PageTitle, Loading, Badge } from "@/components/ui/common";
 
 export function AdminTransactionsFeature() {
   const [search, setSearch] = useState("");
@@ -16,8 +16,7 @@ export function AdminTransactionsFeature() {
   const filtered = txs.filter((t) =>
     (t.customer_name || "").toLowerCase().includes(search.toLowerCase()) ||
     (t.store_name || "").toLowerCase().includes(search.toLowerCase()) ||
-    (t.receipt_number || "").toLowerCase().includes(search.toLowerCase()) ||
-    (t.session_id || t.id || "").toLowerCase().includes(search.toLowerCase())
+    (t.session_id || "").toLowerCase().includes(search.toLowerCase())
   );
 
   return (
@@ -47,32 +46,17 @@ export function AdminTransactionsFeature() {
             />
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", fontSize: "0.85rem", color: "var(--muted)" }}>
-            <span>
-              Showing <strong>{filtered.length}</strong> recorded demo authorizations
-            </span>
-            <button
-              type="button"
-              className="btn ghost"
-              onClick={() => void txQuery.refetch()}
-              disabled={txQuery.isFetching}
-            >
-              <RefreshCw size={14} /> Refresh
-            </button>
+          <div style={{ fontSize: "0.85rem", color: "var(--muted)" }}>
+            Showing <strong>{filtered.length}</strong> real-time authorizations
           </div>
         </div>
 
         {txQuery.isLoading ? (
           <div style={{ padding: "3rem", textAlign: "center" }}><Loading /></div>
-        ) : txQuery.isError ? (
-          <Failure
-            error={txQuery.error}
-            retry={() => void txQuery.refetch()}
-          />
         ) : filtered.length === 0 ? (
           <div style={{ textAlign: "center", padding: "4rem 1rem", color: "var(--muted)" }}>
             <History size={40} style={{ margin: "0 auto 0.75rem", opacity: 0.4 }} />
-            <p>{txs.length === 0 ? "No transactions recorded yet." : "No transactions found matching your search."}</p>
+            <p>No transactions found matching your search.</p>
           </div>
         ) : (
           <div style={{ overflowX: "auto" }}>
@@ -83,41 +67,35 @@ export function AdminTransactionsFeature() {
                   <th style={{ padding: "0.75rem 1rem" }}>MERCHANT</th>
                   <th style={{ padding: "0.75rem 1rem" }}>CUSTOMER</th>
                   <th style={{ padding: "0.75rem 1rem" }}>TERMINAL NODE</th>
-                  <th style={{ padding: "0.75rem 1rem", textAlign: "right" }}>AMOUNT (DEMO)</th>
+                  <th style={{ padding: "0.75rem 1rem", textAlign: "right" }}>AMOUNT</th>
                   <th style={{ padding: "0.75rem 1rem", textAlign: "center" }}>STATUS</th>
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((t) => {
-                  const displayRef = t.receipt_number || (t.session_id ? t.session_id.slice(0, 10).toUpperCase() : t.id.slice(0, 10).toUpperCase());
-                  const merchantLabel = t.store_name || "—";
-                  return (
+                {filtered.map((t) => (
                   <tr key={t.id} style={{ borderBottom: "1px solid var(--line)" }}>
                     <td style={{ padding: "1rem" }}>
-                      <div style={{ fontFamily: "monospace", fontSize: "0.8rem" }}>{displayRef}</div>
+                      <div style={{ fontFamily: "monospace", fontSize: "0.8rem" }}>PP-TXN-{t.session_id ? t.session_id.slice(0, 8).toUpperCase() : t.id.slice(0, 8).toUpperCase()}</div>
                       <div style={{ fontSize: "0.75rem", color: "var(--muted)", marginTop: "0.15rem" }}>
                         {new Date(t.created_at).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}
                       </div>
                     </td>
-                    <td style={{ padding: "1rem", fontWeight: 600 }}>{merchantLabel}</td>
+                    <td style={{ padding: "1rem", fontWeight: 600 }}>{t.store_name || "D-Mart Retail"}</td>
                     <td style={{ padding: "1rem" }}>
-                      <div style={{ fontWeight: 600 }}>{t.customer_name || "—"}</div>
-                      {t.customer_email && (
-                        <div style={{ fontSize: "0.75rem", color: "var(--muted)" }}>{t.customer_email}</div>
-                      )}
+                      <div style={{ fontWeight: 600 }}>{t.customer_name || "Enrolled Customer"}</div>
+                      <div style={{ fontSize: "0.75rem", color: "var(--muted)" }}>{t.customer_email || "customer@facepay.local"}</div>
                     </td>
                     <td style={{ padding: "1rem", fontFamily: "monospace", fontSize: "0.8rem", color: "var(--muted)" }}>
-                      {t.device_id || "—"}
+                      {t.device_id || "FACEPAY-TERM-001"}
                     </td>
                     <td style={{ padding: "1rem", textAlign: "right", fontWeight: 800, fontSize: "0.95rem" }}>
                       ₹{t.amount_rupees.toLocaleString("en-IN", { minimumFractionDigits: 2 })}
                     </td>
                     <td style={{ padding: "1rem", textAlign: "center" }}>
-                      <Badge value={t.status || "—"} />
+                      <Badge value={t.status || "SUCCEEDED"} />
                     </td>
                   </tr>
-                );
-                })}
+                ))}
               </tbody>
             </table>
           </div>
