@@ -3,8 +3,7 @@ import nextDynamic from "next/dynamic";
 import { roles, resources, type Resource, type Role } from "@/types";
 import { authorize } from "@/lib/auth/server";
 import { mockMode } from "@/lib/api/server";
-import { Shell } from "@/components/layout/shell";
-import { AdminLayout, CustomerLayout, StoreOwnerLayout } from "@/components/layout/portals";
+import { WorkspaceSessionSync } from "@/components/layout/workspace-session-context";
 import { nav } from "@/components/layout/navigation";
 
 const Overview = nextDynamic(() => import("@/components/dashboard/overview").then((m) => m.Overview));
@@ -118,33 +117,10 @@ export default async function Workspace({
     }
   }
 
-  if (role === "admin") {
-    return (
-      <AdminLayout section={section} me={me} mock={mock}>
-        {content}
-      </AdminLayout>
-    );
-  }
-
-  if (role === "user") {
-    return (
-      <CustomerLayout section={section} me={me} mock={mock}>
-        {content}
-      </CustomerLayout>
-    );
-  }
-
-  if (role === "store") {
-    return (
-      <StoreOwnerLayout section={section} me={me} mock={mock}>
-        {content}
-      </StoreOwnerLayout>
-    );
-  }
-
   return (
-    <Shell role={role} section={section} me={me} mock={mock}>
+    <>
+      <WorkspaceSessionSync me={me} />
       {content}
-    </Shell>
+    </>
   );
 }

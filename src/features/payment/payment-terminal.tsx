@@ -61,7 +61,7 @@ export function PaymentTerminalFeature({ mock = false }: { mock?: boolean }) {
     queryKey: ["merchantDevices"],
     queryFn: () => api.merchantDevices(),
     enabled: !mock,
-    staleTime: 20_000,
+    staleTime: 30_000,
   });
 
   const availableDevices = useMemo(() => {

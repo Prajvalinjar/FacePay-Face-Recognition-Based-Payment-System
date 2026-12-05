@@ -1,6 +1,5 @@
 "use client";
 import { useState } from "react";
-import { useRouter } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, AlertCircle, ArrowRight, ShieldCheck, Wallet, Send } from "lucide-react";
 import { api } from "@/lib/api/client";
@@ -11,7 +10,6 @@ import { Button } from "@/components/ui/button";
 const PRESET_AMOUNTS = [100, 500, 1000, 2000, 5000];
 
 export function SendMoneyFeature({ me }: { me?: Person | null }) {
-  const router = useRouter();
   const queryClient = useQueryClient();
   const [recipient, setRecipient] = useState("");
   const [amountRupees, setAmountRupees] = useState("");
@@ -23,7 +21,7 @@ export function SendMoneyFeature({ me }: { me?: Person | null }) {
     queryKey: ["wallet", me?.id],
     queryFn: () => api.wallet(),
     refetchInterval: 10000,
-    staleTime: 0,
+    staleTime: 8000,
   });
 
   const transferMutation = useMutation({
@@ -36,7 +34,6 @@ export function SendMoneyFeature({ me }: { me?: Person | null }) {
       void queryClient.invalidateQueries({ queryKey: ["wallet"] });
       void queryClient.invalidateQueries({ queryKey: ["walletHistory"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-      router.refresh();
       setTimeout(() => setSuccess(null), 5000);
     },
     onError: (err: unknown) => {

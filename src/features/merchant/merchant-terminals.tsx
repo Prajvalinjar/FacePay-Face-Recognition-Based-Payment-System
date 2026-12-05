@@ -15,7 +15,7 @@ export function MerchantTerminalsFeature() {
   const devicesQuery = useQuery({
     queryKey: ["merchantDevices"],
     queryFn: () => api.merchantDevices(),
-    staleTime: 15000,
+    staleTime: 30_000,
   });
 
   const stores = devicesQuery.data?.stores ?? [];

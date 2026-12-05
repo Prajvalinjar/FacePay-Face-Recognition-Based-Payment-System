@@ -228,6 +228,7 @@ export const AppHeader = React.forwardRef<HTMLButtonElement, AppHeaderProps>(
 
           <Link
             href="/welcome"
+            prefetch={false}
             className="btn outline topbar-public-link"
             style={{
               height: "36px",

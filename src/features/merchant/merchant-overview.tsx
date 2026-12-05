@@ -78,19 +78,21 @@ export function MerchantOverviewFeature() {
   const transactionsQuery = useQuery({
     queryKey: ["merchantTransactions"],
     queryFn: () => api.merchantTransactions(),
+    staleTime: 15_000,
     refetchInterval: 10000,
   });
 
   const devicesQuery = useQuery({
     queryKey: ["merchantDevices"],
     queryFn: () => api.merchantDevices(),
-    staleTime: 20000,
+    staleTime: 30_000,
   });
 
   const healthQuery = useQuery({
     queryKey: ["storeServiceHealth"],
     queryFn: fetchServiceHealth,
-    refetchInterval: 30000,
+    staleTime: 30_000,
+    refetchInterval: 60_000,
   });
 
   const refreshCameraCheck = useCallback(async () => {

@@ -32,7 +32,7 @@ export function BiometricIdFeature({ me }: { me: Person | null }) {
     queryFn: () => api.biometricStatus(),
     refetchInterval: 5000,
     refetchOnWindowFocus: true,
-    staleTime: 0,
+    staleTime: 15000,
   });
 
   const deleteMutation = useMutation({

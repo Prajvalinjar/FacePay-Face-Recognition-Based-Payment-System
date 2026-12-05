@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { z } from "zod";
@@ -24,34 +25,36 @@ const person = z.object({
   biometric_label: z.string().nullish(),
 });
 
-export async function sessionResult(): Promise<{
-  user: z.infer<typeof person> | null;
-  backendUnavailable: boolean;
-}> {
-  const token = (await cookies()).get(cookieName)?.value;
-  if (!token) return { user: null, backendUnavailable: false };
-  try {
-    const result = await callService({
-      method: "GET",
-      path: "auth/session",
-      params: new URLSearchParams(),
-      body: undefined,
-      token,
-    });
-    return { user: person.parse(result.data), backendUnavailable: false };
-  } catch (e) {
-    if (e instanceof ApiError && [401, 403].includes(e.status)) {
-      return { user: null, backendUnavailable: false };
+export const sessionResult = cache(
+  async (): Promise<{
+    user: z.infer<typeof person> | null;
+    backendUnavailable: boolean;
+  }> => {
+    const token = (await cookies()).get(cookieName)?.value;
+    if (!token) return { user: null, backendUnavailable: false };
+    try {
+      const result = await callService({
+        method: "GET",
+        path: "auth/session",
+        params: new URLSearchParams(),
+        body: undefined,
+        token,
+      });
+      return { user: person.parse(result.data), backendUnavailable: false };
+    } catch (e) {
+      if (e instanceof ApiError && [401, 403].includes(e.status)) {
+        return { user: null, backendUnavailable: false };
+      }
+      if (
+        e instanceof ApiError &&
+        ([502, 503, 504].includes(e.status) || e.code === "BACKEND_UNREACHABLE")
+      ) {
+        return { user: null, backendUnavailable: true };
+      }
+      throw e;
     }
-    if (
-      e instanceof ApiError &&
-      ([502, 503, 504].includes(e.status) || e.code === "BACKEND_UNREACHABLE")
-    ) {
-      return { user: null, backendUnavailable: true };
-    }
-    throw e;
-  }
-}
+  },
+);
 
 export async function session() {
   const res = await sessionResult();

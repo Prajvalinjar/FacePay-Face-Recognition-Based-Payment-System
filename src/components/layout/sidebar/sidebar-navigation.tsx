@@ -1,7 +1,25 @@
 "use client";
+import * as nextLinkModule from "next/link";
 import Link from "next/link";
 import type { NavGroup, NavItem } from "../navigation";
 import type { Person, Role } from "@/types";
+
+const useOptionalLinkStatus: () => { pending: boolean } =
+  "useLinkStatus" in nextLinkModule &&
+  typeof nextLinkModule.useLinkStatus === "function"
+    ? (nextLinkModule.useLinkStatus as () => { pending: boolean })
+    : () => ({ pending: false });
+
+function SidebarNavPendingIndicator() {
+  const { pending } = useOptionalLinkStatus();
+  return (
+    <span
+      aria-hidden="true"
+      data-nav-pending={pending ? "true" : "false"}
+      className={`sidebar-nav-pending-dot ${pending ? "is-pending" : ""}`}
+    />
+  );
+}
 
 export function SidebarNavigationItem({
   role,
@@ -28,6 +46,7 @@ export function SidebarNavigationItem({
     >
       <Icon size={17} className="sidebar-nav-icon" />
       <span className="sidebar-nav-label">{item.label}</span>
+      <SidebarNavPendingIndicator />
       {item.badge && (
         <span
           className={

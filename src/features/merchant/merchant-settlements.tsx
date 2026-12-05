@@ -24,6 +24,7 @@ export function MerchantSettlementsFeature({ refundMode = true }: { refundMode?:
   const txQuery = useQuery({
     queryKey: ["merchantTransactions"],
     queryFn: () => api.merchantTransactions(),
+    staleTime: 15_000,
   });
 
   const refundMutation = useMutation({

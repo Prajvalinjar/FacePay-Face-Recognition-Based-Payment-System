@@ -34,14 +34,14 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
     queryKey: ["wallet", me?.id],
     queryFn: () => api.wallet(),
     refetchInterval: 10000,
-    staleTime: 0,
+    staleTime: 8000,
   });
 
   const historyQuery = useQuery({
     queryKey: ["walletHistory", me?.id],
     queryFn: () => api.walletHistory(),
     refetchInterval: 10000,
-    staleTime: 0,
+    staleTime: 8000,
   });
 
   const bioQuery = useQuery({
@@ -49,7 +49,7 @@ export function CustomerOverview({ me }: { me?: Person | null }) {
     queryFn: () => api.biometricStatus(),
     refetchInterval: 5000,
     refetchOnWindowFocus: true,
-    staleTime: 0,
+    staleTime: 15000,
   });
 
   const wallet = walletQuery.data;

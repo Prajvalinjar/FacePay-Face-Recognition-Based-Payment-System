@@ -24,7 +24,7 @@ export function PendingStoreApprovals() {
   const pendingQuery = useQuery({
     queryKey: ["pendingStores"],
     queryFn: () => api.pendingStores(),
-    staleTime: 0,
+    staleTime: 15_000,
   });
 
   const invalidateRelated = async () => {

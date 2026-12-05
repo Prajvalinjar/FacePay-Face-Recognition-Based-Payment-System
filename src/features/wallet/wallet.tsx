@@ -154,28 +154,28 @@ export function WalletFeature({
     queryKey: ["wallet", me?.id],
     queryFn: () => api.wallet(),
     refetchInterval: 10000,
-    staleTime: 0,
+    staleTime: 8000,
   });
 
   const historyQuery = useQuery({
     queryKey: ["walletHistory", me?.id],
     queryFn: () => api.walletHistory(),
     refetchInterval: 10000,
-    staleTime: 0,
+    staleTime: 8000,
   });
 
   const gwConfigQuery = useQuery({
     queryKey: ["gatewayConfig"],
     queryFn: () => api.gatewayConfig(),
     enabled: mode === "wallet",
-    staleTime: 30000,
+    staleTime: 300_000,
   });
 
   const gwOrdersQuery = useQuery({
     queryKey: ["gatewayOrders", me?.id],
     queryFn: () => api.gatewayOrders(),
     enabled: mode === "wallet",
-    staleTime: 0,
+    staleTime: 10_000,
   });
 
   function applyCashfreeVerifyResponse(res: import("@/types").CashfreeVerifyResult) {
@@ -186,7 +186,6 @@ export function WalletFeature({
     void queryClient.invalidateQueries({ queryKey: ["walletHistory"] });
     void queryClient.invalidateQueries({ queryKey: ["gatewayOrders"] });
     void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-    router.refresh();
 
     if (res.credited_now || res.order.credited) {
       clearPendingCashfree();
@@ -308,7 +307,6 @@ export function WalletFeature({
     void queryClient.invalidateQueries({ queryKey: ["walletHistory"] });
     void queryClient.invalidateQueries({ queryKey: ["gatewayOrders"] });
     void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
-    router.refresh();
   }
 
   async function resumePendingOrder(order: CashfreeOrderStatusItem) {

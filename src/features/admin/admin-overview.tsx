@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { useQuery } from "@tanstack/react-query";
 import {
   Users,
@@ -14,17 +15,17 @@ import {
   ArrowRight,
   Clock,
 } from "lucide-react";
-import {
-  AreaChart,
-  Area,
-  XAxis,
-  YAxis,
-  Tooltip,
-  ResponsiveContainer,
-  CartesianGrid,
-} from "recharts";
 import { api } from "@/lib/api/client";
-import { Badge, Failure, Loading } from "@/components/ui/common";
+import { Badge, Failure } from "@/components/ui/common";
+import { ChartSkeleton, OverviewSkeleton } from "@/components/ui/skeletons";
+
+const AdminVolumeChart = dynamic(
+  () => import("./admin-volume-chart").then((m) => m.AdminVolumeChart),
+  {
+    ssr: false,
+    loading: () => <ChartSkeleton height={230} />,
+  },
+);
 
 function StatusDot({ ok }: { ok: boolean }) {
   return (
@@ -48,10 +49,11 @@ export function AdminOverviewFeature() {
     queryKey: ["adminOverview", selectedDate || "today"],
     queryFn: () => api.adminOverview(selectedDate || undefined),
     staleTime: 30_000,
+    placeholderData: (prev) => prev,
   });
 
   if (overviewQuery.isLoading) {
-    return <Loading label="Loading platform telemetry..." />;
+    return <OverviewSkeleton cards={4} />;
   }
 
   if (overviewQuery.isError || !overviewQuery.data) {
@@ -328,32 +330,7 @@ export function AdminOverviewFeature() {
               No transactions recorded for {d.selected_date}.
             </div>
           ) : (
-            <div style={{ width: "100%", height: "230px" }}>
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={d.hourly_volume} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="adminVolumeGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#7c3aed" stopOpacity={0.3} />
-                      <stop offset="95%" stopColor="#7c3aed" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.18)" />
-                  <XAxis dataKey="hour" tick={{ fontSize: 11, fill: "#64748b" }} />
-                  <YAxis tick={{ fontSize: 11, fill: "#64748b" }} />
-                  <Tooltip
-                    formatter={(val) => [`₹${Number(val || 0).toLocaleString("en-IN")} (Demo)`, "Cleared Volume"]}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="amount_rupees"
-                    stroke="#7c3aed"
-                    strokeWidth={2.5}
-                    fillOpacity={1}
-                    fill="url(#adminVolumeGrad)"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
+            <AdminVolumeChart data={d.hourly_volume} />
           )}
         </div>
 

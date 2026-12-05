@@ -21,7 +21,8 @@ import {
   XCircle,
 } from "lucide-react";
 import type { Transaction, Wallet } from "@/types";
-import { Failure, Loading } from "@/components/ui/common";
+import { Failure } from "@/components/ui/common";
+import { DirectoryTableSkeleton } from "@/components/ui/skeletons";
 import { formatDateTimeIST } from "@/features/merchant/store-helpers";
 import type {
   EnrichedWalletTransaction,
@@ -514,9 +515,7 @@ export function TransactionsExplorerView({
 
         {/* Activity Feed List */}
         {historyLoading ? (
-          <div style={{ padding: "2.5rem", textAlign: "center" }}>
-            <Loading label="Loading payment activity…" />
-          </div>
+          <DirectoryTableSkeleton rows={5} />
         ) : historyError ? (
           <Failure error={historyError} retry={onRetryHistory} />
         ) : filteredAndSorted.length === 0 ? (

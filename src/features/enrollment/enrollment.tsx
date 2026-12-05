@@ -148,15 +148,16 @@ export function Enrollment({ mock, me }: { mock: boolean; me?: Person | null }) 
   const sessionQuery = useQuery({
     queryKey: ["session-enrollment", me?.id],
     queryFn: () => api.session(),
+    initialData: me ?? undefined,
     enabled: !mock,
-    staleTime: 0,
+    staleTime: 30_000,
   });
 
   const bioStatusQuery = useQuery({
     queryKey: ["biometricStatus", me?.id],
     queryFn: () => api.biometricStatus(),
     enabled: !mock,
-    staleTime: 0,
+    staleTime: 15_000,
   });
 
   const person = personOverride ?? sessionQuery.data ?? me ?? null;

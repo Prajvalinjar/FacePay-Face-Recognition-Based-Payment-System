@@ -32,6 +32,7 @@ export function Settings({ me }: { me?: Person | null }) {
   const settingsQuery = useQuery({
     queryKey: ["settings"],
     queryFn: () => api.settings(),
+    staleTime: 300_000,
   });
 
   const systemInfoQuery = useQuery({
@@ -285,7 +286,7 @@ export function Settings({ me }: { me?: Person | null }) {
             >
               <KeyRound size={14} /> {resetBusy ? "Requesting..." : "Request password reset"}
             </button>
-            <Link href="/forgot-password" className="btn ghost">
+            <Link href="/forgot-password" prefetch={false} className="btn ghost">
               Open Reset Flow
             </Link>
           </div>

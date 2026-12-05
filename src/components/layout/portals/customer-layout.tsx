@@ -4,7 +4,7 @@ import { Shell } from "../shell";
 import type { Person } from "@/types";
 
 export interface CustomerLayoutProps {
-  section: string;
+  section?: string;
   me: Person | null;
   mock: boolean;
   children: React.ReactNode;

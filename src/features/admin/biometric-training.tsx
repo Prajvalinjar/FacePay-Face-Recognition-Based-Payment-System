@@ -11,17 +11,28 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { api } from "@/lib/api/client";
-import { Badge, Failure, Loading, PageTitle } from "@/components/ui/common";
+import { Badge, Failure, PageTitle } from "@/components/ui/common";
+import { OverviewSkeleton } from "@/components/ui/skeletons";
 
 export function BiometricTrainingFeature() {
   const diagQuery = useQuery({
     queryKey: ["adminBiometricDiagnostics"],
     queryFn: () => api.adminBiometricDiagnostics(),
     staleTime: 30_000,
+    placeholderData: (prev) => prev,
   });
 
   if (diagQuery.isLoading) {
-    return <Loading label="Loading biometric engine diagnostics..." />;
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: "1.5rem" }}>
+        <PageTitle
+          tag="Security & System"
+          title="Biometric Models & Audit"
+          subtitle="Neural engine checkpoints, PAD anti-spoofing status, recognition diagnostics, and read-only threshold parameters."
+        />
+        <OverviewSkeleton cards={3} />
+      </div>
+    );
   }
 
   if (diagQuery.isError || !diagQuery.data) {

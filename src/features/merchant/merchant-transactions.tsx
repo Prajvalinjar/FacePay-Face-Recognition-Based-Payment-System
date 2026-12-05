@@ -1,9 +1,10 @@
 "use client";
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { History, Download, Search, FileText } from "lucide-react";
+import { History, Download, Search, FileText, ChevronLeft, ChevronRight } from "lucide-react";
 import { api } from "@/lib/api/client";
-import { PageTitle, Loading, Badge, Failure } from "@/components/ui/common";
+import { PageTitle, Badge, Failure } from "@/components/ui/common";
+import { DirectoryTableSkeleton } from "@/components/ui/skeletons";
 import { Button } from "@/components/ui/button";
 import {
   buildTransactionsCsv,
@@ -21,14 +22,18 @@ import {
 } from "./store-helpers";
 
 type StatusFilter = "ALL" | "SUCCEEDED" | "PENDING" | "FAILED" | "REFUNDED";
+const MERCHANT_TX_PAGE_SIZE = 25;
 
 export function MerchantTransactionsFeature() {
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+  const [page, setPage] = useState(1);
 
   const txQuery = useQuery({
     queryKey: ["merchantTransactions"],
     queryFn: () => api.merchantTransactions(),
+    staleTime: 15_000,
+    placeholderData: (prev) => prev,
     refetchInterval: 10000,
   });
 
@@ -53,6 +58,16 @@ export function MerchantTransactionsFeature() {
       );
     });
   }, [txs, statusFilter, search]);
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / MERCHANT_TX_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const visibleTxs = useMemo(
+    () =>
+      filtered.length > MERCHANT_TX_PAGE_SIZE
+        ? filtered.slice((safePage - 1) * MERCHANT_TX_PAGE_SIZE, safePage * MERCHANT_TX_PAGE_SIZE)
+        : filtered,
+    [filtered, safePage],
+  );
 
   const completedVolumeFiltered = useMemo(
     () =>
@@ -174,7 +189,10 @@ export function MerchantTransactionsFeature() {
                 aria-label="Search store transactions"
                 placeholder="Search customer, session ID, terminal..."
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setPage(1);
+                }}
                 style={{
                   width: "100%",
                   padding: "0.55rem 0.8rem 0.55rem 2.35rem",
@@ -202,7 +220,10 @@ export function MerchantTransactionsFeature() {
                   type="button"
                   size="sm"
                   variant={statusFilter === tab ? "default" : "outline"}
-                  onClick={() => setStatusFilter(tab)}
+                  onClick={() => {
+                    setStatusFilter(tab);
+                    setPage(1);
+                  }}
                 >
                   {label}
                 </Button>
@@ -225,9 +246,7 @@ export function MerchantTransactionsFeature() {
         </div>
 
         {txQuery.isLoading ? (
-          <div style={{ padding: "3rem", textAlign: "center" }}>
-            <Loading label="Loading store transactions..." />
-          </div>
+          <DirectoryTableSkeleton rows={6} />
         ) : txQuery.isError ? (
           <Failure error={txQuery.error} retry={() => void txQuery.refetch()} />
         ) : filtered.length === 0 ? (
@@ -258,7 +277,7 @@ export function MerchantTransactionsFeature() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((t) => {
+                {visibleTxs.map((t) => {
                   const statusNorm = normalizePaymentStatus(t.status) || "UNKNOWN";
                   const succeeded = isCompletedPayment(t);
                   const refunded = isRefundedPayment(t);
@@ -333,6 +352,33 @@ export function MerchantTransactionsFeature() {
                 })}
               </tbody>
             </table>
+            {filtered.length > MERCHANT_TX_PAGE_SIZE && (
+              <footer className="pagination" style={{ marginTop: "1rem" }}>
+                <span>
+                  Page {safePage} of {totalPages}
+                </span>
+                <div>
+                  <Button
+                    size="icon"
+                    variant="outline"
+                    aria-label="Previous page"
+                    disabled={safePage <= 1}
+                    onClick={() => setPage(safePage - 1)}
+                  >
+                    <ChevronLeft size={16} />
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="outline"
+                    aria-label="Next page"
+                    disabled={safePage >= totalPages}
+                    onClick={() => setPage(safePage + 1)}
+                  >
+                    <ChevronRight size={16} />
+                  </Button>
+                </div>
+              </footer>
+            )}
           </div>
         )}
       </div>

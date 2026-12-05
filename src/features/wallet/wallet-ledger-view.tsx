@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { CashfreeOrderStatusItem, Transaction, Wallet } from "@/types";
 import { Failure, Loading } from "@/components/ui/common";
+import { DirectoryTableSkeleton } from "@/components/ui/skeletons";
 import { Button } from "@/components/ui/button";
 import { formatDateTimeIST } from "@/features/merchant/store-helpers";
 import type {
@@ -646,9 +647,7 @@ export function WalletLedgerView({
         </div>
 
         {historyLoading ? (
-          <div style={{ padding: "2.5rem", textAlign: "center" }}>
-            <Loading label="Loading account ledger…" />
-          </div>
+          <DirectoryTableSkeleton rows={5} />
         ) : historyError ? (
           <Failure error={historyError} retry={onRetryHistory} />
         ) : filteredEntries.length === 0 ? (

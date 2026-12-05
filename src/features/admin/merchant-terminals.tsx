@@ -35,7 +35,7 @@ export function MerchantTerminalsSection() {
         "devices",
         new URLSearchParams({ page: "1", size: "25", sort: "name" }),
       ),
-    staleTime: 20_000,
+    staleTime: 30_000,
   });
 
   const storesQuery = useQuery({
@@ -45,7 +45,7 @@ export function MerchantTerminalsSection() {
         "stores",
         new URLSearchParams({ page: "1", size: "50", sort: "name" }),
       ),
-    staleTime: 60_000,
+    staleTime: 120_000,
     retry: false,
   });
 

@@ -1,15 +1,23 @@
 "use client";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { History, Search, RefreshCw } from "lucide-react";
+import { History, Search, RefreshCw, ChevronLeft, ChevronRight } from "lucide-react";
 import { api } from "@/lib/api/client";
-import { PageTitle, Loading, Failure, Badge } from "@/components/ui/common";
+import { PageTitle, Failure, Badge } from "@/components/ui/common";
+import { DirectoryTableSkeleton } from "@/components/ui/skeletons";
+import { Button } from "@/components/ui/button";
+
+const PAGE_SIZE = 25;
 
 export function AdminTransactionsFeature() {
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+
   const txQuery = useQuery({
     queryKey: ["adminTransactions"],
     queryFn: () => api.adminTransactions(),
+    staleTime: 20_000,
+    placeholderData: (prev) => prev,
   });
 
   const txs = txQuery.data || [];
@@ -19,6 +27,13 @@ export function AdminTransactionsFeature() {
     (t.receipt_number || "").toLowerCase().includes(search.toLowerCase()) ||
     (t.session_id || t.id || "").toLowerCase().includes(search.toLowerCase())
   );
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const visibleTxs =
+    filtered.length > PAGE_SIZE
+      ? filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE)
+      : filtered;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "1.75rem" }}>
@@ -36,7 +51,10 @@ export function AdminTransactionsFeature() {
               type="text"
               placeholder="Search store, customer, or transaction ID..."
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
               style={{
                 width: "100%",
                 padding: "0.55rem 0.75rem 0.55rem 2.25rem",
@@ -63,7 +81,7 @@ export function AdminTransactionsFeature() {
         </div>
 
         {txQuery.isLoading ? (
-          <div style={{ padding: "3rem", textAlign: "center" }}><Loading /></div>
+          <DirectoryTableSkeleton rows={6} />
         ) : txQuery.isError ? (
           <Failure
             error={txQuery.error}
@@ -88,7 +106,7 @@ export function AdminTransactionsFeature() {
                 </tr>
               </thead>
               <tbody>
-                {filtered.map((t) => {
+                {visibleTxs.map((t) => {
                   const displayRef = t.receipt_number || (t.session_id ? t.session_id.slice(0, 10).toUpperCase() : t.id.slice(0, 10).toUpperCase());
                   const merchantLabel = t.store_name || "—";
                   return (
@@ -121,6 +139,34 @@ export function AdminTransactionsFeature() {
               </tbody>
             </table>
           </div>
+        )}
+
+        {filtered.length > PAGE_SIZE && (
+          <footer className="pagination" style={{ marginTop: "1rem" }}>
+            <span>
+              Page {safePage} of {totalPages}
+            </span>
+            <div>
+              <Button
+                size="icon"
+                variant="outline"
+                aria-label="Previous transactions page"
+                disabled={safePage <= 1}
+                onClick={() => setPage(safePage - 1)}
+              >
+                <ChevronLeft size={16} />
+              </Button>
+              <Button
+                size="icon"
+                variant="outline"
+                aria-label="Next transactions page"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage(safePage + 1)}
+              >
+                <ChevronRight size={16} />
+              </Button>
+            </div>
+          </footer>
         )}
       </div>
     </div>

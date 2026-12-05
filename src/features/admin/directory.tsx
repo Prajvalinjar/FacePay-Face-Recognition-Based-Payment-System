@@ -21,10 +21,10 @@ import { dateText } from "@/lib/utils";
 import {
   PageTitle,
   Failure,
-  Loading,
   Empty,
   Badge,
 } from "@/components/ui/common";
+import { DirectoryTableSkeleton } from "@/components/ui/skeletons";
 import { Field } from "@/components/ui/field";
 import { Button } from "@/components/ui/button";
 import { PendingStoreApprovals } from "@/features/admin/pending-store-approvals";
@@ -65,18 +65,25 @@ export function Directory({
   const settingsQuery = useQuery({
     queryKey: ["settings"],
     queryFn: () => api.settings(),
-    staleTime: 60_000,
+    staleTime: 300_000,
     retry: false,
   });
-  const pageSize = settingsQuery.data?.pageSize;
+  const pageSize = settingsQuery.data?.pageSize ?? 10;
 
   const data = useQuery({
-    queryKey: ["records", role, resource, q, status, sort, page, pageSize ?? "default"],
+    queryKey: ["records", role, resource, q, status, sort, page, pageSize],
     queryFn: () => {
-      const params = new URLSearchParams({ q, status, sort, page: String(page) });
-      if (pageSize) params.set("size", String(pageSize));
+      const params = new URLSearchParams({
+        q,
+        status,
+        sort,
+        page: String(page),
+        size: String(pageSize),
+      });
       return api.records(resource, params);
     },
+    staleTime: 20_000,
+    placeholderData: (prev) => prev,
   });
   const canEdit =
     (role === "admin" &&
@@ -157,7 +164,7 @@ export function Directory({
           </select>
         </div>
         {data.isPending ? (
-          <Loading />
+          <DirectoryTableSkeleton rows={6} />
         ) : data.error ? (
           <Failure error={data.error} retry={() => data.refetch()} />
         ) : !data.data.items.length ? (
